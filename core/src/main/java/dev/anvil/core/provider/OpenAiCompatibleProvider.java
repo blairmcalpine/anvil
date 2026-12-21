@@ -70,7 +70,11 @@ public final class OpenAiCompatibleProvider implements LlmProvider {
 	JsonObject buildRequestBody(LlmRequest request) {
 		JsonObject root = new JsonObject();
 		root.addProperty("model", config.model());
-		root.addProperty("max_tokens", request.maxTokens());
+		if ("openai".equals(config.type())) {
+			root.addProperty("max_completion_tokens", request.maxTokens());
+		} else {
+			root.addProperty("max_tokens", request.maxTokens());
+		}
 
 		JsonArray messages = new JsonArray();
 		if (!request.systemPrompt().isBlank()) {
@@ -241,7 +245,10 @@ public final class OpenAiCompatibleProvider implements LlmProvider {
 				String argsStr = ProviderHttpHelper.optionalString(fn, "arguments", "{}");
 				JsonObject args = argsStr.isBlank()
 						? new JsonObject()
-						: ProviderHttpHelper.parseJsonObject(argsStr, "OpenAI-compatible tool arguments");
+						: ProviderHttpHelper.parseJsonObject(
+								argsStr,
+								"OpenAI-compatible tool arguments (finish_reason=" + stopReason + ")"
+						);
 				blocks.add(new ContentBlock.ToolCall(id, name, args));
 			}
 		}

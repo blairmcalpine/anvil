@@ -5,6 +5,7 @@ import com.google.gson.JsonObject;
 
 import dev.anvil.core.message.ContentBlock;
 import dev.anvil.core.message.Message;
+import dev.anvil.core.tool.ToolRegistry;
 
 import org.junit.jupiter.api.Test;
 
@@ -135,5 +136,101 @@ class ProviderAdaptersTest {
 				.getAsJsonArray("contents").get(2).getAsJsonObject().getAsJsonArray("parts");
 		assertEquals(2, geminiParts.size());
 		assertEquals("YWJj", geminiParts.get(1).getAsJsonObject().getAsJsonObject("inlineData").get("data").getAsString());
+	}
+
+	@Test
+	void geminiRoundTripsThoughtSignatureOnFunctionCalls() {
+		GeminiProvider gemini = new GeminiProvider(new ProviderConfig("gemini", "", "k", "gemini-2.5-flash", 30));
+		String raw = """
+				{
+				"candidates": [{
+					"finishReason": "STOP",
+					"content": {
+					"parts": [{
+						"functionCall": { "name": "capture_screenshot", "args": {} },
+						"thoughtSignature": "sig_abc123"
+					}]
+					}
+				}]
+				}
+				""";
+		LlmResponse response = gemini.parseResponse(raw);
+		ContentBlock.ToolCall call = (ContentBlock.ToolCall) response.blocks().get(0);
+		assertEquals("sig_abc123", call.thoughtSignature());
+
+		LlmRequest followUp = new LlmRequest(
+				"Be helpful",
+				List.of(
+						Message.user("Look around"),
+						Message.assistant(List.of(call)),
+						Message.toolResult(call.id(), call.name(), "ok", false)
+				),
+				List.of(),
+				512
+		);
+		JsonObject modelPart = gemini.buildRequestBody(followUp)
+				.getAsJsonArray("contents").get(1).getAsJsonObject()
+				.getAsJsonArray("parts").get(0).getAsJsonObject();
+		assertEquals("sig_abc123", modelPart.get("thoughtSignature").getAsString());
+	}
+
+	@Test
+	void enforcesProviderSpecRulesForParallelImagesThoughtsEmptySchemasAndMaxTokens() {
+		ContentBlock.Image shot = new ContentBlock.Image("image/jpeg", "YWJj");
+		List<Message> parallelWithImage = List.of(
+				Message.user("Look and check"),
+				Message.assistant(List.of(
+						new ContentBlock.ToolCall("c1", "capture_screenshot", new JsonObject()),
+						new ContentBlock.ToolCall("c2", "get_player_state", new JsonObject())
+				)),
+				Message.toolResult("c1", "capture_screenshot", "ok", false, List.of(shot)),
+				Message.toolResult("c2", "get_player_state", "hp=20", false)
+		);
+		JsonObject emptySchema = new JsonObject();
+		emptySchema.addProperty("type", "object");
+		emptySchema.add("properties", new JsonObject());
+		ToolRegistry.ToolSpec emptySpec = new ToolRegistry.ToolSpec("get_player_state", "state", emptySchema);
+		LlmRequest req = new LlmRequest("sys", parallelWithImage, List.of(emptySpec), 512);
+
+		// Anthropic: both tool_result blocks MUST precede sibling image block.
+		AnthropicProvider anthropic = new AnthropicProvider(new ProviderConfig("anthropic", "", "k", "claude", 30));
+		JsonArray anthContent = anthropic.buildRequestBody(req)
+				.getAsJsonArray("messages").get(2).getAsJsonObject().getAsJsonArray("content");
+		assertEquals("tool_result", anthContent.get(0).getAsJsonObject().get("type").getAsString());
+		assertEquals("tool_result", anthContent.get(1).getAsJsonObject().get("type").getAsString());
+		assertEquals("image", anthContent.get(2).getAsJsonObject().get("type").getAsString());
+
+		// Gemini: both functionResponse parts precede inlineData, and empty parameters schema is omitted.
+		GeminiProvider gemini = new GeminiProvider(new ProviderConfig("gemini", "", "k", "gemini-2.5-flash", 30));
+		JsonObject geminiBody = gemini.buildRequestBody(req);
+		JsonArray gemParts = geminiBody.getAsJsonArray("contents").get(2).getAsJsonObject().getAsJsonArray("parts");
+		assertTrue(gemParts.get(0).getAsJsonObject().has("functionResponse"));
+		assertTrue(gemParts.get(1).getAsJsonObject().has("functionResponse"));
+		assertTrue(gemParts.get(2).getAsJsonObject().has("inlineData"));
+		JsonObject decl = geminiBody.getAsJsonArray("tools").get(0).getAsJsonObject()
+				.getAsJsonArray("functionDeclarations").get(0).getAsJsonObject();
+		assertFalse(decl.has("parameters"));
+
+		// Gemini: thought:true parts are skipped.
+		String withThought = """
+				{ "candidates": [{ "finishReason": "STOP", "content": { "parts": [
+					{ "thought": true, "text": "internal thinking" },
+					{ "text": "final answer" }
+				]}}]}
+				""";
+		LlmResponse parsed = gemini.parseResponse(withThought);
+		assertEquals(1, parsed.blocks().size());
+		assertEquals("final answer", ((ContentBlock.Text) parsed.blocks().get(0)).text());
+
+		// OpenAI uses max_completion_tokens; compatible endpoints keep max_tokens.
+		OpenAiCompatibleProvider openai = new OpenAiCompatibleProvider(new ProviderConfig("openai", "", "k", "gpt-5", 30));
+		JsonObject openAiBody = openai.buildRequestBody(req);
+		assertTrue(openAiBody.has("max_completion_tokens"));
+		assertFalse(openAiBody.has("max_tokens"));
+
+		OpenAiCompatibleProvider ollama = new OpenAiCompatibleProvider(new ProviderConfig("ollama", "", "", "qwen3", 30));
+		JsonObject ollamaBody = ollama.buildRequestBody(req);
+		assertTrue(ollamaBody.has("max_tokens"));
+		assertFalse(ollamaBody.has("max_completion_tokens"));
 	}
 }

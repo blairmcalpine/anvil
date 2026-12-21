@@ -75,34 +75,40 @@ public final class AnthropicProvider implements LlmProvider {
 			root.addProperty("system", request.systemPrompt());
 		}
 
-		// Anthropic requires strictly alternating user/assistant roles, so consecutive
-		// tool results (and adjacent user messages) are merged into one message.
+		// Anthropic requires strictly alternating user/assistant roles, and requires ALL
+		// tool_result blocks in a user turn to appear BEFORE any sibling text/image blocks.
 		JsonArray messages = new JsonArray();
-		JsonObject previousMsg = null;
+		JsonArray pendingContent = null;
+		JsonArray pendingToolResults = null;
+		JsonArray pendingOtherBlocks = null;
 		String previousRole = null;
 
 		for (Message msg : request.messages()) {
 			String role = msg.role() == Role.ASSISTANT ? "assistant" : "user";
-			JsonArray content;
-			if (role.equals(previousRole) && previousMsg != null) {
-				content = previousMsg.getAsJsonArray("content");
-			} else {
-				JsonObject obj = new JsonObject();
-				obj.addProperty("role", role);
-				content = new JsonArray();
-				obj.add("content", content);
-				messages.add(obj);
-				previousMsg = obj;
+			if (!role.equals(previousRole)) {
+				if (pendingContent != null) {
+					flushAnthropicTurn(messages, previousRole, pendingContent, pendingToolResults, pendingOtherBlocks);
+				}
+				pendingContent = new JsonArray();
+				pendingToolResults = new JsonArray();
+				pendingOtherBlocks = new JsonArray();
 				previousRole = role;
 			}
 
 			for (ContentBlock block : msg.blocks()) {
 				switch (block) {
 					case ContentBlock.Text t -> {
+						if (t.text().isEmpty()) {
+							continue;
+						}
 						JsonObject b = new JsonObject();
 						b.addProperty("type", "text");
 						b.addProperty("text", t.text());
-						content.add(b);
+						if ("user".equals(role)) {
+							pendingOtherBlocks.add(b);
+						} else {
+							pendingContent.add(b);
+						}
 					}
 					case ContentBlock.Image img -> {
 						JsonObject source = new JsonObject();
@@ -112,7 +118,7 @@ public final class AnthropicProvider implements LlmProvider {
 						JsonObject b = new JsonObject();
 						b.addProperty("type", "image");
 						b.add("source", source);
-						content.add(b);
+						pendingOtherBlocks.add(b);
 					}
 					case ContentBlock.ToolCall c -> {
 						JsonObject b = new JsonObject();
@@ -120,7 +126,7 @@ public final class AnthropicProvider implements LlmProvider {
 						b.addProperty("id", c.id());
 						b.addProperty("name", c.name());
 						b.add("input", c.arguments());
-						content.add(b);
+						pendingContent.add(b);
 					}
 					case ContentBlock.ToolResult r -> {
 						JsonObject b = new JsonObject();
@@ -130,10 +136,13 @@ public final class AnthropicProvider implements LlmProvider {
 						if (r.isError()) {
 							b.addProperty("is_error", true);
 						}
-						content.add(b);
+						pendingToolResults.add(b);
 					}
 				}
 			}
+		}
+		if (pendingContent != null) {
+			flushAnthropicTurn(messages, previousRole, pendingContent, pendingToolResults, pendingOtherBlocks);
 		}
 		root.add("messages", messages);
 
@@ -152,6 +161,35 @@ public final class AnthropicProvider implements LlmProvider {
 		return root;
 	}
 
+	private static void flushAnthropicTurn(
+			JsonArray messages,
+			String role,
+			JsonArray assistantBlocks,
+			JsonArray toolResults,
+			JsonArray otherBlocks
+	) {
+		JsonArray content = new JsonArray();
+		if ("user".equals(role)) {
+			for (JsonElement elem : toolResults) {
+				content.add(elem);
+			}
+			for (JsonElement elem : otherBlocks) {
+				content.add(elem);
+			}
+		} else {
+			for (JsonElement elem : assistantBlocks) {
+				content.add(elem);
+			}
+		}
+		if (content.isEmpty()) {
+			return;
+		}
+		JsonObject obj = new JsonObject();
+		obj.addProperty("role", role);
+		obj.add("content", content);
+		messages.add(obj);
+	}
+
 	LlmResponse parseResponse(String rawJson) {
 		JsonObject root = ProviderHttpHelper.parseJsonObject(rawJson, "Anthropic");
 		List<ContentBlock> blocks = new ArrayList<>();
@@ -164,7 +202,10 @@ public final class AnthropicProvider implements LlmProvider {
 				JsonObject b = elem.getAsJsonObject();
 				String type = ProviderHttpHelper.optionalString(b, "type", "");
 				if ("text".equals(type)) {
-					blocks.add(new ContentBlock.Text(ProviderHttpHelper.optionalString(b, "text", "")));
+					String text = ProviderHttpHelper.optionalString(b, "text", "");
+					if (!text.isEmpty()) {
+						blocks.add(new ContentBlock.Text(text));
+					}
 				} else if ("tool_use".equals(type)) {
 					String id = ProviderHttpHelper.optionalString(b, "id", "");
 					String name = ProviderHttpHelper.optionalString(b, "name", "");
