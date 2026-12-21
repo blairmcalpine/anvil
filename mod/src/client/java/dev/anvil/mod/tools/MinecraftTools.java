@@ -9,22 +9,20 @@ import dev.anvil.core.tool.ToolRegistry;
 import dev.anvil.core.tool.ToolResult;
 import dev.anvil.mod.bridge.GameThreadBridge;
 
-import net.minecraft.client.player.LocalPlayer;
-
 import static dev.anvil.mod.tools.ToolSupport.objectSchema;
 import static dev.anvil.mod.tools.ToolSupport.property;
-import static dev.anvil.mod.tools.ToolSupport.requireFiniteDouble;
+import static dev.anvil.mod.tools.ToolSupport.rejectNewlines;
 import static dev.anvil.mod.tools.ToolSupport.requireNonBlankString;
-import static dev.anvil.mod.tools.ToolSupport.round2;
+import static dev.anvil.mod.tools.ToolSupport.stripLeadingSlash;
 
 /**
- * Default Minecraft toolset following the "act like the player" principle:
+ * Default Minecraft toolset operating alongside the player (never hijacking camera,
+ * hotbar, or movement):
  * <ul>
- *   <li>Perception tools ({@link PerceptionTools}) let the agent "see" the world compactly</li>
- *   <li>Player actions work in survival without cheats (look, chat)</li>
- *   <li>Commands work in creative / with cheats (run slash commands)</li>
+ *   <li>{@link PerceptionTools} — live screenshots, lossless {@code read_region}, and state inspection</li>
+ *   <li>{@link WorldEditTools} — {@code get_recent_chat}, batched {@code run_commands}, and bulk {@code write_region}</li>
+ *   <li>Single {@code send_chat} and {@code run_command} utilities</li>
  * </ul>
- * Additional player-action tools (walk, mine, place, attack, inventory click) plug straight into this registry.
  */
 public final class MinecraftTools {
 
@@ -33,61 +31,10 @@ public final class MinecraftTools {
 	public static ToolRegistry createDefaultRegistry() {
 		ToolRegistry registry = new ToolRegistry();
 		PerceptionTools.registerAll(registry);
+		WorldEditTools.registerAll(registry);
 		return registry
-				.register(lookAtTool())
 				.register(sendChatTool())
 				.register(runCommandTool());
-	}
-
-	private static Tool lookAtTool() {
-		return new Tool() {
-			@Override
-			public String name() {
-				return "look_at";
-			}
-
-			@Override
-			public String description() {
-				return "Turn the player's camera toward a world coordinate (x, y, z).";
-			}
-
-			@Override
-			public JsonObject parametersSchema() {
-				JsonObject props = new JsonObject();
-				props.add("x", property("number", "Target X coordinate."));
-				props.add("y", property("number", "Target Y coordinate."));
-				props.add("z", property("number", "Target Z coordinate."));
-				return objectSchema(props, "x", "y", "z");
-			}
-
-			@Override
-			public PermissionKind permissionKind() {
-				return PermissionKind.WORLD_ACTION;
-			}
-
-			@Override
-			public ToolResult execute(JsonObject arguments, ToolContext context) {
-				double tx = requireFiniteDouble(arguments, "x");
-				double ty = requireFiniteDouble(arguments, "y");
-				double tz = requireFiniteDouble(arguments, "z");
-
-				return GameThreadBridge.call(client -> {
-					LocalPlayer p = client.player;
-					if (p == null) {
-						return ToolResult.error("Player is not currently in a world.");
-					}
-					double dx = tx - p.getX();
-					double dy = ty - p.getEyeY();
-					double dz = tz - p.getZ();
-					double horiz = Math.sqrt(dx * dx + dz * dz);
-					float yaw = (float) Math.toDegrees(Math.atan2(-dx, dz));
-					float pitch = (float) -Math.toDegrees(Math.atan2(dy, horiz));
-					p.setYRot(yaw);
-					p.setXRot(pitch);
-					return ToolResult.ok("Looking at (" + round2(tx) + ", " + round2(ty) + ", " + round2(tz) + ").");
-				});
-			}
-		};
 	}
 
 	private static Tool sendChatTool() {
@@ -117,6 +64,7 @@ public final class MinecraftTools {
 			@Override
 			public ToolResult execute(JsonObject arguments, ToolContext context) {
 				String message = requireNonBlankString(arguments, "message");
+				rejectNewlines(message, "message");
 				return GameThreadBridge.call(client -> {
 					if (client.player == null || client.player.connection == null) {
 						return ToolResult.error("Not connected to a world.");
@@ -137,7 +85,7 @@ public final class MinecraftTools {
 
 			@Override
 			public String description() {
-				return "Execute a Minecraft slash command as the player (e.g. 'time set day' or 'give @s oak_planks 16').";
+				return "Execute a Minecraft slash command (e.g. 'time set day' or 'fill 0 64 0 5 64 5 oak_planks').";
 			}
 
 			@Override
@@ -155,10 +103,11 @@ public final class MinecraftTools {
 			@Override
 			public ToolResult execute(JsonObject arguments, ToolContext context) {
 				String raw = requireNonBlankString(arguments, "command");
-				String cmd = raw.startsWith("/") ? raw.substring(1).trim() : raw;
+				String cmd = stripLeadingSlash(raw);
 				if (cmd.isEmpty()) {
 					throw new IllegalArgumentException("Argument 'command' must not be empty");
 				}
+				rejectNewlines(cmd, "command");
 				return GameThreadBridge.call(client -> {
 					if (client.player == null || client.player.connection == null) {
 						return ToolResult.error("Not connected to a world.");

@@ -3,6 +3,7 @@ package dev.anvil.mod;
 import com.mojang.brigadier.arguments.StringArgumentType;
 
 import dev.anvil.mod.bridge.AnvilRuntime;
+import dev.anvil.mod.bridge.ChatHistory;
 
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
@@ -27,6 +28,7 @@ public final class AnvilClientMod implements ClientModInitializer {
 
 	@Override
 	public void onInitializeClient() {
+		ChatHistory.register();
 		this.runtime = new AnvilRuntime(FabricLoader.getInstance().getConfigDir().resolve("anvil"));
 
 		ClientLifecycleEvents.CLIENT_STOPPING.register(client -> {

@@ -54,6 +54,7 @@ import javax.imageio.ImageWriteParam;
 import javax.imageio.ImageWriter;
 import javax.imageio.stream.ImageOutputStream;
 
+import static dev.anvil.mod.tools.ToolSupport.checkedBoxVolume;
 import static dev.anvil.mod.tools.ToolSupport.objectSchema;
 import static dev.anvil.mod.tools.ToolSupport.optionalInt;
 import static dev.anvil.mod.tools.ToolSupport.optionalString;
@@ -227,16 +228,7 @@ final class PerceptionTools {
 				int minZ = Math.min(az, bz);
 				int maxZ = Math.max(az, bz);
 
-				long sizeX = (long) maxX - minX + 1;
-				long sizeY = (long) maxY - minY + 1;
-				long sizeZ = (long) maxZ - minZ + 1;
-				long volume = sizeX * sizeY * sizeZ;
-				if (volume > MAX_REGION_VOLUME) {
-					return ToolResult.error(
-							"Region volume " + volume + " exceeds max " + MAX_REGION_VOLUME
-									+ ". Read a smaller box."
-					);
-				}
+				checkedBoxVolume(minX, minY, minZ, maxX, maxY, maxZ, MAX_REGION_VOLUME);
 
 				return GameThreadBridge.call(client -> {
 					Level level = client.level;
