@@ -23,13 +23,13 @@ Anvil is intentionally small and explicit. It borrows core harness patterns from
    - `ContextManager` estimates tokens (`~4 chars/token`) and summarizes older turns when exceeding the token budget, keeping recent messages verbatim without orphaning trailing `TOOL` result messages.
    - `SessionLog` writes every `AgentEvent` as a single JSON line to disk for easy inspection and replay, logging I/O failures without crashing the loop.
 
-## Minecraft interaction model: "act like the player"
+## Minecraft interaction model: "alongside the player"
 
-Instead of locking Anvil into only commands or only survival scripts, every capability goes through the local player:
+Anvil collaborates alongside the player rather than hijacking the player's camera, hotbar, or movement (similar to how a coding agent works beside you in a repo rather than taking over your IDE cursor):
 
-- **Read state / scan world:** works in every mode (survival, creative, adventure, spectator).
-- **Player controls & actions:** look, walk, jump, mine, place blocks, attack, interact with inventories (survival with no cheats).
-- **Slash commands & chat:** dispatched through the player's connection when allowed by permissions and server/world cheats.
+- **Direct perception:** `capture_screenshot` (live rendered frame via multimodal `ContentBlock.Image`), `read_region` (lossless palette-encoded 3D volume read), and structured state tools (`get_player_state`, `get_target_info`, `get_block_at`, `scan_nearby_blocks`, `scan_nearby_entities`, `get_inventory`).
+- **Feedback loop:** `get_recent_chat` captures incoming chat and server command results so the agent can verify outcomes and self-correct.
+- **Bulk world editing & commands:** `write_region` (run-length encoded to `/fill` and `/setblock`), `fill_box`, `clone_region`, `run_commands`, `summon_entity`, `give_item`, `set_time_and_weather`, and `run_command`—all gated by `PermissionKind.COMMAND`.
 
 ## Thread safety & lifecycle
 

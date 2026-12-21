@@ -115,4 +115,33 @@ final class ToolSupport {
 	static String shortId(String fullId) {
 		return fullId.startsWith("minecraft:") ? fullId.substring("minecraft:".length()) : fullId;
 	}
+
+	static void rejectNewlines(String value, String field) {
+		if (value.indexOf('\n') >= 0 || value.indexOf('\r') >= 0) {
+			throw new IllegalArgumentException("Argument '" + field + "' must not contain newlines");
+		}
+	}
+
+	static String stripLeadingSlash(String raw) {
+		String trimmed = raw.trim();
+		return trimmed.startsWith("/") ? trimmed.substring(1).trim() : trimmed;
+	}
+
+	static long checkedBoxVolume(int x1, int y1, int z1, int x2, int y2, int z2, long maxVolume) {
+		long sx = Math.abs((long) x2 - x1) + 1;
+		long sy = Math.abs((long) y2 - y1) + 1;
+		long sz = Math.abs((long) z2 - z1) + 1;
+		if (sx > maxVolume || sy > maxVolume || sz > maxVolume) {
+			throw new IllegalArgumentException("Region dimensions exceed max volume " + maxVolume + ".");
+		}
+		try {
+			long volume = Math.multiplyExact(Math.multiplyExact(sx, sy), sz);
+			if (volume > maxVolume) {
+				throw new IllegalArgumentException("Region volume " + volume + " exceeds max " + maxVolume + ".");
+			}
+			return volume;
+		} catch (ArithmeticException e) {
+			throw new IllegalArgumentException("Region volume exceeds max " + maxVolume + ".", e);
+		}
+	}
 }
