@@ -1,0 +1,23 @@
+{
+	"schemaVersion": 1,
+	"id": "anvil",
+	"version": "${version}",
+	"name": "Anvil",
+	"description": "Provider-agnostic LLM agent harness for Minecraft.",
+	"authors": [
+		"Anvil contributors"
+	],
+	"license": "MIT",
+	"environment": "client",
+	"entrypoints": {
+		"client": [
+			"dev.anvil.mod.AnvilClientMod"
+		]
+	},
+	"depends": {
+		"fabricloader": ">=0.20.1",
+		"minecraft": "~26.4.1",
+		"java": ">=25",
+		"fabric-api": "*"
+	}
+}

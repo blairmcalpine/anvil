@@ -1,0 +1,208 @@
+package dev.anvil.core.provider;
+
+import com.google.gson.Gson;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+
+import dev.anvil.core.message.ContentBlock;
+import dev.anvil.core.message.Message;
+import dev.anvil.core.message.Role;
+import dev.anvil.core.tool.ToolRegistry;
+
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import java.util.Objects;
+import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+/**
+ * Adapter for the OpenAI Chat Completions API and compatible endpoints:
+ * OpenAI, OpenRouter, Groq, DeepSeek, Ollama, LM Studio, vLLM, etc.
+ */
+public final class OpenAiCompatibleProvider implements LlmProvider {
+
+	private static final Gson GSON = new Gson();
+	private final ProviderConfig config;
+	private final HttpClient http;
+
+	public OpenAiCompatibleProvider(ProviderConfig config) {
+		this(config, ProviderHttpHelper.defaultClient());
+	}
+
+	OpenAiCompatibleProvider(ProviderConfig config, HttpClient http) {
+		this.config = Objects.requireNonNull(config, "config must not be null");
+		this.http = Objects.requireNonNull(http, "http must not be null");
+	}
+
+	@Override
+	public String name() {
+		return config.type() + ":" + config.model();
+	}
+
+	@Override
+	public LlmResponse complete(LlmRequest request, AtomicBoolean cancelled) throws Exception {
+		Objects.requireNonNull(request, "request must not be null");
+		JsonObject body = buildRequestBody(request);
+		String endpoint = config.resolvedBaseUrl() + "/chat/completions";
+
+		HttpRequest.Builder reqBuilder = HttpRequest.newBuilder()
+				.uri(URI.create(endpoint))
+				.timeout(Duration.ofSeconds(config.timeoutSeconds()))
+				.header("Content-Type", "application/json")
+				.POST(HttpRequest.BodyPublishers.ofString(GSON.toJson(body)));
+
+		if (!config.apiKey().isEmpty()) {
+			reqBuilder.header("Authorization", "Bearer " + config.apiKey());
+		}
+
+		HttpResponse<String> response = ProviderHttpHelper.send(http, reqBuilder.build(), cancelled, "OpenAI-compatible");
+		ProviderHttpHelper.ensureSuccess(response, "OpenAI-compatible");
+		return parseResponse(response.body());
+	}
+
+	JsonObject buildRequestBody(LlmRequest request) {
+		JsonObject root = new JsonObject();
+		root.addProperty("model", config.model());
+		root.addProperty("max_tokens", request.maxTokens());
+
+		JsonArray messages = new JsonArray();
+		if (!request.systemPrompt().isBlank()) {
+			JsonObject sys = new JsonObject();
+			sys.addProperty("role", "system");
+			sys.addProperty("content", request.systemPrompt());
+			messages.add(sys);
+		}
+
+		for (Message msg : request.messages()) {
+			if (msg.role() == Role.TOOL) {
+				for (ContentBlock block : msg.blocks()) {
+					if (block instanceof ContentBlock.ToolResult tr) {
+						JsonObject toolMsg = new JsonObject();
+						toolMsg.addProperty("role", "tool");
+						toolMsg.addProperty("tool_call_id", tr.toolCallId());
+						toolMsg.addProperty("content", tr.content());
+						messages.add(toolMsg);
+					}
+				}
+				continue;
+			}
+
+			JsonObject obj = new JsonObject();
+			obj.addProperty("role", msg.role().name().toLowerCase(Locale.ROOT));
+
+			String text = msg.plainText();
+			List<ContentBlock.ToolCall> toolCalls = msg.toolCalls();
+			if (!text.isEmpty() || toolCalls.isEmpty()) {
+				obj.addProperty("content", text);
+			}
+
+			if (!toolCalls.isEmpty()) {
+				JsonArray callsArr = new JsonArray();
+				for (ContentBlock.ToolCall call : toolCalls) {
+					JsonObject fn = new JsonObject();
+					fn.addProperty("name", call.name());
+					fn.addProperty("arguments", GSON.toJson(call.arguments()));
+
+					JsonObject callObj = new JsonObject();
+					callObj.addProperty("id", call.id());
+					callObj.addProperty("type", "function");
+					callObj.add("function", fn);
+					callsArr.add(callObj);
+				}
+				obj.add("tool_calls", callsArr);
+			}
+			messages.add(obj);
+		}
+		root.add("messages", messages);
+
+		if (!request.tools().isEmpty()) {
+			JsonArray tools = new JsonArray();
+			for (ToolRegistry.ToolSpec spec : request.tools()) {
+				JsonObject fn = new JsonObject();
+				fn.addProperty("name", spec.name());
+				fn.addProperty("description", spec.description());
+				fn.add("parameters", spec.parametersSchema());
+
+				JsonObject toolObj = new JsonObject();
+				toolObj.addProperty("type", "function");
+				toolObj.add("function", fn);
+				tools.add(toolObj);
+			}
+			root.add("tools", tools);
+		}
+
+		return root;
+	}
+
+	LlmResponse parseResponse(String rawJson) {
+		JsonObject root = ProviderHttpHelper.parseJsonObject(rawJson, "OpenAI-compatible");
+		JsonArray choices = root.has("choices") && root.get("choices").isJsonArray()
+				? root.getAsJsonArray("choices")
+				: null;
+		if (choices == null || choices.isEmpty()) {
+			throw new IllegalStateException("LLM response contained no choices: " + ProviderHttpHelper.truncateBody(rawJson));
+		}
+
+		JsonElement firstChoice = choices.get(0);
+		if (!firstChoice.isJsonObject()) {
+			throw new IllegalStateException("LLM response choice[0] was not an object");
+		}
+		JsonObject choice = firstChoice.getAsJsonObject();
+		JsonObject message = choice.has("message") && choice.get("message").isJsonObject()
+				? choice.getAsJsonObject("message")
+				: null;
+		if (message == null) {
+			throw new IllegalStateException("LLM response choice[0] contained no message object");
+		}
+
+		String stopReason = ProviderHttpHelper.optionalString(choice, "finish_reason", "stop");
+
+		List<ContentBlock> blocks = new ArrayList<>();
+		String text = ProviderHttpHelper.optionalString(message, "content", "");
+		if (!text.isEmpty()) {
+			blocks.add(new ContentBlock.Text(text));
+		}
+
+		if (message.has("tool_calls") && message.get("tool_calls").isJsonArray()) {
+			for (JsonElement elem : message.getAsJsonArray("tool_calls")) {
+				if (!elem.isJsonObject()) {
+					continue;
+				}
+				JsonObject callObj = elem.getAsJsonObject();
+				String id = ProviderHttpHelper.optionalString(callObj, "id", UUID.randomUUID().toString());
+				JsonObject fn = callObj.has("function") && callObj.get("function").isJsonObject()
+						? callObj.getAsJsonObject("function")
+						: null;
+				if (fn == null) {
+					throw new IllegalStateException("Tool call missing 'function' object: " + callObj);
+				}
+				String name = ProviderHttpHelper.optionalString(fn, "name", "");
+				if (name.isBlank()) {
+					throw new IllegalStateException("Tool call missing function name: " + callObj);
+				}
+				String argsStr = ProviderHttpHelper.optionalString(fn, "arguments", "{}");
+				JsonObject args = argsStr.isBlank()
+						? new JsonObject()
+						: ProviderHttpHelper.parseJsonObject(argsStr, "OpenAI-compatible tool arguments");
+				blocks.add(new ContentBlock.ToolCall(id, name, args));
+			}
+		}
+
+		LlmResponse.Usage usage = LlmResponse.Usage.EMPTY;
+		if (root.has("usage") && root.get("usage").isJsonObject()) {
+			JsonObject u = root.getAsJsonObject("usage");
+			int in = ProviderHttpHelper.optionalInt(u, "prompt_tokens", 0);
+			int out = ProviderHttpHelper.optionalInt(u, "completion_tokens", 0);
+			usage = new LlmResponse.Usage(in, out);
+		}
+
+		return new LlmResponse(blocks, stopReason, usage);
+	}
+}

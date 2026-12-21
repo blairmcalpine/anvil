@@ -1,0 +1,215 @@
+package dev.anvil.core.provider;
+
+import com.google.gson.Gson;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+
+import dev.anvil.core.message.ContentBlock;
+import dev.anvil.core.message.Message;
+import dev.anvil.core.message.Role;
+import dev.anvil.core.tool.ToolRegistry;
+
+import java.net.URI;
+import java.net.URLEncoder;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Objects;
+import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+/**
+ * Adapter for the Google Gemini generateContent API.
+ */
+public final class GeminiProvider implements LlmProvider {
+
+	private static final Gson GSON = new Gson();
+	private final ProviderConfig config;
+	private final HttpClient http;
+
+	public GeminiProvider(ProviderConfig config) {
+		this(config, ProviderHttpHelper.defaultClient());
+	}
+
+	GeminiProvider(ProviderConfig config, HttpClient http) {
+		this.config = Objects.requireNonNull(config, "config must not be null");
+		this.http = Objects.requireNonNull(http, "http must not be null");
+	}
+
+	@Override
+	public String name() {
+		return "gemini:" + config.model();
+	}
+
+	@Override
+	public LlmResponse complete(LlmRequest request, AtomicBoolean cancelled) throws Exception {
+		Objects.requireNonNull(request, "request must not be null");
+		JsonObject body = buildRequestBody(request);
+		URI endpoint = buildEndpointUri();
+
+		HttpRequest.Builder reqBuilder = HttpRequest.newBuilder()
+				.uri(endpoint)
+				.timeout(Duration.ofSeconds(config.timeoutSeconds()))
+				.header("Content-Type", "application/json")
+				.POST(HttpRequest.BodyPublishers.ofString(GSON.toJson(body)));
+
+		// Prefer the header over a query parameter so API keys are never leaked in URLs/logs.
+		if (!config.apiKey().isEmpty()) {
+			reqBuilder.header("x-goog-api-key", config.apiKey());
+		}
+
+		HttpResponse<String> response = ProviderHttpHelper.send(http, reqBuilder.build(), cancelled, "Gemini");
+		ProviderHttpHelper.ensureSuccess(response, "Gemini");
+		return parseResponse(response.body());
+	}
+
+	URI buildEndpointUri() {
+		String encodedModel = URLEncoder.encode(config.model(), StandardCharsets.UTF_8).replace("+", "%20");
+		return URI.create(config.resolvedBaseUrl() + "/v1beta/models/" + encodedModel + ":generateContent");
+	}
+
+	JsonObject buildRequestBody(LlmRequest request) {
+		JsonObject root = new JsonObject();
+
+		JsonObject generationConfig = new JsonObject();
+		generationConfig.addProperty("maxOutputTokens", request.maxTokens());
+		root.add("generationConfig", generationConfig);
+
+		if (!request.systemPrompt().isBlank()) {
+			JsonObject sysPart = new JsonObject();
+			sysPart.addProperty("text", request.systemPrompt());
+			JsonArray sysParts = new JsonArray();
+			sysParts.add(sysPart);
+			JsonObject sysInstr = new JsonObject();
+			sysInstr.add("parts", sysParts);
+			root.add("systemInstruction", sysInstr);
+		}
+
+		// Merge consecutive same-role messages so parallel tool results are sent as one user turn.
+		JsonArray contents = new JsonArray();
+		JsonObject previousMsg = null;
+		String previousRole = null;
+
+		for (Message msg : request.messages()) {
+			String role = msg.role() == Role.ASSISTANT ? "model" : "user";
+			JsonArray parts;
+			if (role.equals(previousRole) && previousMsg != null) {
+				parts = previousMsg.getAsJsonArray("parts");
+			} else {
+				JsonObject obj = new JsonObject();
+				obj.addProperty("role", role);
+				parts = new JsonArray();
+				obj.add("parts", parts);
+				contents.add(obj);
+				previousMsg = obj;
+				previousRole = role;
+			}
+
+			for (ContentBlock block : msg.blocks()) {
+				switch (block) {
+					case ContentBlock.Text t -> {
+						JsonObject p = new JsonObject();
+						p.addProperty("text", t.text());
+						parts.add(p);
+					}
+					case ContentBlock.ToolCall c -> {
+						JsonObject fc = new JsonObject();
+						fc.addProperty("name", c.name());
+						fc.add("args", c.arguments());
+						JsonObject p = new JsonObject();
+						p.add("functionCall", fc);
+						parts.add(p);
+					}
+					case ContentBlock.ToolResult r -> {
+						JsonObject resp = new JsonObject();
+						resp.addProperty("content", r.content());
+						resp.addProperty("isError", r.isError());
+						JsonObject fr = new JsonObject();
+						fr.addProperty("name", r.toolName());
+						fr.add("response", resp);
+						JsonObject p = new JsonObject();
+						p.add("functionResponse", fr);
+						parts.add(p);
+					}
+				}
+			}
+		}
+		root.add("contents", contents);
+
+		if (!request.tools().isEmpty()) {
+			JsonArray decls = new JsonArray();
+			for (ToolRegistry.ToolSpec spec : request.tools()) {
+				JsonObject d = new JsonObject();
+				d.addProperty("name", spec.name());
+				d.addProperty("description", spec.description());
+				d.add("parameters", spec.parametersSchema());
+				decls.add(d);
+			}
+			JsonObject toolWrapper = new JsonObject();
+			toolWrapper.add("functionDeclarations", decls);
+			JsonArray tools = new JsonArray();
+			tools.add(toolWrapper);
+			root.add("tools", tools);
+		}
+
+		return root;
+	}
+
+	LlmResponse parseResponse(String rawJson) {
+		JsonObject root = ProviderHttpHelper.parseJsonObject(rawJson, "Gemini");
+		JsonArray candidates = root.has("candidates") && root.get("candidates").isJsonArray()
+				? root.getAsJsonArray("candidates")
+				: null;
+		if (candidates == null || candidates.isEmpty()) {
+			throw new IllegalStateException("Gemini response contained no candidates: " + ProviderHttpHelper.truncateBody(rawJson));
+		}
+
+		JsonElement first = candidates.get(0);
+		if (!first.isJsonObject()) {
+			throw new IllegalStateException("Gemini response candidate[0] was not an object");
+		}
+		JsonObject candidate = first.getAsJsonObject();
+		JsonObject content = candidate.has("content") && candidate.get("content").isJsonObject()
+				? candidate.getAsJsonObject("content")
+				: null;
+		List<ContentBlock> blocks = new ArrayList<>();
+
+		if (content != null && content.has("parts") && content.get("parts").isJsonArray()) {
+			for (JsonElement elem : content.getAsJsonArray("parts")) {
+				if (!elem.isJsonObject()) {
+					continue;
+				}
+				JsonObject part = elem.getAsJsonObject();
+				if (part.has("text") && !part.get("text").isJsonNull()) {
+					blocks.add(new ContentBlock.Text(part.get("text").getAsString()));
+				} else if (part.has("functionCall") && part.get("functionCall").isJsonObject()) {
+					JsonObject fc = part.getAsJsonObject("functionCall");
+					String name = ProviderHttpHelper.optionalString(fc, "name", "");
+					if (name.isBlank()) {
+						throw new IllegalStateException("Gemini functionCall missing name: " + fc);
+					}
+					JsonObject args = fc.has("args") && fc.get("args").isJsonObject()
+							? fc.getAsJsonObject("args")
+							: new JsonObject();
+					blocks.add(new ContentBlock.ToolCall(UUID.randomUUID().toString(), name, args));
+				}
+			}
+		}
+
+		String stopReason = ProviderHttpHelper.optionalString(candidate, "finishReason", "STOP");
+		LlmResponse.Usage usage = LlmResponse.Usage.EMPTY;
+		if (root.has("usageMetadata") && root.get("usageMetadata").isJsonObject()) {
+			JsonObject u = root.getAsJsonObject("usageMetadata");
+			int in = ProviderHttpHelper.optionalInt(u, "promptTokenCount", 0);
+			int out = ProviderHttpHelper.optionalInt(u, "candidatesTokenCount", 0);
+			usage = new LlmResponse.Usage(in, out);
+		}
+
+		return new LlmResponse(blocks, stopReason, usage);
+	}
+}

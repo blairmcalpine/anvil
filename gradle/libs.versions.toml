@@ -1,0 +1,27 @@
+[versions]
+# Minecraft / Fabric (stable as of Dec 2026)
+minecraft = "26.4.1"
+fabric-loader = "0.20.1"
+fabric-loom = "1.20-SNAPSHOT"
+fabric-api = "0.170.0+26.4.1"
+
+# Core libraries
+gson = "2.11.0"
+junit = "5.11.3"
+
+# Quality & formatting
+spotless = "8.12.0"
+checkstyle = "10.26.1"
+
+[libraries]
+minecraft = { module = "com.mojang:minecraft", version.ref = "minecraft" }
+fabric-loader = { module = "net.fabricmc:fabric-loader", version.ref = "fabric-loader" }
+fabric-api = { module = "net.fabricmc.fabric-api:fabric-api", version.ref = "fabric-api" }
+
+gson = { module = "com.google.code.gson:gson", version.ref = "gson" }
+junit-jupiter = { module = "org.junit.jupiter:junit-jupiter", version.ref = "junit" }
+junit-platform-launcher = { module = "org.junit.platform:junit-platform-launcher" }
+
+[plugins]
+fabric-loom = { id = "net.fabricmc.fabric-loom", version.ref = "fabric-loom" }
+spotless = { id = "com.diffplug.spotless", version.ref = "spotless" }

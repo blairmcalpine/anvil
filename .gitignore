@@ -1,0 +1,28 @@
+# Gradle
+.gradle/
+build/
+**/build/
+!gradle/wrapper/gradle-wrapper.jar
+
+# Minecraft / Loom
+run/
+**/run/
+.fabric/
+
+# IDE
+.idea/
+*.iml
+.vscode/
+.settings/
+.classpath
+.project
+
+# Local secrets & sessions
+anvil.json
+sessions/
+*.jsonl
+.env
+.env.*
+
+# OS
+.DS_Store

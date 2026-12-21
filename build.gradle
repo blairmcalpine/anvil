@@ -1,0 +1,48 @@
+plugins {
+	alias(libs.plugins.spotless)
+}
+
+repositories {
+	mavenCentral()
+}
+
+spotless {
+	java {
+		target 'core/src/**/*.java', 'mod/src/**/*.java'
+		removeUnusedImports()
+		importOrder('com', 'dev', 'net', 'org', '', 'java', 'javax', '\\#')
+		leadingSpacesToTabs(4)
+		trimTrailingWhitespace()
+		endWithNewline()
+		formatAnnotations()
+	}
+
+	format 'misc', {
+		target '*.gradle', '*.md', '.gitignore', '.editorconfig', 'config/**/*.xml', 'gradle/libs.versions.toml'
+		trimTrailingWhitespace()
+		endWithNewline()
+	}
+}
+
+subprojects {
+	apply plugin: 'checkstyle'
+
+	group = rootProject.group
+	version = rootProject.version
+
+	repositories {
+		mavenCentral()
+	}
+
+	checkstyle {
+		toolVersion = rootProject.libs.versions.checkstyle.get()
+		configFile = rootProject.file('config/checkstyle/checkstyle.xml')
+		maxWarnings = 0
+		ignoreFailures = false
+	}
+
+	tasks.withType(JavaCompile).configureEach {
+		options.encoding = 'UTF-8'
+		options.compilerArgs.addAll(['-Xlint:all,-serial,-classfile'])
+	}
+}

@@ -1,0 +1,123 @@
+package dev.anvil.core.agent;
+
+import com.google.gson.JsonObject;
+
+import dev.anvil.core.permission.PermissionKind;
+import dev.anvil.core.tool.ToolResult;
+
+import java.util.Objects;
+
+/**
+ * Typed event stream emitted by {@link AgentLoop}.
+ * UI overlays, chat printers, and JSONL session logs all subscribe to this same stream.
+ */
+public sealed interface AgentEvent permits
+		AgentEvent.TurnStart,
+		AgentEvent.AssistantText,
+		AgentEvent.ToolCallStart,
+		AgentEvent.ToolCallEnd,
+		AgentEvent.PermissionChecked,
+		AgentEvent.CompactionPerformed,
+		AgentEvent.TurnEnd,
+		AgentEvent.Error {
+
+	String type();
+
+	record TurnStart(int step, int messageCount) implements AgentEvent {
+		@Override
+		public String type() {
+			return "turn_start";
+		}
+	}
+
+	record AssistantText(String text) implements AgentEvent {
+		public AssistantText {
+			text = text == null ? "" : text;
+		}
+
+		@Override
+		public String type() {
+			return "assistant_text";
+		}
+	}
+
+	record ToolCallStart(String callId, String toolName, JsonObject arguments) implements AgentEvent {
+		public ToolCallStart {
+			Objects.requireNonNull(callId, "callId must not be null");
+			Objects.requireNonNull(toolName, "toolName must not be null");
+			arguments = arguments == null ? new JsonObject() : arguments.deepCopy();
+		}
+
+		@Override
+		public JsonObject arguments() {
+			return arguments.deepCopy();
+		}
+
+		@Override
+		public String type() {
+			return "tool_call_start";
+		}
+	}
+
+	record ToolCallEnd(String callId, String toolName, ToolResult result, long durationMs) implements AgentEvent {
+		public ToolCallEnd {
+			Objects.requireNonNull(callId, "callId must not be null");
+			Objects.requireNonNull(toolName, "toolName must not be null");
+			Objects.requireNonNull(result, "result must not be null");
+		}
+
+		@Override
+		public String type() {
+			return "tool_call_end";
+		}
+	}
+
+	record PermissionChecked(String toolName, PermissionKind kind, boolean allowed) implements AgentEvent {
+		public PermissionChecked {
+			Objects.requireNonNull(toolName, "toolName must not be null");
+			Objects.requireNonNull(kind, "kind must not be null");
+		}
+
+		@Override
+		public String type() {
+			return "permission_checked";
+		}
+	}
+
+	record CompactionPerformed(int beforeMessages, int afterMessages, int estimatedTokensBefore) implements AgentEvent {
+		@Override
+		public String type() {
+			return "compaction_performed";
+		}
+	}
+
+	record TurnEnd(int steps, String finalText, StopReason reason) implements AgentEvent {
+		public TurnEnd {
+			finalText = finalText == null ? "" : finalText;
+			Objects.requireNonNull(reason, "reason must not be null");
+		}
+
+		@Override
+		public String type() {
+			return "turn_end";
+		}
+	}
+
+	record Error(String message) implements AgentEvent {
+		public Error {
+			message = message == null || message.isBlank() ? "Unknown error" : message;
+		}
+
+		@Override
+		public String type() {
+			return "error";
+		}
+	}
+
+	enum StopReason {
+		COMPLETED,
+		MAX_STEPS,
+		CANCELLED,
+		ERROR
+	}
+}
