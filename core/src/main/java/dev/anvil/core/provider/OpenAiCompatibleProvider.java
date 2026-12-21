@@ -80,6 +80,8 @@ public final class OpenAiCompatibleProvider implements LlmProvider {
 			messages.add(sys);
 		}
 
+		List<ContentBlock.Image> pendingToolImages = new ArrayList<>();
+
 		for (Message msg : request.messages()) {
 			if (msg.role() == Role.TOOL) {
 				for (ContentBlock block : msg.blocks()) {
@@ -89,9 +91,18 @@ public final class OpenAiCompatibleProvider implements LlmProvider {
 						toolMsg.addProperty("tool_call_id", tr.toolCallId());
 						toolMsg.addProperty("content", tr.content());
 						messages.add(toolMsg);
+					} else if (block instanceof ContentBlock.Image img) {
+						pendingToolImages.add(img);
 					}
 				}
 				continue;
+			}
+
+			// Flush any images returned by tool results as a follow-up user message
+			// (OpenAI Chat Completions tool messages only accept text content).
+			if (!pendingToolImages.isEmpty()) {
+				messages.add(imageUserMessage(pendingToolImages));
+				pendingToolImages.clear();
 			}
 
 			JsonObject obj = new JsonObject();
@@ -99,7 +110,24 @@ public final class OpenAiCompatibleProvider implements LlmProvider {
 
 			String text = msg.plainText();
 			List<ContentBlock.ToolCall> toolCalls = msg.toolCalls();
-			if (!text.isEmpty() || toolCalls.isEmpty()) {
+			List<ContentBlock.Image> images = msg.blocks().stream()
+					.filter(ContentBlock.Image.class::isInstance)
+					.map(ContentBlock.Image.class::cast)
+					.toList();
+
+			if (!images.isEmpty()) {
+				JsonArray contentArr = new JsonArray();
+				if (!text.isEmpty()) {
+					JsonObject textPart = new JsonObject();
+					textPart.addProperty("type", "text");
+					textPart.addProperty("text", text);
+					contentArr.add(textPart);
+				}
+				for (ContentBlock.Image img : images) {
+					contentArr.add(imageUrlPart(img));
+				}
+				obj.add("content", contentArr);
+			} else if (!text.isEmpty() || toolCalls.isEmpty()) {
 				obj.addProperty("content", text);
 			}
 
@@ -120,6 +148,9 @@ public final class OpenAiCompatibleProvider implements LlmProvider {
 			}
 			messages.add(obj);
 		}
+		if (!pendingToolImages.isEmpty()) {
+			messages.add(imageUserMessage(pendingToolImages));
+		}
 		root.add("messages", messages);
 
 		if (!request.tools().isEmpty()) {
@@ -139,6 +170,26 @@ public final class OpenAiCompatibleProvider implements LlmProvider {
 		}
 
 		return root;
+	}
+
+	private static JsonObject imageUserMessage(List<ContentBlock.Image> images) {
+		JsonArray parts = new JsonArray();
+		for (ContentBlock.Image img : images) {
+			parts.add(imageUrlPart(img));
+		}
+		JsonObject msg = new JsonObject();
+		msg.addProperty("role", "user");
+		msg.add("content", parts);
+		return msg;
+	}
+
+	private static JsonObject imageUrlPart(ContentBlock.Image img) {
+		JsonObject url = new JsonObject();
+		url.addProperty("url", "data:" + img.mimeType() + ";base64," + img.base64Data());
+		JsonObject part = new JsonObject();
+		part.addProperty("type", "image_url");
+		part.add("image_url", url);
+		return part;
 	}
 
 	LlmResponse parseResponse(String rawJson) {

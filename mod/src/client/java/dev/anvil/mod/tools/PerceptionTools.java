@@ -2,7 +2,9 @@ package dev.anvil.mod.tools;
 
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
+import com.mojang.blaze3d.platform.NativeImage;
 
+import dev.anvil.core.message.ContentBlock;
 import dev.anvil.core.permission.PermissionKind;
 import dev.anvil.core.tool.Tool;
 import dev.anvil.core.tool.ToolContext;
@@ -10,9 +12,10 @@ import dev.anvil.core.tool.ToolRegistry;
 import dev.anvil.core.tool.ToolResult;
 import dev.anvil.mod.bridge.GameThreadBridge;
 
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.Screenshot;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.BlockPos;
-import net.minecraft.core.Direction;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.entity.Entity;
@@ -30,12 +33,26 @@ import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.EntityHitResult;
 import net.minecraft.world.phys.HitResult;
 
+import java.awt.Graphics2D;
+import java.awt.RenderingHints;
+import java.awt.image.BufferedImage;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+
+import javax.imageio.IIOImage;
+import javax.imageio.ImageIO;
+import javax.imageio.ImageWriteParam;
+import javax.imageio.ImageWriter;
+import javax.imageio.stream.ImageOutputStream;
 
 import static dev.anvil.mod.tools.ToolSupport.objectSchema;
 import static dev.anvil.mod.tools.ToolSupport.optionalInt;
@@ -46,9 +63,13 @@ import static dev.anvil.mod.tools.ToolSupport.round2;
 import static dev.anvil.mod.tools.ToolSupport.shortId;
 
 /**
- * Read-only perception tools giving the LLM compact, high-signal awareness of the Minecraft world:
- * player state, spatial ASCII surroundings map, crosshair target, point block inspection,
- * filtered block scans, nearby entities, and full inventory.
+ * Read-only perception tools giving the LLM direct, lossless views of the Minecraft world:
+ * <ul>
+ *   <li>{@code capture_screenshot} — real rendered frame from the player's camera (multimodal image)</li>
+ *   <li>{@code read_region} — lossless palette-encoded 3D volume read with exact block IDs and states</li>
+ *   <li>{@code get_player_state}, {@code get_target_info}, {@code get_block_at},
+ *       {@code scan_nearby_blocks}, {@code scan_nearby_entities}, {@code get_inventory}</li>
+ * </ul>
  */
 final class PerceptionTools {
 
@@ -57,9 +78,13 @@ final class PerceptionTools {
 	private static final int DEFAULT_SCAN_RADIUS = 3;
 	private static final int MAX_SCAN_RESULTS = 120;
 
-	private static final int MIN_MAP_RADIUS = 3;
-	private static final int MAX_MAP_RADIUS = 10;
-	private static final int DEFAULT_MAP_RADIUS = 6;
+	private static final int MAX_REGION_VOLUME = 4_096;
+
+	private static final int MIN_SCREENSHOT_WIDTH = 320;
+	private static final int MAX_SCREENSHOT_WIDTH = 1_920;
+	private static final int DEFAULT_SCREENSHOT_WIDTH = 1_024;
+	private static final float JPEG_QUALITY = 0.82f;
+	private static final long SCREENSHOT_TIMEOUT_SECONDS = 5;
 
 	private static final int MIN_ENTITY_RADIUS = 1;
 	private static final int MAX_ENTITY_RADIUS = 32;
@@ -70,13 +95,198 @@ final class PerceptionTools {
 
 	static void registerAll(ToolRegistry registry) {
 		registry
+				.register(captureScreenshotTool())
+				.register(readRegionTool())
 				.register(getPlayerStateTool())
-				.register(getSurroundingsSummaryTool())
 				.register(getTargetInfoTool())
 				.register(getBlockAtTool())
 				.register(scanNearbyBlocksTool())
 				.register(scanNearbyEntitiesTool())
 				.register(getInventoryTool());
+	}
+
+	private static Tool captureScreenshotTool() {
+		return new Tool() {
+			@Override
+			public String name() {
+				return "capture_screenshot";
+			}
+
+			@Override
+			public String description() {
+				return "Capture the current live rendered frame from the player's Minecraft client "
+						+ "as an image attachment. Use this to literally see what is on screen.";
+			}
+
+			@Override
+			public JsonObject parametersSchema() {
+				JsonObject props = new JsonObject();
+				props.add(
+						"maxWidth",
+						property("integer", "Maximum image width in pixels (320 to 1920, default 1024).")
+				);
+				return objectSchema(props);
+			}
+
+			@Override
+			public PermissionKind permissionKind() {
+				return PermissionKind.READ;
+			}
+
+			@Override
+			public ToolResult execute(JsonObject arguments, ToolContext context) {
+				int maxWidth = optionalInt(
+						arguments,
+						"maxWidth",
+						DEFAULT_SCREENSHOT_WIDTH,
+						MIN_SCREENSHOT_WIDTH,
+						MAX_SCREENSHOT_WIDTH
+				);
+
+				CompletableFuture<EncodedScreenshot> captured = new CompletableFuture<>();
+				Minecraft client = Minecraft.getInstance();
+				client.execute(() -> {
+					try {
+						Screenshot.takeScreenshot(client.gameRenderer.mainRenderTarget(), image -> {
+							try (image) {
+								captured.complete(encodeScreenshot(image, maxWidth));
+							} catch (Throwable t) {
+								captured.completeExceptionally(t);
+							}
+						});
+					} catch (Throwable t) {
+						captured.completeExceptionally(t);
+					}
+				});
+
+				try {
+					EncodedScreenshot shot = captured.get(SCREENSHOT_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+					JsonObject meta = new JsonObject();
+					meta.addProperty("width", shot.width);
+					meta.addProperty("height", shot.height);
+					meta.addProperty("mimeType", "image/jpeg");
+					meta.addProperty("bytes", shot.rawByteCount);
+					return ToolResult.okWithImages(
+							"Captured screenshot: " + meta,
+							List.of(new ContentBlock.Image("image/jpeg", shot.base64))
+					);
+				} catch (InterruptedException e) {
+					Thread.currentThread().interrupt();
+					return ToolResult.error("Screenshot capture interrupted.");
+				} catch (Exception e) {
+					return ToolResult.error("Failed to capture screenshot: " + e.getMessage());
+				}
+			}
+		};
+	}
+
+	private static Tool readRegionTool() {
+		return new Tool() {
+			@Override
+			public String name() {
+				return "read_region";
+			}
+
+			@Override
+			public String description() {
+				return "Losslessly read every block in the inclusive box [x1..x2, y1..y2, z1..z2] "
+						+ "(max 4096 blocks). Returns a palette of exact block IDs/states and a flat "
+						+ "'voxels' array of palette indices in (y, z, x) order.";
+			}
+
+			@Override
+			public JsonObject parametersSchema() {
+				JsonObject props = new JsonObject();
+				props.add("x1", property("integer", "First corner X."));
+				props.add("y1", property("integer", "First corner Y."));
+				props.add("z1", property("integer", "First corner Z."));
+				props.add("x2", property("integer", "Opposite corner X."));
+				props.add("y2", property("integer", "Opposite corner Y."));
+				props.add("z2", property("integer", "Opposite corner Z."));
+				return objectSchema(props, "x1", "y1", "z1", "x2", "y2", "z2");
+			}
+
+			@Override
+			public PermissionKind permissionKind() {
+				return PermissionKind.READ;
+			}
+
+			@Override
+			public ToolResult execute(JsonObject arguments, ToolContext context) {
+				int ax = requireInt(arguments, "x1");
+				int ay = requireInt(arguments, "y1");
+				int az = requireInt(arguments, "z1");
+				int bx = requireInt(arguments, "x2");
+				int by = requireInt(arguments, "y2");
+				int bz = requireInt(arguments, "z2");
+
+				int minX = Math.min(ax, bx);
+				int maxX = Math.max(ax, bx);
+				int minY = Math.min(ay, by);
+				int maxY = Math.max(ay, by);
+				int minZ = Math.min(az, bz);
+				int maxZ = Math.max(az, bz);
+
+				long sizeX = (long) maxX - minX + 1;
+				long sizeY = (long) maxY - minY + 1;
+				long sizeZ = (long) maxZ - minZ + 1;
+				long volume = sizeX * sizeY * sizeZ;
+				if (volume > MAX_REGION_VOLUME) {
+					return ToolResult.error(
+							"Region volume " + volume + " exceeds max " + MAX_REGION_VOLUME
+									+ ". Read a smaller box."
+					);
+				}
+
+				return GameThreadBridge.call(client -> {
+					Level level = client.level;
+					if (level == null) {
+						return ToolResult.error("Player is not currently in a world.");
+					}
+
+					Map<String, Integer> paletteIndex = new LinkedHashMap<>();
+					JsonArray palette = new JsonArray();
+					JsonArray voxels = new JsonArray();
+					BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
+
+					for (int y = minY; y <= maxY; y++) {
+						if (context.isCancelled()) {
+							return ToolResult.error("Region read cancelled.");
+						}
+						for (int z = minZ; z <= maxZ; z++) {
+							for (int x = minX; x <= maxX; x++) {
+								cursor.set(x, y, z);
+								BlockState state = level.getBlockState(cursor);
+								String signature = exactStateSignature(state);
+								Integer idx = paletteIndex.get(signature);
+								if (idx == null) {
+									idx = palette.size();
+									paletteIndex.put(signature, idx);
+									palette.add(signature);
+								}
+								voxels.add(idx);
+							}
+						}
+					}
+
+					JsonObject out = new JsonObject();
+					JsonArray min = new JsonArray();
+					min.add(minX);
+					min.add(minY);
+					min.add(minZ);
+					JsonArray max = new JsonArray();
+					max.add(maxX);
+					max.add(maxY);
+					max.add(maxZ);
+					out.add("min", min);
+					out.add("max", max);
+					out.addProperty("order", "y,z,x");
+					out.add("palette", palette);
+					out.add("voxels", voxels);
+					return ToolResult.ok(out.toString());
+				});
+			}
+		};
 	}
 
 	private static Tool getPlayerStateTool() {
@@ -157,104 +367,6 @@ final class PerceptionTools {
 						out.add("statusEffects", effects);
 					}
 					return ToolResult.ok(out.toString());
-				});
-			}
-		};
-	}
-
-	private static Tool getSurroundingsSummaryTool() {
-		return new Tool() {
-			@Override
-			public String name() {
-				return "get_surroundings_summary";
-			}
-
-			@Override
-			public String description() {
-				return "Get a compact top-down ASCII map around the player (eye-level + ground context) "
-						+ "plus counts and nearest coordinates of notable blocks (trees, ores, water, lava, "
-						+ "containers, workstations, beds). Use this first to orient yourself.";
-			}
-
-			@Override
-			public JsonObject parametersSchema() {
-				JsonObject props = new JsonObject();
-				props.add("radius", property("integer", "Horizontal map radius in blocks (3 to 10, default 6)."));
-				return objectSchema(props);
-			}
-
-			@Override
-			public PermissionKind permissionKind() {
-				return PermissionKind.READ;
-			}
-
-			@Override
-			public ToolResult execute(JsonObject arguments, ToolContext context) {
-				int radius = optionalInt(
-						arguments,
-						"radius",
-						DEFAULT_MAP_RADIUS,
-						MIN_MAP_RADIUS,
-						MAX_MAP_RADIUS
-				);
-
-				return GameThreadBridge.call(client -> {
-					LocalPlayer p = client.player;
-					Level level = client.level;
-					if (p == null || level == null) {
-						return ToolResult.error("Player is not currently in a world.");
-					}
-
-					BlockPos origin = p.blockPosition();
-					Direction facing = p.getDirection();
-					StringBuilder sb = new StringBuilder();
-					sb.append("Player at (").append(origin.getX()).append(", ").append(origin.getY())
-							.append(", ").append(origin.getZ()).append(") facing ").append(facing.getName())
-							.append(" | radius=").append(radius).append('\n');
-					sb.append("Top-down map (North=-Z up, West=-X left, @=player, feet level y=")
-							.append(origin.getY()).append("):\n");
-
-					for (int dz = -radius; dz <= radius; dz++) {
-						if (context.isCancelled()) {
-							return ToolResult.error("Surroundings summary cancelled.");
-						}
-						for (int dx = -radius; dx <= radius; dx++) {
-							if (dx == 0 && dz == 0) {
-								sb.append('@');
-								continue;
-							}
-							BlockPos feet = origin.offset(dx, 0, dz);
-							BlockPos head = feet.above();
-							BlockPos below = feet.below();
-							sb.append(classifyColumnCell(level, feet, head, below));
-						}
-						sb.append('\n');
-					}
-
-					sb.append("Legend: @=player .=walkable ^=step_up v=drop #=wall ~=water L=lava ")
-							.append("T=wood/leaves O=ore C=station/container\n");
-
-					Map<String, NotableStats> notable = scanNotableBlocks(level, origin, radius, 4, context);
-					if (notable == null) {
-						return ToolResult.error("Surroundings summary cancelled.");
-					}
-					if (!notable.isEmpty()) {
-						sb.append("Notable nearby blocks:\n");
-						notable.entrySet().stream()
-								.sorted(Comparator.comparingInt(e -> e.getValue().nearestDistSq))
-								.limit(12)
-								.forEach(entry -> {
-									NotableStats st = entry.getValue();
-									sb.append("- ").append(entry.getKey())
-											.append(" x").append(st.count)
-											.append(" (nearest at ").append(st.nearest.getX())
-											.append(", ").append(st.nearest.getY())
-											.append(", ").append(st.nearest.getZ())
-											.append(", dist ").append(round2(Math.sqrt(st.nearestDistSq)))
-											.append(")\n");
-								});
-					}
-					return ToolResult.ok(sb.toString().trim());
 				});
 			}
 		};
@@ -384,7 +496,7 @@ final class PerceptionTools {
 					out.addProperty("air", state.isAir());
 					out.addProperty("fluid", !state.getFluidState().isEmpty());
 					out.addProperty("replaceable", state.canBeReplaced());
-					out.addProperty("solid", isSolidForMovement(level, pos, state));
+					out.addProperty("solid", !state.getCollisionShape(level, pos).isEmpty());
 					out.addProperty("blockLight", level.getBrightness(LightLayer.BLOCK, pos));
 					out.addProperty("skyLight", level.getBrightness(LightLayer.SKY, pos));
 					out.addProperty("canSeeSky", level.canSeeSky(pos));
@@ -648,116 +760,65 @@ final class PerceptionTools {
 		};
 	}
 
-	private static char classifyColumnCell(Level level, BlockPos feet, BlockPos head, BlockPos below) {
-		BlockState feetState = level.getBlockState(feet);
-		BlockState headState = level.getBlockState(head);
-		BlockState belowState = level.getBlockState(below);
+	private static EncodedScreenshot encodeScreenshot(NativeImage nativeImage, int maxWidth) throws IOException {
+		int srcW = nativeImage.getWidth();
+		int srcH = nativeImage.getHeight();
+		BufferedImage full = new BufferedImage(srcW, srcH, BufferedImage.TYPE_INT_RGB);
+		for (int y = 0; y < srcH; y++) {
+			for (int x = 0; x < srcW; x++) {
+				// NativeImage.getPixel returns ARGB; drop alpha for JPEG encoding.
+				full.setRGB(x, y, nativeImage.getPixel(x, y) & 0x00FFFFFF);
+			}
+		}
 
-		char special = specialSymbol(feetState);
-		if (special != 0) {
-			return special;
+		BufferedImage target = full;
+		if (srcW > maxWidth) {
+			int dstW = maxWidth;
+			int dstH = Math.max(1, (int) Math.round((double) srcH * dstW / srcW));
+			target = new BufferedImage(dstW, dstH, BufferedImage.TYPE_INT_RGB);
+			Graphics2D g = target.createGraphics();
+			try {
+				g.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR);
+				g.drawImage(full, 0, 0, dstW, dstH, null);
+			} finally {
+				g.dispose();
+			}
 		}
-		special = specialSymbol(headState);
-		if (special != 0) {
-			return special;
+
+		ByteArrayOutputStream out = new ByteArrayOutputStream();
+		ImageWriter writer = ImageIO.getImageWritersByFormatName("jpeg").next();
+		try (ImageOutputStream ios = ImageIO.createImageOutputStream(out)) {
+			writer.setOutput(ios);
+			ImageWriteParam param = writer.getDefaultWriteParam();
+			param.setCompressionMode(ImageWriteParam.MODE_EXPLICIT);
+			param.setCompressionQuality(JPEG_QUALITY);
+			writer.write(null, new IIOImage(target, null, null), param);
+		} finally {
+			writer.dispose();
 		}
-		boolean feetSolid = isSolidForMovement(level, feet, feetState);
-		boolean headSolid = isSolidForMovement(level, head, headState);
-		boolean belowSolid = isSolidForMovement(level, below, belowState);
-		if (feetSolid && headSolid) {
-			return '#';
-		}
-		if (feetSolid && !headSolid) {
-			return '^';
-		}
-		if (!belowSolid) {
-			char belowSpecial = specialSymbol(belowState);
-			return belowSpecial != 0 ? belowSpecial : 'v';
-		}
-		return '.';
+
+		byte[] bytes = out.toByteArray();
+		return new EncodedScreenshot(
+				target.getWidth(),
+				target.getHeight(),
+				bytes.length,
+				Base64.getEncoder().encodeToString(bytes)
+		);
 	}
 
-	private static boolean isSolidForMovement(Level level, BlockPos pos, BlockState state) {
-		return !state.getCollisionShape(level, pos).isEmpty();
-	}
-
-	private static char specialSymbol(BlockState state) {
-		if (state.isAir()) {
-			return 0;
-		}
+	private static String exactStateSignature(BlockState state) {
 		String id = blockId(state);
-		if (id.contains("water")) {
-			return '~';
+		StringBuilder sb = new StringBuilder(id);
+		boolean[] first = {true};
+		state.getValues().forEach(entry -> {
+			sb.append(first[0] ? '[' : ',');
+			first[0] = false;
+			sb.append(entry.property().getName()).append('=').append(entry.valueName());
+		});
+		if (!first[0]) {
+			sb.append(']');
 		}
-		if (id.contains("lava")) {
-			return 'L';
-		}
-		if (id.endsWith("_log") || id.endsWith("_leaves")) {
-			return 'T';
-		}
-		if (id.contains("_ore")) {
-			return 'O';
-		}
-		if (isContainerOrStation(id)) {
-			return 'C';
-		}
-		return 0;
-	}
-
-	private static Map<String, NotableStats> scanNotableBlocks(
-			Level level,
-			BlockPos origin,
-			int horizRadius,
-			int vertRadius,
-			ToolContext context
-	) {
-		Map<String, NotableStats> notable = new LinkedHashMap<>();
-		for (int dx = -horizRadius; dx <= horizRadius; dx++) {
-			if (context.isCancelled()) {
-				return null;
-			}
-			for (int dy = -vertRadius; dy <= vertRadius; dy++) {
-				for (int dz = -horizRadius; dz <= horizRadius; dz++) {
-					BlockPos pos = origin.offset(dx, dy, dz);
-					BlockState state = level.getBlockState(pos);
-					if (state.isAir()) {
-						continue;
-					}
-					String id = blockId(state);
-					if (!isNotableBlock(id)) {
-						continue;
-					}
-					int distSq = dx * dx + dy * dy + dz * dz;
-					NotableStats stats = notable.computeIfAbsent(id, k -> new NotableStats(pos, distSq));
-					stats.count++;
-					if (distSq < stats.nearestDistSq) {
-						stats.nearest = pos;
-						stats.nearestDistSq = distSq;
-					}
-				}
-			}
-		}
-		return notable;
-	}
-
-	private static boolean isNotableBlock(String id) {
-		return id.contains("_ore")
-				|| id.endsWith("_log")
-				|| id.equals("water")
-				|| id.equals("lava")
-				|| isContainerOrStation(id);
-	}
-
-	private static boolean isContainerOrStation(String id) {
-		return id.contains("chest")
-				|| id.contains("furnace")
-				|| id.contains("crafting_table")
-				|| id.contains("anvil")
-				|| id.contains("bed")
-				|| id.contains("barrel")
-				|| id.contains("smoker")
-				|| id.contains("enchanting_table")
-				|| id.contains("spawner");
+		return sb.toString();
 	}
 
 	private static String classifyEntity(Entity e) {
@@ -814,18 +875,9 @@ final class PerceptionTools {
 		return shortId(BuiltInRegistries.ENTITY_TYPE.getKey(entity.getType()).toString());
 	}
 
+	private record EncodedScreenshot(int width, int height, int rawByteCount, String base64) {}
+
 	private record BlockMatch(BlockPos pos, String id, int distSq) {}
 
 	private record EntityMatch(Entity entity, double distSq) {}
-
-	private static final class NotableStats {
-		int count;
-		BlockPos nearest;
-		int nearestDistSq;
-
-		NotableStats(BlockPos nearest, int nearestDistSq) {
-			this.nearest = nearest;
-			this.nearestDistSq = nearestDistSq;
-		}
-	}
 }

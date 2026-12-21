@@ -104,6 +104,16 @@ public final class AnthropicProvider implements LlmProvider {
 						b.addProperty("text", t.text());
 						content.add(b);
 					}
+					case ContentBlock.Image img -> {
+						JsonObject source = new JsonObject();
+						source.addProperty("type", "base64");
+						source.addProperty("media_type", img.mimeType());
+						source.addProperty("data", img.base64Data());
+						JsonObject b = new JsonObject();
+						b.addProperty("type", "image");
+						b.add("source", source);
+						content.add(b);
+					}
 					case ContentBlock.ToolCall c -> {
 						JsonObject b = new JsonObject();
 						b.addProperty("type", "tool_use");

@@ -5,7 +5,7 @@
 - [ ] **Movement & navigation**: `move_to`, `walk`, `sprint`, `jump`, `sneak`, `swim`, stop/unstuck detection
 - [ ] **Combat & block interaction**: `mine_block`, `place_block`, `attack_entity`, `use_item` (right-click block/entity/air)
 - [ ] **Inventory & hotbar actions**: `select_hotbar_slot`, `swap_slots`, `drop_item`, `eat_food`, `craft_item`, `interact_container` (chests, furnaces, crafting tables)
-- [x] **World awareness (perception)**: `get_player_state` (enriched w/ facing, posture, held items, biome, time, weather, status effects), `get_surroundings_summary` (ASCII top-down map + notable blocks), `scan_nearby_entities`, `get_block_at`, `get_target_info` (crosshair raycast), `scan_nearby_blocks` (with filter), `get_inventory`
+- [x] **World awareness (perception)**: `capture_screenshot` (live rendered frame via multimodal `ContentBlock.Image`), `read_region` (lossless palette-encoded 3D volume read with exact block IDs/states), `get_player_state` (enriched w/ facing, posture, held items, biome, time, weather, status effects), `scan_nearby_entities`, `get_block_at`, `get_target_info` (crosshair raycast), `scan_nearby_blocks` (with filter), `get_inventory`
 - [ ] **Chat awareness**: `get_recent_chat`
 - [ ] **Creative-specific helpers**: `creative_pick_item`, `set_flying`
 

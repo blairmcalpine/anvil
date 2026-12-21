@@ -105,4 +105,35 @@ class ProviderAdaptersTest {
 		assertTrue(truncated.length() < 600);
 		assertTrue(truncated.contains("[truncated]"));
 	}
+
+	@Test
+	void serializesToolResultImagesAcrossAllProviders() {
+		ContentBlock.Image shot = new ContentBlock.Image("image/jpeg", "YWJj");
+		List<Message> messages = List.of(
+				Message.user("What do you see?"),
+				Message.assistant(List.of(new ContentBlock.ToolCall("c1", "capture_screenshot", new JsonObject()))),
+				Message.toolResult("c1", "capture_screenshot", "Captured 1024x576", false, List.of(shot))
+		);
+		LlmRequest req = new LlmRequest("Be helpful", messages, List.of(), 512);
+
+		OpenAiCompatibleProvider openai = new OpenAiCompatibleProvider(new ProviderConfig("openai", "", "k", "gpt-4.1", 30));
+		JsonArray openAiMsgs = openai.buildRequestBody(req).getAsJsonArray("messages");
+		assertEquals(5, openAiMsgs.size()); // system, user, assistant, tool, follow-up user image
+		JsonObject imgPart = openAiMsgs.get(4).getAsJsonObject().getAsJsonArray("content").get(0).getAsJsonObject();
+		assertEquals("image_url", imgPart.get("type").getAsString());
+		assertEquals("data:image/jpeg;base64,YWJj", imgPart.getAsJsonObject("image_url").get("url").getAsString());
+
+		AnthropicProvider anthropic = new AnthropicProvider(new ProviderConfig("anthropic", "", "k", "claude", 30));
+		JsonArray anthropicContent = anthropic.buildRequestBody(req)
+				.getAsJsonArray("messages").get(2).getAsJsonObject().getAsJsonArray("content");
+		assertEquals(2, anthropicContent.size());
+		assertEquals("image", anthropicContent.get(1).getAsJsonObject().get("type").getAsString());
+		assertEquals("YWJj", anthropicContent.get(1).getAsJsonObject().getAsJsonObject("source").get("data").getAsString());
+
+		GeminiProvider gemini = new GeminiProvider(new ProviderConfig("gemini", "", "k", "gemini", 30));
+		JsonArray geminiParts = gemini.buildRequestBody(req)
+				.getAsJsonArray("contents").get(2).getAsJsonObject().getAsJsonArray("parts");
+		assertEquals(2, geminiParts.size());
+		assertEquals("YWJj", geminiParts.get(1).getAsJsonObject().getAsJsonObject("inlineData").get("data").getAsString());
+	}
 }
