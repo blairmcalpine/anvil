@@ -513,7 +513,7 @@ final class WorldEditTools {
 				String item = validateResourceLocation(requireNonBlankString(arguments, "item"), "item");
 				int count = optionalInt(arguments, "count", 1, 1, 6_400);
 				String target = optionalString(arguments, "target", "@s");
-				if (!SAFE_TARGET.matcher(target).matches()) {
+				if (!isValidTarget(target)) {
 					throw new IllegalArgumentException("Invalid target selector: '" + target + "'");
 				}
 				return dispatchCommands(List.of("give " + target + " " + item + " " + count), context);
@@ -600,7 +600,7 @@ final class WorldEditTools {
 		return commands;
 	}
 
-	private static List<String> compilePaletteRegion(JsonObject arguments) {
+	static List<String> compilePaletteRegion(JsonObject arguments) {
 		int[] min = readVec3(arguments, "min");
 		int[] max = readVec3(arguments, "max");
 		int minX = Math.min(min[0], max[0]);
@@ -722,21 +722,25 @@ final class WorldEditTools {
 		}
 	}
 
-	private static String validateResourceLocation(String spec, String field) {
+	static boolean isValidTarget(String target) {
+		return SAFE_TARGET.matcher(target).matches();
+	}
+
+	static String validateResourceLocation(String spec, String field) {
 		if (!SAFE_RESOURCE_LOCATION.matcher(spec).matches()) {
 			throw new IllegalArgumentException("Invalid identifier in '" + field + "': '" + spec + "'");
 		}
 		return spec;
 	}
 
-	private static String validateBlockSpec(String spec, String field) {
+	static String validateBlockSpec(String spec, String field) {
 		if (!SAFE_BLOCK_SPEC.matcher(spec).matches()) {
 			throw new IllegalArgumentException("Invalid block spec in '" + field + "': '" + spec + "'");
 		}
 		return spec;
 	}
 
-	private static String formatPlainDouble(double value) {
+	static String formatPlainDouble(double value) {
 		return BigDecimal.valueOf(value).stripTrailingZeros().toPlainString();
 	}
 }
