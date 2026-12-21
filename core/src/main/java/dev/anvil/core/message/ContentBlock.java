@@ -34,7 +34,7 @@ public sealed interface ContentBlock
 		}
 	}
 
-	record ToolCall(String id, String name, JsonObject arguments) implements ContentBlock {
+	record ToolCall(String id, String name, JsonObject arguments, String thoughtSignature) implements ContentBlock {
 		public ToolCall {
 			Objects.requireNonNull(id, "id must not be null");
 			Objects.requireNonNull(name, "name must not be null");
@@ -42,6 +42,11 @@ public sealed interface ContentBlock
 				throw new IllegalArgumentException("name must not be blank");
 			}
 			arguments = arguments == null ? new JsonObject() : arguments.deepCopy();
+			thoughtSignature = thoughtSignature == null ? "" : thoughtSignature;
+		}
+
+		public ToolCall(String id, String name, JsonObject arguments) {
+			this(id, name, arguments, "");
 		}
 
 		@Override

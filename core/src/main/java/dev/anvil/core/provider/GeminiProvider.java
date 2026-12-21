@@ -90,32 +90,37 @@ public final class GeminiProvider implements LlmProvider {
 			root.add("systemInstruction", sysInstr);
 		}
 
-		// Merge consecutive same-role messages so parallel tool results are sent as one user turn.
+		// Merge consecutive same-role messages so parallel tool results are sent as one user turn,
+		// and place inlineData images AFTER all functionResponse parts.
 		JsonArray contents = new JsonArray();
-		JsonObject previousMsg = null;
+		JsonArray pendingPrimary = null;
+		JsonArray pendingDeferred = null;
 		String previousRole = null;
 
 		for (Message msg : request.messages()) {
 			String role = msg.role() == Role.ASSISTANT ? "model" : "user";
-			JsonArray parts;
-			if (role.equals(previousRole) && previousMsg != null) {
-				parts = previousMsg.getAsJsonArray("parts");
-			} else {
-				JsonObject obj = new JsonObject();
-				obj.addProperty("role", role);
-				parts = new JsonArray();
-				obj.add("parts", parts);
-				contents.add(obj);
-				previousMsg = obj;
+			if (!role.equals(previousRole)) {
+				if (pendingPrimary != null) {
+					flushGeminiTurn(contents, previousRole, pendingPrimary, pendingDeferred);
+				}
+				pendingPrimary = new JsonArray();
+				pendingDeferred = new JsonArray();
 				previousRole = role;
 			}
 
 			for (ContentBlock block : msg.blocks()) {
 				switch (block) {
 					case ContentBlock.Text t -> {
+						if (t.text().isEmpty()) {
+							continue;
+						}
 						JsonObject p = new JsonObject();
 						p.addProperty("text", t.text());
-						parts.add(p);
+						if ("user".equals(role)) {
+							pendingDeferred.add(p);
+						} else {
+							pendingPrimary.add(p);
+						}
 					}
 					case ContentBlock.Image img -> {
 						JsonObject inlineData = new JsonObject();
@@ -123,7 +128,7 @@ public final class GeminiProvider implements LlmProvider {
 						inlineData.addProperty("data", img.base64Data());
 						JsonObject p = new JsonObject();
 						p.add("inlineData", inlineData);
-						parts.add(p);
+						pendingDeferred.add(p);
 					}
 					case ContentBlock.ToolCall c -> {
 						JsonObject fc = new JsonObject();
@@ -131,7 +136,10 @@ public final class GeminiProvider implements LlmProvider {
 						fc.add("args", c.arguments());
 						JsonObject p = new JsonObject();
 						p.add("functionCall", fc);
-						parts.add(p);
+						if (!c.thoughtSignature().isEmpty()) {
+							p.addProperty("thoughtSignature", c.thoughtSignature());
+						}
+						pendingPrimary.add(p);
 					}
 					case ContentBlock.ToolResult r -> {
 						JsonObject resp = new JsonObject();
@@ -142,10 +150,13 @@ public final class GeminiProvider implements LlmProvider {
 						fr.add("response", resp);
 						JsonObject p = new JsonObject();
 						p.add("functionResponse", fr);
-						parts.add(p);
+						pendingPrimary.add(p);
 					}
 				}
 			}
+		}
+		if (pendingPrimary != null) {
+			flushGeminiTurn(contents, previousRole, pendingPrimary, pendingDeferred);
 		}
 		root.add("contents", contents);
 
@@ -155,7 +166,10 @@ public final class GeminiProvider implements LlmProvider {
 				JsonObject d = new JsonObject();
 				d.addProperty("name", spec.name());
 				d.addProperty("description", spec.description());
-				d.add("parameters", spec.parametersSchema());
+				JsonObject schema = spec.parametersSchema();
+				if (hasNonEmptyProperties(schema)) {
+					d.add("parameters", schema);
+				}
 				decls.add(d);
 			}
 			JsonObject toolWrapper = new JsonObject();
@@ -166,6 +180,35 @@ public final class GeminiProvider implements LlmProvider {
 		}
 
 		return root;
+	}
+
+	private static void flushGeminiTurn(
+			JsonArray contents,
+			String role,
+			JsonArray primaryParts,
+			JsonArray deferredParts
+	) {
+		JsonArray parts = new JsonArray();
+		for (JsonElement elem : primaryParts) {
+			parts.add(elem);
+		}
+		for (JsonElement elem : deferredParts) {
+			parts.add(elem);
+		}
+		if (parts.isEmpty()) {
+			return;
+		}
+		JsonObject obj = new JsonObject();
+		obj.addProperty("role", role);
+		obj.add("parts", parts);
+		contents.add(obj);
+	}
+
+	private static boolean hasNonEmptyProperties(JsonObject schema) {
+		return schema != null
+				&& schema.has("properties")
+				&& schema.get("properties").isJsonObject()
+				&& !schema.getAsJsonObject("properties").isEmpty();
 	}
 
 	LlmResponse parseResponse(String rawJson) {
@@ -194,7 +237,13 @@ public final class GeminiProvider implements LlmProvider {
 				}
 				JsonObject part = elem.getAsJsonObject();
 				if (part.has("text") && !part.get("text").isJsonNull()) {
-					blocks.add(new ContentBlock.Text(part.get("text").getAsString()));
+					boolean isThought = part.has("thought")
+							&& part.get("thought").isJsonPrimitive()
+							&& part.get("thought").getAsBoolean();
+					String text = part.get("text").getAsString();
+					if (!isThought && !text.isEmpty()) {
+						blocks.add(new ContentBlock.Text(text));
+					}
 				} else if (part.has("functionCall") && part.get("functionCall").isJsonObject()) {
 					JsonObject fc = part.getAsJsonObject("functionCall");
 					String name = ProviderHttpHelper.optionalString(fc, "name", "");
@@ -204,7 +253,8 @@ public final class GeminiProvider implements LlmProvider {
 					JsonObject args = fc.has("args") && fc.get("args").isJsonObject()
 							? fc.getAsJsonObject("args")
 							: new JsonObject();
-					blocks.add(new ContentBlock.ToolCall(UUID.randomUUID().toString(), name, args));
+					String thoughtSignature = ProviderHttpHelper.optionalString(part, "thoughtSignature", "");
+					blocks.add(new ContentBlock.ToolCall(UUID.randomUUID().toString(), name, args, thoughtSignature));
 				}
 			}
 		}

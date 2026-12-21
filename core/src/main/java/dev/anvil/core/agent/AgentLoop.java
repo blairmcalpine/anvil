@@ -117,24 +117,37 @@ public final class AgentLoop {
 			}
 
 			Message assistantMsg = Message.assistant(response.blocks());
+			String text = assistantMsg.plainText();
+			List<ContentBlock.ToolCall> toolCalls = assistantMsg.toolCalls();
+
+			// Do not persist completely empty assistant messages (e.g. SAFETY / content_filter blocks),
+			// as sending empty content/parts back fails with 400 on Anthropic and Gemini.
+			if (text.isEmpty() && toolCalls.isEmpty()) {
+				return finish(steps, lastText, AgentEvent.StopReason.COMPLETED);
+			}
+
 			appendHistory(assistantMsg);
 
-			String text = assistantMsg.plainText();
 			if (!text.isEmpty()) {
 				lastText = text;
 				emit(new AgentEvent.AssistantText(text));
 			}
 
-			List<ContentBlock.ToolCall> toolCalls = assistantMsg.toolCalls();
 			if (toolCalls.isEmpty()) {
 				return finish(steps, lastText, AgentEvent.StopReason.COMPLETED);
 			}
 
-			for (ContentBlock.ToolCall call : toolCalls) {
+			for (int i = 0; i < toolCalls.size(); i++) {
 				if (abort.get()) {
+					// Close out remaining unexecuted tool calls so the next turn stays protocol-valid
+					// on OpenAI, Anthropic, and Gemini (no orphaned tool_use/tool_calls/functionCall).
+					for (int j = i; j < toolCalls.size(); j++) {
+						ContentBlock.ToolCall skipped = toolCalls.get(j);
+						appendHistory(Message.toolResult(skipped.id(), skipped.name(), "Cancelled before execution.", true));
+					}
 					return finish(steps, lastText, AgentEvent.StopReason.CANCELLED);
 				}
-				executeToolCall(call, abort);
+				executeToolCall(toolCalls.get(i), abort);
 			}
 		}
 
