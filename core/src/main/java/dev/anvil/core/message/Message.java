@@ -29,11 +29,22 @@ public record Message(Role role, List<ContentBlock> blocks, Instant timestamp) {
 	}
 
 	public static Message toolResult(String toolCallId, String toolName, String content, boolean isError) {
-		return new Message(
-				Role.TOOL,
-				List.of(new ContentBlock.ToolResult(toolCallId, toolName, content, isError)),
-				Instant.now()
-		);
+		return toolResult(toolCallId, toolName, content, isError, List.of());
+	}
+
+	public static Message toolResult(
+			String toolCallId,
+			String toolName,
+			String content,
+			boolean isError,
+			List<ContentBlock.Image> images
+	) {
+		List<ContentBlock> blocks = new java.util.ArrayList<>();
+		blocks.add(new ContentBlock.ToolResult(toolCallId, toolName, content, isError));
+		if (images != null) {
+			blocks.addAll(images);
+		}
+		return new Message(Role.TOOL, blocks, Instant.now());
 	}
 
 	public String plainText() {

@@ -9,11 +9,28 @@ import java.util.Objects;
  * Provider adapters translate to/from their native wire formats so provider-specific
  * JSON never leaks into the agent loop, tools, or session logs.
  */
-public sealed interface ContentBlock permits ContentBlock.Text, ContentBlock.ToolCall, ContentBlock.ToolResult {
+public sealed interface ContentBlock
+		permits ContentBlock.Text, ContentBlock.Image, ContentBlock.ToolCall, ContentBlock.ToolResult {
 
 	record Text(String text) implements ContentBlock {
 		public Text {
 			text = text == null ? "" : text;
+		}
+	}
+
+	/**
+	 * Base64-encoded image attachment (e.g. a live Minecraft framebuffer screenshot).
+	 */
+	record Image(String mimeType, String base64Data) implements ContentBlock {
+		public Image {
+			Objects.requireNonNull(mimeType, "mimeType must not be null");
+			Objects.requireNonNull(base64Data, "base64Data must not be null");
+			if (mimeType.isBlank()) {
+				throw new IllegalArgumentException("mimeType must not be blank");
+			}
+			if (base64Data.isBlank()) {
+				throw new IllegalArgumentException("base64Data must not be blank");
+			}
 		}
 	}
 

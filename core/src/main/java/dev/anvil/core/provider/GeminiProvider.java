@@ -117,6 +117,14 @@ public final class GeminiProvider implements LlmProvider {
 						p.addProperty("text", t.text());
 						parts.add(p);
 					}
+					case ContentBlock.Image img -> {
+						JsonObject inlineData = new JsonObject();
+						inlineData.addProperty("mimeType", img.mimeType());
+						inlineData.addProperty("data", img.base64Data());
+						JsonObject p = new JsonObject();
+						p.add("inlineData", inlineData);
+						parts.add(p);
+					}
 					case ContentBlock.ToolCall c -> {
 						JsonObject fc = new JsonObject();
 						fc.addProperty("name", c.name());

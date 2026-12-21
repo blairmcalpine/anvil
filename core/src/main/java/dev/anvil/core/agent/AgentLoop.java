@@ -210,7 +210,7 @@ public final class AgentLoop {
 		result = result.truncateTo(config.maxToolOutputChars());
 		long elapsed = System.currentTimeMillis() - start;
 
-		appendHistory(Message.toolResult(call.id(), call.name(), result.text(), result.isError()));
+		appendHistory(Message.toolResult(call.id(), call.name(), result.text(), result.isError(), result.images()));
 		emit(new AgentEvent.ToolCallEnd(call.id(), call.name(), result, elapsed));
 	}
 
