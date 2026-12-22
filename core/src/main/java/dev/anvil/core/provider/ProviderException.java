@@ -80,6 +80,8 @@ public final class ProviderException extends RuntimeException {
 		if (apiKey != null && apiKey.length() >= 8) {
 			out = out.replace(apiKey, "[REDACTED]");
 		}
-		return out.replaceAll("(?i)(bearer\\s+)[A-Za-z0-9._~+/=-]{8,}", "$1[REDACTED]");
+		return out
+				.replaceAll("(?i)(bearer\\s+)[A-Za-z0-9._~+/=-]{8,}", "$1[REDACTED]")
+				.replaceAll("(?i)([?&](?:api_)?key=)[A-Za-z0-9._~+/=-]{8,}", "$1[REDACTED]");
 	}
 }

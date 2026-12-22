@@ -3,6 +3,7 @@ package dev.anvil.core.agent;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
+import com.google.gson.JsonPrimitive;
 
 import dev.anvil.core.message.ContentBlock;
 import dev.anvil.core.message.Message;
@@ -187,7 +188,7 @@ public final class ContextManager {
 				sb.append(',');
 			}
 			first = false;
-			sb.append('"').append(entry.getKey()).append("\":").append(canonicalJson(entry.getValue()));
+			sb.append(new JsonPrimitive(entry.getKey())).append(':').append(canonicalJson(entry.getValue()));
 		}
 		return sb.append('}').toString();
 	}

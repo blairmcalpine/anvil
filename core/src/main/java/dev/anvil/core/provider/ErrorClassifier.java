@@ -121,10 +121,7 @@ public final class ErrorClassifier {
 		if (status == 413 || (status == 400 && CONTEXT_OVERFLOW_PATTERN.matcher(safeBody).find())) {
 			return ProviderException.ErrorKind.CONTEXT_OVERFLOW;
 		}
-		if (status >= 500) {
-			return ProviderException.ErrorKind.TRANSIENT;
-		}
-		if (TRANSIENT_MESSAGE_PATTERN.matcher(safeBody).find() && status >= 400) {
+		if (status == 408 || status == 425 || status >= 500) {
 			return ProviderException.ErrorKind.TRANSIENT;
 		}
 		return ProviderException.ErrorKind.BAD_REQUEST;
