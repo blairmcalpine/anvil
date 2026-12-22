@@ -77,11 +77,13 @@ public final class ProviderException extends RuntimeException {
 			return "";
 		}
 		String out = text;
-		if (apiKey != null && apiKey.length() >= 8) {
+		if (apiKey != null && !apiKey.isBlank()) {
 			out = out.replace(apiKey, "[REDACTED]");
 		}
 		return out
 				.replaceAll("(?i)(bearer\\s+)[A-Za-z0-9._~+/=-]{8,}", "$1[REDACTED]")
-				.replaceAll("(?i)([?&](?:api_)?key=)[A-Za-z0-9._~+/=-]{8,}", "$1[REDACTED]");
+				.replaceAll("(?i)([?&](?:key|api_key|api-key|access_token)=)[^&\\s]+", "$1[REDACTED]")
+				.replaceAll("(?i)(x-api-key:\\s*)\\S+", "$1[REDACTED]")
+				.replaceAll("sk-[A-Za-z0-9_-]{16,}", "[REDACTED]");
 	}
 }

@@ -188,6 +188,10 @@ public final class AnvilRuntime implements AutoCloseable {
 	public void clearHistory() {
 		AgentSession current = this.session;
 		if (current != null) {
+			if (current.isRunning()) {
+				sayClient("§e[Anvil] Cannot clear while running. Use /anvil stop first.");
+				return;
+			}
 			current.clear();
 			sayClient("§7[Anvil] Conversation history cleared.");
 		}

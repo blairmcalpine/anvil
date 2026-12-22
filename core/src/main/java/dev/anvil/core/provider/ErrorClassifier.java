@@ -58,9 +58,8 @@ public final class ErrorClassifier {
 	) {
 		int status = response.statusCode();
 		String rawBody = response.body() == null ? "" : response.body();
-		String redacted = ProviderException.redactSecrets(
-				ProviderHttpHelper.truncateBody(rawBody),
-				apiKey
+		String redacted = ProviderHttpHelper.truncateBody(
+				ProviderException.redactSecrets(rawBody, apiKey)
 		);
 		Long suggestedDelayMs = parseSuggestedDelayMs(response.headers(), rawBody);
 		ProviderException.ErrorKind kind = classifyStatusAndBody(status, rawBody);

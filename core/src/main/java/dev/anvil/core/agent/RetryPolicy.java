@@ -64,17 +64,18 @@ public record RetryPolicy(
 	 * @return {@code true} if the full delay elapsed, {@code false} if cancelled or interrupted.
 	 */
 	public static boolean sleepInterruptibly(long delayMs, AtomicBoolean cancelled) {
-		long deadline = System.currentTimeMillis() + Math.max(0, delayMs);
+		long deadlineNs = System.nanoTime() + Math.max(0, delayMs) * 1_000_000L;
 		while (true) {
 			if (cancelled != null && cancelled.get()) {
 				return false;
 			}
-			long remaining = deadline - System.currentTimeMillis();
-			if (remaining <= 0) {
+			long remainingNs = deadlineNs - System.nanoTime();
+			if (remainingNs <= 0) {
 				return true;
 			}
+			long sleepMs = Math.min((remainingNs + 999_999L) / 1_000_000L, SLEEP_SLICE_MS);
 			try {
-				Thread.sleep(Math.min(remaining, SLEEP_SLICE_MS));
+				Thread.sleep(Math.max(1, sleepMs));
 			} catch (InterruptedException e) {
 				Thread.currentThread().interrupt();
 				return false;

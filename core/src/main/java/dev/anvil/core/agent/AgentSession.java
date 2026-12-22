@@ -87,8 +87,14 @@ public final class AgentSession {
 			updateTokenEstimate();
 			applyEndState(result.reason());
 			return result;
-		} finally {
+		} catch (RuntimeException e) {
+			lastError = e.getMessage() != null && !e.getMessage().isBlank()
+					? e.getMessage()
+					: e.getClass().getSimpleName();
 			updateTokenEstimate();
+			transition(State.ERROR);
+			throw e;
+		} finally {
 			activeRun.set(false);
 		}
 	}
@@ -100,9 +106,10 @@ public final class AgentSession {
 		if (!activeRun.compareAndSet(false, true)) {
 			throw new IllegalStateException("Session is already running.");
 		}
-		if (loop.history().isEmpty()) {
+		State current = state.get();
+		if (loop.history().isEmpty() || (current != State.ERROR && current != State.STOPPED)) {
 			activeRun.set(false);
-			throw new IllegalStateException("Nothing to resume — session history is empty.");
+			throw new IllegalStateException("Nothing to resume.");
 		}
 		AtomicBoolean cancel = new AtomicBoolean(false);
 		activeCancel = cancel;
@@ -113,8 +120,14 @@ public final class AgentSession {
 			updateTokenEstimate();
 			applyEndState(result.reason());
 			return result;
-		} finally {
+		} catch (RuntimeException e) {
+			lastError = e.getMessage() != null && !e.getMessage().isBlank()
+					? e.getMessage()
+					: e.getClass().getSimpleName();
 			updateTokenEstimate();
+			transition(State.ERROR);
+			throw e;
+		} finally {
 			activeRun.set(false);
 		}
 	}
@@ -136,6 +149,9 @@ public final class AgentSession {
 	}
 
 	public void clear() {
+		if (activeRun.get()) {
+			throw new IllegalStateException("Cannot clear history while a run is active. Stop it first.");
+		}
 		steerQueue.clear();
 		loop.clearHistory();
 		lastError = "";
@@ -172,6 +188,8 @@ public final class AgentSession {
 		switch (event) {
 			case AgentEvent.RetryScheduled r -> transition(State.RETRYING);
 			case AgentEvent.TurnStart t -> transition(State.RUNNING);
+			case AgentEvent.AssistantText t -> transition(State.RUNNING);
+			case AgentEvent.ToolCallStart t -> transition(State.RUNNING);
 			case AgentEvent.Error err -> lastError = err.message();
 			default -> {
 			}

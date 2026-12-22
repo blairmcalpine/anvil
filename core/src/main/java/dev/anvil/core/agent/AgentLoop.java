@@ -88,7 +88,10 @@ public final class AgentLoop {
 		if (userPrompt.isBlank()) {
 			throw new IllegalArgumentException("userPrompt must not be blank");
 		}
-		appendHistory(Message.user(userPrompt));
+		synchronized (historyLock) {
+			recentCallSignatures.clear();
+			history.add(Message.user(userPrompt));
+		}
 		return continueRun(cancelled, steerSupplier);
 	}
 
@@ -342,39 +345,39 @@ public final class AgentLoop {
 		long start = System.currentTimeMillis();
 
 		ToolResult result;
-		if (isDoomLoop(call)) {
-			emit(new AgentEvent.DoomLoopDetected(call.name(), config.doomLoopThreshold()));
-			result = ToolResult.error(
-					"Repeated identical tool call '" + call.name() + "' " + config.doomLoopThreshold()
-							+ " times in a row. Stop repeating it and try a different approach or explain the blocker."
-			);
-		} else {
-			Optional<Tool> maybeTool = tools.get(call.name());
-			if (maybeTool.isEmpty()) {
-				result = ToolResult.error("Unknown tool: " + call.name());
+		try {
+			if (isDoomLoop(call)) {
+				emit(new AgentEvent.DoomLoopDetected(call.name(), config.doomLoopThreshold()));
+				result = ToolResult.error(
+						"Repeated identical tool call '" + call.name() + "' " + config.doomLoopThreshold()
+								+ " times in a row. Stop repeating it and try a different approach or explain the blocker."
+				);
 			} else {
-				Tool tool = maybeTool.get();
-				boolean allowed = permissions.isPermitted(tool.permissionKind(), tool.name(), call.arguments());
-				emit(new AgentEvent.PermissionChecked(tool.name(), tool.permissionKind(), allowed));
-
-				if (!allowed) {
-					result = ToolResult.error("Permission denied for tool '" + tool.name()
-							+ "' (category: " + tool.permissionKind() + ").");
+				Optional<Tool> maybeTool = tools.get(call.name());
+				if (maybeTool.isEmpty()) {
+					result = ToolResult.error("Unknown tool: " + call.name());
 				} else {
-					try {
+					Tool tool = maybeTool.get();
+					boolean allowed = permissions.isPermitted(tool.permissionKind(), tool.name(), call.arguments());
+					emit(new AgentEvent.PermissionChecked(tool.name(), tool.permissionKind(), allowed));
+
+					if (!allowed) {
+						result = ToolResult.error("Permission denied for tool '" + tool.name()
+								+ "' (category: " + tool.permissionKind() + ").");
+					} else {
 						ToolContext ctx = new ToolContext(abort, msg -> emit(new AgentEvent.AssistantText("[tool] " + msg)));
 						result = tool.execute(call.arguments(), ctx);
 						if (result == null) {
 							result = ToolResult.ok("");
 						}
-					} catch (Exception e) {
-						String err = e.getMessage() != null && !e.getMessage().isBlank()
-								? e.getMessage()
-								: e.getClass().getSimpleName();
-						result = ToolResult.error("Tool failed: " + err);
 					}
 				}
 			}
+		} catch (Exception e) {
+			String err = e.getMessage() != null && !e.getMessage().isBlank()
+					? e.getMessage()
+					: e.getClass().getSimpleName();
+			result = ToolResult.error("Tool failed: " + err);
 		}
 
 		result = result.truncateTo(config.maxToolOutputChars());
