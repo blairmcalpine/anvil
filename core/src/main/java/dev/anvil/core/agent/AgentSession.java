@@ -159,6 +159,16 @@ public final class AgentSession {
 		transition(State.IDLE);
 	}
 
+	public void restoreHistory(List<Message> messages) {
+		if (activeRun.get()) {
+			throw new IllegalStateException("Cannot restore history while a run is active.");
+		}
+		Objects.requireNonNull(messages, "messages must not be null");
+		loop.replaceHistory(messages);
+		updateTokenEstimate();
+		transition(messages.isEmpty() ? State.IDLE : State.STOPPED);
+	}
+
 	public Snapshot snapshot() {
 		List<Message> hist = loop.history();
 		return new Snapshot(

@@ -4,11 +4,13 @@ import dev.anvil.core.agent.AgentConfig;
 import dev.anvil.core.agent.AgentEvent;
 import dev.anvil.core.agent.AgentSession;
 import dev.anvil.core.agent.RetryPolicy;
+import dev.anvil.core.message.Message;
 import dev.anvil.core.permission.PermissionPolicy;
 import dev.anvil.core.provider.LlmProvider;
 import dev.anvil.core.provider.ProviderConfig;
 import dev.anvil.core.provider.ProviderFactory;
 import dev.anvil.core.session.SessionLog;
+import dev.anvil.core.session.SessionSnapshotStore;
 import dev.anvil.core.tool.ToolRegistry;
 import dev.anvil.core.tool.ToolResult;
 import dev.anvil.mod.config.AnvilConfig;
@@ -22,6 +24,7 @@ import java.io.IOException;
 import java.nio.file.Path;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
+import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -205,7 +208,9 @@ public final class AnvilRuntime implements AutoCloseable {
 		this.config = loaded;
 		this.providerConfig = nextProviderConfig;
 		this.permissionPolicy = permissions;
-		this.session = new AgentSession(provider, tools, permissions, agentConfig, this::onEvent);
+		AgentSession nextSession = new AgentSession(provider, tools, permissions, agentConfig, this::onEvent);
+		this.session = nextSession;
+		restoreSessionSnapshot(nextSession);
 	}
 
 	public void ask(String prompt) {
@@ -283,7 +288,43 @@ public final class AnvilRuntime implements AutoCloseable {
 			}
 			current.clear();
 			transcript.clear();
+			try {
+				SessionSnapshotStore.deleteIfExists(snapshotPath());
+			} catch (IOException e) {
+				LOG.log(Level.WARNING, "Failed to delete session snapshot", e);
+			}
 			sayClient("§7[Anvil] Conversation history cleared.");
+		}
+	}
+
+	private Path snapshotPath() {
+		return configDir.resolve("sessions").resolve("latest-session.json");
+	}
+
+	private void restoreSessionSnapshot(AgentSession target) {
+		try {
+			List<Message> saved = SessionSnapshotStore.load(snapshotPath());
+			if (!saved.isEmpty()) {
+				target.restoreHistory(saved);
+				transcript.add(
+						TranscriptStore.EntryKind.SYSTEM,
+						"Restored previous session (" + saved.size() + " messages). Press Resume or send a prompt."
+				);
+			}
+		} catch (Exception e) {
+			LOG.log(Level.WARNING, "Failed to restore previous session snapshot", e);
+		}
+	}
+
+	private void persistSessionSnapshot() {
+		AgentSession current = this.session;
+		if (current == null) {
+			return;
+		}
+		try {
+			SessionSnapshotStore.save(snapshotPath(), current.history());
+		} catch (IOException e) {
+			LOG.log(Level.WARNING, "Failed to save session snapshot", e);
 		}
 	}
 
@@ -383,6 +424,9 @@ public final class AnvilRuntime implements AutoCloseable {
 		AgentSession current = this.session;
 		if (current != null) {
 			transcript.setEstimatedTokens(current.snapshot().estimatedTokens());
+		}
+		if (event instanceof AgentEvent.TurnEnd) {
+			persistSessionSnapshot();
 		}
 	}
 

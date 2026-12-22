@@ -79,6 +79,15 @@ public final class AgentLoop {
 		}
 	}
 
+	public void replaceHistory(List<Message> messages) {
+		Objects.requireNonNull(messages, "messages must not be null");
+		synchronized (historyLock) {
+			history.clear();
+			history.addAll(messages);
+			recentCallSignatures.clear();
+		}
+	}
+
 	public RunResult run(String userPrompt, AtomicBoolean cancelled) {
 		return run(userPrompt, cancelled, List::of);
 	}
