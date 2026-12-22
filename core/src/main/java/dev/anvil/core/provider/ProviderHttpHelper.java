@@ -104,12 +104,42 @@ final class ProviderHttpHelper {
 		if (cancelled != null && cancelled.get()) {
 			throw new CancellationException(providerLabel + " request cancelled before sending");
 		}
-		HttpResponse<InputStream> response = client.send(request, HttpResponse.BodyHandlers.ofInputStream());
+		CompletableFuture<HttpResponse<InputStream>> future =
+				client.sendAsync(request, HttpResponse.BodyHandlers.ofInputStream());
+		HttpResponse<InputStream> response;
+		while (true) {
+			if (cancelled != null && cancelled.get()) {
+				future.cancel(true);
+				throw new CancellationException(providerLabel + " request cancelled");
+			}
+			try {
+				response = future.get(CANCEL_POLL_MS, TimeUnit.MILLISECONDS);
+				break;
+			} catch (TimeoutException ignored) {
+				// Keep polling until headers arrive or cancellation is requested.
+			} catch (CancellationException e) {
+				throw new CancellationException(providerLabel + " request cancelled");
+			} catch (ExecutionException e) {
+				Throwable cause = e.getCause();
+				if (cause instanceof IOException io) {
+					throw io;
+				}
+				if (cause instanceof InterruptedException ie) {
+					Thread.currentThread().interrupt();
+					throw ie;
+				}
+				if (cause instanceof RuntimeException re) {
+					throw re;
+				}
+				throw new IOException(providerLabel + " HTTP failure: " + cause.getMessage(), cause);
+			}
+		}
+
 		int status = response.statusCode();
 		if (status < 200 || status >= 300) {
 			String body;
 			try (InputStream in = response.body()) {
-				body = new String(in.readAllBytes(), StandardCharsets.UTF_8);
+				body = new String(in.readNBytes(MAX_ERROR_BODY_CHARS * 4), StandardCharsets.UTF_8);
 			}
 			throw ErrorClassifier.fromHttpResponse(new StringBodyResponse(response, body), providerLabel, apiKey);
 		}

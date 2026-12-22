@@ -422,6 +422,7 @@ public final class AnvilRuntime implements AutoCloseable {
 				sayClient("§e[Anvil] " + msg);
 			}
 			case AgentEvent.Error err -> {
+				transcript.endAssistantStream();
 				transcript.add(TranscriptStore.EntryKind.ERROR, err.message());
 				transcript.setStatus("Error — press Resume");
 				sayClient("§c[Anvil] Error: " + err.message() + " §7(use /anvil resume to retry)");
@@ -431,10 +432,12 @@ public final class AnvilRuntime implements AutoCloseable {
 				transcript.setStatus("Idle");
 			}
 			case AgentEvent.TurnEnd end when end.reason() == AgentEvent.StopReason.MAX_STEPS -> {
+				transcript.endAssistantStream();
 				transcript.setStatus("Max steps — press Resume");
 				sayClient("§e[Anvil] Reached max steps (" + end.steps() + "). Use /anvil resume to continue.");
 			}
 			case AgentEvent.TurnEnd end when end.reason() == AgentEvent.StopReason.CANCELLED -> {
+				transcript.endAssistantStream();
 				transcript.setStatus("Stopped — press Resume");
 				sayClient("§7[Anvil] Stopped. Use /anvil resume to continue.");
 			}

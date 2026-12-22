@@ -124,6 +124,12 @@ public final class AnthropicProvider implements LlmProvider {
 							ToolFragment frag = new ToolFragment();
 							frag.id = ProviderHttpHelper.optionalString(block, "id", "");
 							frag.name = ProviderHttpHelper.optionalString(block, "name", "");
+							if (block.has("input") && block.get("input").isJsonObject()) {
+								JsonObject initialInput = block.getAsJsonObject("input");
+								if (!initialInput.isEmpty()) {
+									frag.fallbackInput = initialInput.deepCopy();
+								}
+							}
 							toolBlocks.put(idx, frag);
 						}
 					}
@@ -172,9 +178,9 @@ public final class AnthropicProvider implements LlmProvider {
 					continue;
 				}
 				String raw = frag.json.toString();
-				JsonObject args = raw.isBlank()
-						? new JsonObject()
-						: ProviderHttpHelper.parseJsonObject(raw, "Anthropic streamed tool_use input");
+				JsonObject args = !raw.isBlank()
+						? ProviderHttpHelper.parseJsonObject(raw, "Anthropic streamed tool_use input")
+						: (frag.fallbackInput != null ? frag.fallbackInput : new JsonObject());
 				blocks.add(new ContentBlock.ToolCall(frag.id, frag.name, args));
 			}
 			return new LlmResponse(blocks, stopReason, LlmResponse.Usage.EMPTY);
@@ -183,6 +189,7 @@ public final class AnthropicProvider implements LlmProvider {
 		private static final class ToolFragment {
 			String id = "";
 			String name = "";
+			JsonObject fallbackInput;
 			final StringBuilder json = new StringBuilder();
 		}
 	}

@@ -78,6 +78,9 @@ public final class TranscriptStore {
 				entries.set(entries.size() - 1, new Entry(last.id(), EntryKind.ASSISTANT, last.text() + delta));
 				return;
 			}
+			if (delta.isBlank()) {
+				return;
+			}
 			if (entries.size() >= MAX_ENTRIES) {
 				entries.removeFirst();
 			}
@@ -101,6 +104,7 @@ public final class TranscriptStore {
 	public void clear() {
 		cancelPendingApproval();
 		synchronized (lock) {
+			streamingAssistant = false;
 			entries.clear();
 		}
 		status = "Idle";
