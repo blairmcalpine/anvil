@@ -17,8 +17,11 @@ import java.net.http.HttpResponse;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
+import java.util.TreeMap;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 
 /**
  * Adapter for the Anthropic Messages API (Claude).
@@ -64,6 +67,124 @@ public final class AnthropicProvider implements LlmProvider {
 		HttpResponse<String> response = ProviderHttpHelper.send(http, reqBuilder.build(), cancelled, "Anthropic");
 		ProviderHttpHelper.ensureSuccess(response, "Anthropic", config.apiKey());
 		return parseResponse(response.body());
+	}
+
+	@Override
+	public LlmResponse complete(LlmRequest request, AtomicBoolean cancelled, Consumer<String> onTextDelta)
+			throws Exception {
+		Objects.requireNonNull(request, "request must not be null");
+		JsonObject body = buildRequestBody(request);
+		body.addProperty("stream", true);
+		String endpoint = config.resolvedBaseUrl() + "/v1/messages";
+
+		HttpRequest.Builder reqBuilder = HttpRequest.newBuilder()
+				.uri(URI.create(endpoint))
+				.timeout(Duration.ofSeconds(config.timeoutSeconds()))
+				.header("Content-Type", "application/json")
+				.header("Accept", "text/event-stream")
+				.header("anthropic-version", ANTHROPIC_VERSION)
+				.POST(HttpRequest.BodyPublishers.ofString(GSON.toJson(body)));
+		if (!config.apiKey().isEmpty()) {
+			reqBuilder.header("x-api-key", config.apiKey());
+		}
+
+		AnthropicStreamAccumulator acc = new AnthropicStreamAccumulator(onTextDelta);
+		ProviderHttpHelper.streamSse(http, reqBuilder.build(), cancelled, "Anthropic", config.apiKey(), acc::accept);
+		return acc.build();
+	}
+
+	static final class AnthropicStreamAccumulator {
+		private final Consumer<String> onTextDelta;
+		private final Map<Integer, StringBuilder> textBlocks = new TreeMap<>();
+		private final Map<Integer, ToolFragment> toolBlocks = new TreeMap<>();
+		private String stopReason = "end_turn";
+
+		AnthropicStreamAccumulator(Consumer<String> onTextDelta) {
+			this.onTextDelta = onTextDelta != null ? onTextDelta : s -> {};
+		}
+
+		void accept(String jsonLine) {
+			JsonObject event = ProviderHttpHelper.parseJsonObject(jsonLine, "Anthropic stream");
+			String type = ProviderHttpHelper.optionalString(event, "type", "");
+			int idx = ProviderHttpHelper.optionalInt(event, "index", 0);
+
+			switch (type) {
+				case "content_block_start" -> {
+					if (event.has("content_block") && event.get("content_block").isJsonObject()) {
+						JsonObject block = event.getAsJsonObject("content_block");
+						String bType = ProviderHttpHelper.optionalString(block, "type", "");
+						if ("text".equals(bType)) {
+							String initial = ProviderHttpHelper.optionalString(block, "text", "");
+							StringBuilder sb = textBlocks.computeIfAbsent(idx, k -> new StringBuilder());
+							if (!initial.isEmpty()) {
+								sb.append(initial);
+								onTextDelta.accept(initial);
+							}
+						} else if ("tool_use".equals(bType)) {
+							ToolFragment frag = new ToolFragment();
+							frag.id = ProviderHttpHelper.optionalString(block, "id", "");
+							frag.name = ProviderHttpHelper.optionalString(block, "name", "");
+							toolBlocks.put(idx, frag);
+						}
+					}
+				}
+				case "content_block_delta" -> {
+					if (event.has("delta") && event.get("delta").isJsonObject()) {
+						JsonObject delta = event.getAsJsonObject("delta");
+						String dType = ProviderHttpHelper.optionalString(delta, "type", "");
+						if ("text_delta".equals(dType)) {
+							String part = ProviderHttpHelper.optionalString(delta, "text", "");
+							if (!part.isEmpty()) {
+								textBlocks.computeIfAbsent(idx, k -> new StringBuilder()).append(part);
+								onTextDelta.accept(part);
+							}
+						} else if ("input_json_delta".equals(dType)) {
+							String partial = ProviderHttpHelper.optionalString(delta, "partial_json", "");
+							ToolFragment frag = toolBlocks.get(idx);
+							if (frag != null && !partial.isEmpty()) {
+								frag.json.append(partial);
+							}
+						}
+					}
+				}
+				case "message_delta" -> {
+					if (event.has("delta") && event.get("delta").isJsonObject()) {
+						String stop = ProviderHttpHelper.optionalString(event.getAsJsonObject("delta"), "stop_reason", "");
+						if (!stop.isEmpty()) {
+							stopReason = stop;
+						}
+					}
+				}
+				default -> {
+				}
+			}
+		}
+
+		LlmResponse build() {
+			List<ContentBlock> blocks = new ArrayList<>();
+			for (StringBuilder sb : textBlocks.values()) {
+				if (!sb.isEmpty()) {
+					blocks.add(new ContentBlock.Text(sb.toString()));
+				}
+			}
+			for (ToolFragment frag : toolBlocks.values()) {
+				if (frag.id.isBlank() || frag.name.isBlank()) {
+					continue;
+				}
+				String raw = frag.json.toString();
+				JsonObject args = raw.isBlank()
+						? new JsonObject()
+						: ProviderHttpHelper.parseJsonObject(raw, "Anthropic streamed tool_use input");
+				blocks.add(new ContentBlock.ToolCall(frag.id, frag.name, args));
+			}
+			return new LlmResponse(blocks, stopReason, LlmResponse.Usage.EMPTY);
+		}
+
+		private static final class ToolFragment {
+			String id = "";
+			String name = "";
+			final StringBuilder json = new StringBuilder();
+		}
 	}
 
 	JsonObject buildRequestBody(LlmRequest request) {

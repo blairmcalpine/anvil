@@ -22,6 +22,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 
 /**
  * Adapter for the Google Gemini generateContent API.
@@ -66,6 +67,100 @@ public final class GeminiProvider implements LlmProvider {
 		HttpResponse<String> response = ProviderHttpHelper.send(http, reqBuilder.build(), cancelled, "Gemini");
 		ProviderHttpHelper.ensureSuccess(response, "Gemini", config.apiKey());
 		return parseResponse(response.body());
+	}
+
+	@Override
+	public LlmResponse complete(LlmRequest request, AtomicBoolean cancelled, Consumer<String> onTextDelta)
+			throws Exception {
+		Objects.requireNonNull(request, "request must not be null");
+		JsonObject body = buildRequestBody(request);
+		String encodedModel = URLEncoder.encode(config.model(), StandardCharsets.UTF_8).replace("+", "%20");
+		URI endpoint = URI.create(
+				config.resolvedBaseUrl() + "/v1beta/models/" + encodedModel + ":streamGenerateContent?alt=sse"
+		);
+
+		HttpRequest.Builder reqBuilder = HttpRequest.newBuilder()
+				.uri(endpoint)
+				.timeout(Duration.ofSeconds(config.timeoutSeconds()))
+				.header("Content-Type", "application/json")
+				.header("Accept", "text/event-stream")
+				.POST(HttpRequest.BodyPublishers.ofString(GSON.toJson(body)));
+		if (!config.apiKey().isEmpty()) {
+			reqBuilder.header("x-goog-api-key", config.apiKey());
+		}
+
+		GeminiStreamAccumulator acc = new GeminiStreamAccumulator(onTextDelta);
+		ProviderHttpHelper.streamSse(http, reqBuilder.build(), cancelled, "Gemini", config.apiKey(), acc::accept);
+		return acc.build();
+	}
+
+	static final class GeminiStreamAccumulator {
+		private final Consumer<String> onTextDelta;
+		private final StringBuilder text = new StringBuilder();
+		private final List<ContentBlock.ToolCall> toolCalls = new ArrayList<>();
+		private String stopReason = "STOP";
+
+		GeminiStreamAccumulator(Consumer<String> onTextDelta) {
+			this.onTextDelta = onTextDelta != null ? onTextDelta : s -> {};
+		}
+
+		void accept(String jsonLine) {
+			JsonObject chunk = ProviderHttpHelper.parseJsonObject(jsonLine, "Gemini stream");
+			if (!chunk.has("candidates") || !chunk.get("candidates").isJsonArray()) {
+				return;
+			}
+			JsonArray candidates = chunk.getAsJsonArray("candidates");
+			if (candidates.isEmpty() || !candidates.get(0).isJsonObject()) {
+				return;
+			}
+			JsonObject candidate = candidates.get(0).getAsJsonObject();
+			String finish = ProviderHttpHelper.optionalString(candidate, "finishReason", "");
+			if (!finish.isEmpty()) {
+				stopReason = finish;
+			}
+			JsonObject content = candidate.has("content") && candidate.get("content").isJsonObject()
+					? candidate.getAsJsonObject("content")
+					: null;
+			if (content == null || !content.has("parts") || !content.get("parts").isJsonArray()) {
+				return;
+			}
+			for (JsonElement elem : content.getAsJsonArray("parts")) {
+				if (!elem.isJsonObject()) {
+					continue;
+				}
+				JsonObject part = elem.getAsJsonObject();
+				if (part.has("text") && !part.get("text").isJsonNull()) {
+					boolean isThought = part.has("thought")
+							&& part.get("thought").isJsonPrimitive()
+							&& part.get("thought").getAsBoolean();
+					String t = part.get("text").getAsString();
+					if (!isThought && !t.isEmpty()) {
+						text.append(t);
+						onTextDelta.accept(t);
+					}
+				} else if (part.has("functionCall") && part.get("functionCall").isJsonObject()) {
+					JsonObject fc = part.getAsJsonObject("functionCall");
+					String name = ProviderHttpHelper.optionalString(fc, "name", "");
+					if (name.isBlank()) {
+						continue;
+					}
+					JsonObject args = fc.has("args") && fc.get("args").isJsonObject()
+							? fc.getAsJsonObject("args")
+							: new JsonObject();
+					String thoughtSignature = ProviderHttpHelper.optionalString(part, "thoughtSignature", "");
+					toolCalls.add(new ContentBlock.ToolCall(UUID.randomUUID().toString(), name, args, thoughtSignature));
+				}
+			}
+		}
+
+		LlmResponse build() {
+			List<ContentBlock> blocks = new ArrayList<>();
+			if (!text.isEmpty()) {
+				blocks.add(new ContentBlock.Text(text.toString()));
+			}
+			blocks.addAll(toolCalls);
+			return new LlmResponse(blocks, stopReason, LlmResponse.Usage.EMPTY);
+		}
 	}
 
 	URI buildEndpointUri() {

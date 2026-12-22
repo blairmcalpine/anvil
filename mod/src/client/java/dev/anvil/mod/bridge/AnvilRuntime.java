@@ -395,6 +395,10 @@ public final class AnvilRuntime implements AutoCloseable {
 		}
 
 		switch (event) {
+			case AgentEvent.TextDelta delta -> {
+				transcript.appendAssistantDelta(delta.delta());
+				transcript.setStatus("Streaming...");
+			}
 			case AgentEvent.AssistantText text -> {
 				transcript.add(TranscriptStore.EntryKind.ASSISTANT, text.text());
 				transcript.setStatus("Thinking...");
@@ -423,6 +427,7 @@ public final class AnvilRuntime implements AutoCloseable {
 				sayClient("§c[Anvil] Error: " + err.message() + " §7(use /anvil resume to retry)");
 			}
 			case AgentEvent.TurnEnd end when end.reason() == AgentEvent.StopReason.COMPLETED -> {
+				transcript.endAssistantStream();
 				transcript.setStatus("Idle");
 			}
 			case AgentEvent.TurnEnd end when end.reason() == AgentEvent.StopReason.MAX_STEPS -> {
