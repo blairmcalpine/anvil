@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.4.0](https://github.com/blairmcalpine/anvil/compare/v0.3.0...v0.4.0) (2026-12-22)
+
+
+### Features
+
+* add curated build palettes and persistent session snapshots ([#19](https://github.com/blairmcalpine/anvil/issues/19)) ([7bc1e10](https://github.com/blairmcalpine/anvil/commit/7bc1e10a33c8ce926090de075e563f01f5d54ddb))
+* add immediate SSE read cancellation, tool duration badges, and V2 README ([#21](https://github.com/blairmcalpine/anvil/issues/21)) ([ef5283f](https://github.com/blairmcalpine/anvil/commit/ef5283f50eda867334b538918e65d2cea795ea51))
+* add multi-view isometric render_region and UI-only entrypoint ([#16](https://github.com/blairmcalpine/anvil/issues/16)) ([7ac612b](https://github.com/blairmcalpine/anvil/commit/7ac612be6f3a1a01e02a9603d746f0256f676455))
+* add SSE streaming responses across all providers ([#20](https://github.com/blairmcalpine/anvil/issues/20)) ([995adfb](https://github.com/blairmcalpine/anvil/commit/995adfbb4638a4c9bb60bac6c98b8152bb7c441a))
+* render stair, slab, door, and fence silhouettes and quiet chat when UI is open ([#18](https://github.com/blairmcalpine/anvil/issues/18)) ([21b3bca](https://github.com/blairmcalpine/anvil/commit/21b3bcad997532fff8a1ef49200e58f181856fb8))
+
 ## [0.3.0](https://github.com/blairmcalpine/anvil/compare/v0.2.1...v0.3.0) (2026-12-22)
 
 
