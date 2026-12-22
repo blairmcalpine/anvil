@@ -7,6 +7,7 @@ import dev.anvil.mod.bridge.ChatHistory;
 import dev.anvil.mod.bridge.CommandDispatcher;
 import dev.anvil.mod.bridge.UndoHistory;
 import dev.anvil.mod.ui.AnvilScreen;
+import dev.anvil.mod.ui.AnvilSettingsScreen;
 
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
@@ -55,6 +56,12 @@ public final class AnvilClientMod implements ClientModInitializer {
 								.executes(ctx -> {
 									Minecraft client = ctx.getSource().getClient();
 									client.execute(() -> client.gui.setScreen(new AnvilScreen(runtime, runtime.transcript())));
+									return 1;
+								}))
+						.then(ClientCommands.literal("settings")
+								.executes(ctx -> {
+									Minecraft client = ctx.getSource().getClient();
+									client.execute(() -> client.gui.setScreen(new AnvilSettingsScreen(runtime, null)));
 									return 1;
 								}))
 						.then(ClientCommands.literal("ask")

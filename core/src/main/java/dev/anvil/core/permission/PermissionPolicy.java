@@ -55,9 +55,15 @@ public final class PermissionPolicy {
 		return new PermissionPolicy(rules, (k, t, a) -> true);
 	}
 
-	public PermissionDecision decisionFor(PermissionKind kind) {
+	public synchronized PermissionDecision decisionFor(PermissionKind kind) {
 		Objects.requireNonNull(kind, "kind must not be null");
 		return rules.getOrDefault(kind, PermissionDecision.ASK);
+	}
+
+	public synchronized void setRule(PermissionKind kind, PermissionDecision decision) {
+		Objects.requireNonNull(kind, "kind must not be null");
+		Objects.requireNonNull(decision, "decision must not be null");
+		rules.put(kind, decision);
 	}
 
 	public boolean isPermitted(PermissionKind kind, String toolName, JsonObject arguments) {
