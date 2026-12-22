@@ -32,6 +32,8 @@ public record AnvilConfig(
 		String model,
 		int maxSteps,
 		int contextTokenBudget,
+		int maxRetries,
+		int maxRetainedImages,
 		Map<String, String> permissions
 ) {
 	private static final Logger LOG = Logger.getLogger(AnvilConfig.class.getName());
@@ -41,6 +43,8 @@ public record AnvilConfig(
 	public static final String DEFAULT_MODEL = "gpt-4.1";
 	public static final int DEFAULT_MAX_STEPS = 20;
 	public static final int DEFAULT_CONTEXT_TOKEN_BUDGET = 32_000;
+	public static final int DEFAULT_MAX_RETRIES = 5;
+	public static final int DEFAULT_MAX_RETAINED_IMAGES = 2;
 
 	public AnvilConfig {
 		provider = provider == null || provider.isBlank() ? DEFAULT_PROVIDER : provider.trim();
@@ -49,6 +53,8 @@ public record AnvilConfig(
 		model = model == null || model.isBlank() ? DEFAULT_MODEL : model.trim();
 		maxSteps = maxSteps <= 0 ? DEFAULT_MAX_STEPS : maxSteps;
 		contextTokenBudget = contextTokenBudget <= 0 ? DEFAULT_CONTEXT_TOKEN_BUDGET : contextTokenBudget;
+		maxRetries = maxRetries < 0 ? DEFAULT_MAX_RETRIES : maxRetries;
+		maxRetainedImages = maxRetainedImages < 0 ? DEFAULT_MAX_RETAINED_IMAGES : maxRetainedImages;
 		permissions = normalizePermissions(permissions);
 	}
 
@@ -60,6 +66,8 @@ public record AnvilConfig(
 				DEFAULT_MODEL,
 				DEFAULT_MAX_STEPS,
 				DEFAULT_CONTEXT_TOKEN_BUDGET,
+				DEFAULT_MAX_RETRIES,
+				DEFAULT_MAX_RETAINED_IMAGES,
 				defaultPermissions()
 		);
 	}

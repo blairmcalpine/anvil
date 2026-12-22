@@ -64,7 +64,7 @@ public final class GeminiProvider implements LlmProvider {
 		}
 
 		HttpResponse<String> response = ProviderHttpHelper.send(http, reqBuilder.build(), cancelled, "Gemini");
-		ProviderHttpHelper.ensureSuccess(response, "Gemini");
+		ProviderHttpHelper.ensureSuccess(response, "Gemini", config.apiKey());
 		return parseResponse(response.body());
 	}
 

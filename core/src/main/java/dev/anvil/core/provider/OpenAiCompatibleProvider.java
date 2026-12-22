@@ -63,7 +63,7 @@ public final class OpenAiCompatibleProvider implements LlmProvider {
 		}
 
 		HttpResponse<String> response = ProviderHttpHelper.send(http, reqBuilder.build(), cancelled, "OpenAI-compatible");
-		ProviderHttpHelper.ensureSuccess(response, "OpenAI-compatible");
+		ProviderHttpHelper.ensureSuccess(response, "OpenAI-compatible", config.apiKey());
 		return parseResponse(response.body());
 	}
 

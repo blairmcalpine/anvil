@@ -62,7 +62,7 @@ public final class AnthropicProvider implements LlmProvider {
 		}
 
 		HttpResponse<String> response = ProviderHttpHelper.send(http, reqBuilder.build(), cancelled, "Anthropic");
-		ProviderHttpHelper.ensureSuccess(response, "Anthropic");
+		ProviderHttpHelper.ensureSuccess(response, "Anthropic", config.apiKey());
 		return parseResponse(response.body());
 	}
 

@@ -1,5 +1,10 @@
 package dev.anvil.core.agent;
 
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonPrimitive;
+
 import dev.anvil.core.message.ContentBlock;
 import dev.anvil.core.message.Message;
 import dev.anvil.core.message.Role;
@@ -7,7 +12,9 @@ import dev.anvil.core.message.Role;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
+import java.util.TreeMap;
 
 /**
  * Keeps conversation history within a token budget (pi/opencode-style).
@@ -15,6 +22,9 @@ import java.util.Objects;
  * provider-specific tokenizers in the core loop.
  */
 public final class ContextManager {
+
+	private static final int IMAGE_TOKEN_ESTIMATE = 1_000;
+	private static final String OMITTED_IMAGE_PLACEHOLDER = "[Earlier screenshot omitted]";
 
 	private ContextManager() {}
 
@@ -31,7 +41,7 @@ public final class ContextManager {
 		for (ContentBlock block : message.blocks()) {
 			total += switch (block) {
 				case ContentBlock.Text t -> estimateTokens(t.text());
-				case ContentBlock.Image img -> 1_000;
+				case ContentBlock.Image img -> IMAGE_TOKEN_ESTIMATE;
 				case ContentBlock.ToolCall c -> estimateTokens(c.name()) + estimateTokens(c.arguments().toString());
 				case ContentBlock.ToolResult r -> estimateTokens(r.toolName()) + estimateTokens(r.content());
 			};
@@ -46,6 +56,49 @@ public final class ContextManager {
 			total += estimateTokens(msg);
 		}
 		return total;
+	}
+
+	/**
+	 * Returns an outbound copy of {@code messages} retaining only the most recent
+	 * {@code maxRetainedImages} {@link ContentBlock.Image} blocks. Older images are
+	 * replaced with a lightweight text placeholder without mutating durable history.
+	 * Gemini {@code thoughtSignature} values on tool calls are preserved verbatim.
+	 */
+	public static List<Message> pruneImages(List<Message> messages, int maxRetainedImages) {
+		Objects.requireNonNull(messages, "messages must not be null");
+		if (maxRetainedImages < 0) {
+			throw new IllegalArgumentException("maxRetainedImages must not be negative: " + maxRetainedImages);
+		}
+
+		int totalImages = 0;
+		for (Message msg : messages) {
+			for (ContentBlock block : msg.blocks()) {
+				if (block instanceof ContentBlock.Image) {
+					totalImages++;
+				}
+			}
+		}
+		int toDrop = totalImages - maxRetainedImages;
+		if (toDrop <= 0) {
+			return List.copyOf(messages);
+		}
+
+		List<Message> pruned = new ArrayList<>(messages.size());
+		for (Message msg : messages) {
+			boolean changed = false;
+			List<ContentBlock> newBlocks = new ArrayList<>(msg.blocks().size());
+			for (ContentBlock block : msg.blocks()) {
+				if (block instanceof ContentBlock.Image && toDrop > 0) {
+					newBlocks.add(new ContentBlock.Text(OMITTED_IMAGE_PLACEHOLDER));
+					toDrop--;
+					changed = true;
+				} else {
+					newBlocks.add(block);
+				}
+			}
+			pruned.add(changed ? new Message(msg.role(), newBlocks, msg.timestamp()) : msg);
+		}
+		return List.copyOf(pruned);
 	}
 
 	/**
@@ -67,13 +120,20 @@ public final class ContextManager {
 		if (beforeTokens <= tokenBudget || snapshot.size() <= keepRecent) {
 			return new CompactionResult(snapshot, false, beforeTokens);
 		}
+		return forceCompact(snapshot, keepRecent, beforeTokens);
+	}
 
-		int split = Math.max(0, snapshot.size() - keepRecent);
+	/**
+	 * Unconditionally compacts older turns (used for reactive context-overflow recovery).
+	 */
+	public static CompactionResult forceCompact(List<Message> history, int keepRecent, int beforeTokens) {
+		List<Message> snapshot = List.copyOf(history);
+		int split = Math.max(0, snapshot.size() - Math.max(1, keepRecent));
 		// Avoid leaving orphaned TOOL result messages at the start of `recent`.
 		while (split < snapshot.size() && snapshot.get(split).role() == Role.TOOL) {
 			split++;
 		}
-		if (split == 0) {
+		if (split == 0 || split >= snapshot.size()) {
 			return new CompactionResult(snapshot, false, beforeTokens);
 		}
 
@@ -93,6 +153,44 @@ public final class ContextManager {
 		compacted.add(Message.user(summary.toString().trim()));
 		compacted.addAll(recent);
 		return new CompactionResult(List.copyOf(compacted), true, beforeTokens);
+	}
+
+	/**
+	 * Produces a deterministic JSON string with sorted object keys for doom-loop comparison.
+	 */
+	public static String canonicalJson(JsonElement element) {
+		if (element == null || element.isJsonNull()) {
+			return "null";
+		}
+		if (element.isJsonPrimitive()) {
+			return element.toString();
+		}
+		if (element.isJsonArray()) {
+			JsonArray arr = element.getAsJsonArray();
+			StringBuilder sb = new StringBuilder("[");
+			for (int i = 0; i < arr.size(); i++) {
+				if (i > 0) {
+					sb.append(',');
+				}
+				sb.append(canonicalJson(arr.get(i)));
+			}
+			return sb.append(']').toString();
+		}
+		JsonObject obj = element.getAsJsonObject();
+		TreeMap<String, JsonElement> sorted = new TreeMap<>();
+		for (Map.Entry<String, JsonElement> entry : obj.entrySet()) {
+			sorted.put(entry.getKey(), entry.getValue());
+		}
+		StringBuilder sb = new StringBuilder("{");
+		boolean first = true;
+		for (Map.Entry<String, JsonElement> entry : sorted.entrySet()) {
+			if (!first) {
+				sb.append(',');
+			}
+			first = false;
+			sb.append(new JsonPrimitive(entry.getKey())).append(':').append(canonicalJson(entry.getValue()));
+		}
+		return sb.append('}').toString();
 	}
 
 	private static String summarizeOne(Message msg) {

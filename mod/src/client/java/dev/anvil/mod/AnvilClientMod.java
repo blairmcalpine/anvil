@@ -46,6 +46,18 @@ public final class AnvilClientMod implements ClientModInitializer {
 											runtime.ask(prompt);
 											return 1;
 										})))
+						.then(ClientCommands.literal("resume")
+								.executes(ctx -> {
+									runtime.resume();
+									return 1;
+								}))
+						.then(ClientCommands.literal("steer")
+								.then(ClientCommands.argument("message", StringArgumentType.greedyString())
+										.executes(ctx -> {
+											String message = StringArgumentType.getString(ctx, "message");
+											runtime.steer(message);
+											return 1;
+										})))
 						.then(ClientCommands.literal("stop")
 								.executes(ctx -> {
 									runtime.stop();
