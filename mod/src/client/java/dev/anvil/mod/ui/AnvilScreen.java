@@ -48,6 +48,7 @@ public final class AnvilScreen extends Screen {
 	private Button stopButton;
 	private Button resumeButton;
 	private Button allowButton;
+	private Button alwaysAllowButton;
 	private Button denyButton;
 	private int scrollOffsetLines = 0;
 	private long lastEntryId = 0;
@@ -93,15 +94,29 @@ public final class AnvilScreen extends Screen {
 			runtime.clearHistory();
 			scrollOffsetLines = 0;
 		}).bounds(x, btnY, 48, 18).build());
+		x += 52;
+		addRenderableWidget(Button.builder(Component.literal("Settings"),
+				b -> Minecraft.getInstance().gui.setScreen(new AnvilSettingsScreen(runtime, this)))
+				.bounds(x, btnY, 58, 18).build());
 
 		this.allowButton = addRenderableWidget(Button.builder(Component.literal("Allow"),
 				b -> store.resolvePendingApproval(true))
-				.bounds(panelX + panelW - 118, HEADER_HEIGHT + PADDING + 4, 54, 18).build());
+				.bounds(panelX + panelW - 176, HEADER_HEIGHT + PADDING + 4, 52, 18).build());
+		this.alwaysAllowButton = addRenderableWidget(Button.builder(Component.literal("Always"),
+				b -> {
+					TranscriptStore.PendingApproval pending = store.pendingApproval();
+					if (pending != null) {
+						runtime.allowCategoryPermanently(pending.kind());
+					}
+				})
+				.bounds(panelX + panelW - 120, HEADER_HEIGHT + PADDING + 4, 56, 18).build());
 		this.denyButton = addRenderableWidget(Button.builder(Component.literal("Deny"),
 				b -> store.resolvePendingApproval(false))
 				.bounds(panelX + panelW - 60, HEADER_HEIGHT + PADDING + 4, 54, 18).build());
 		this.allowButton.setVisible(false);
 		this.allowButton.active = false;
+		this.alwaysAllowButton.setVisible(false);
+		this.alwaysAllowButton.active = false;
 		this.denyButton.setVisible(false);
 		this.denyButton.active = false;
 	}
@@ -135,6 +150,8 @@ public final class AnvilScreen extends Screen {
 		boolean hasApproval = approval != null;
 		this.allowButton.setVisible(hasApproval);
 		this.allowButton.active = hasApproval;
+		this.alwaysAllowButton.setVisible(hasApproval);
+		this.alwaysAllowButton.active = hasApproval;
 		this.denyButton.setVisible(hasApproval);
 		this.denyButton.active = hasApproval;
 
@@ -143,7 +160,7 @@ public final class AnvilScreen extends Screen {
 			int bannerH = 26;
 			graphics.fill(panelX + 4, transcriptTop, panelX + panelW - 4, transcriptTop + bannerH, 0xE63B2F12);
 			String prompt = "Approve " + approval.toolName() + " (" + approval.kind() + ")?";
-			int maxPromptW = Math.max(40, panelW - 134);
+			int maxPromptW = Math.max(40, panelW - 192);
 			String clipped = this.font.plainSubstrByWidth(prompt, maxPromptW);
 			graphics.text(this.font, clipped, panelX + 10, transcriptTop + 9, COLOR_RETRY, false);
 			transcriptTop += bannerH + 4;

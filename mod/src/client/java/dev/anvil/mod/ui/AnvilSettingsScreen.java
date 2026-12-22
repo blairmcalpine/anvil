@@ -1,0 +1,280 @@
+package dev.anvil.mod.ui;
+
+import dev.anvil.core.permission.PermissionDecision;
+import dev.anvil.core.permission.PermissionKind;
+import dev.anvil.mod.bridge.AnvilRuntime;
+import dev.anvil.mod.config.AnvilConfig;
+
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.GuiGraphicsExtractor;
+import net.minecraft.client.gui.components.Button;
+import net.minecraft.client.gui.components.EditBox;
+import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.network.chat.Component;
+
+import java.util.EnumMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+
+/**
+ * In-game settings screen for Anvil so players can configure providers, API keys,
+ * retry/image limits, and permission tiers without editing {@code anvil.json} by hand.
+ */
+public final class AnvilSettingsScreen extends Screen {
+
+	private static final List<String> PROVIDERS = List.of(
+			"gemini", "openai", "anthropic", "openrouter", "groq", "ollama", "openai-compatible"
+	);
+	private static final int COLOR_BG = 0xCC121417;
+	private static final int COLOR_TEXT = 0xFFFFFFFF;
+	private static final int COLOR_MUTED = 0xFF9AA5B4;
+	private static final int COLOR_ERROR = 0xFFF87171;
+
+	private final AnvilRuntime runtime;
+	private final Screen parent;
+	private final Map<PermissionKind, PermissionDecision> permissions = new EnumMap<>(PermissionKind.class);
+
+	private int providerIndex;
+	private boolean revealApiKey = false;
+	private String rawApiKey;
+	private String draftModel;
+	private String draftBaseUrl;
+	private String draftMaxSteps;
+	private String draftMaxRetries;
+	private String draftMaxImages;
+	private String feedback = "";
+
+	private EditBox modelBox;
+	private EditBox baseUrlBox;
+	private EditBox apiKeyBox;
+	private EditBox maxStepsBox;
+	private EditBox maxRetriesBox;
+	private EditBox maxImagesBox;
+	private Button providerButton;
+	private Button revealButton;
+
+	public AnvilSettingsScreen(AnvilRuntime runtime, Screen parent) {
+		super(Minecraft.getInstance(), Minecraft.getInstance().font, Component.literal("Anvil Settings"));
+		this.runtime = runtime;
+		this.parent = parent;
+		AnvilConfig cfg = runtime.currentConfig();
+		this.providerIndex = Math.max(0, PROVIDERS.indexOf(cfg.provider().toLowerCase(Locale.ROOT)));
+		this.rawApiKey = cfg.apiKey();
+		this.draftModel = cfg.model();
+		this.draftBaseUrl = cfg.baseUrl();
+		this.draftMaxSteps = String.valueOf(cfg.maxSteps());
+		this.draftMaxRetries = String.valueOf(cfg.maxRetries());
+		this.draftMaxImages = String.valueOf(cfg.maxRetainedImages());
+		this.permissions.putAll(cfg.toPermissionMap());
+	}
+
+	@Override
+	public boolean isPauseScreen() {
+		return false;
+	}
+
+	@Override
+	protected void init() {
+		if (this.modelBox != null) {
+			captureDraftFields();
+		}
+		int formW = Math.min(360, this.width - 40);
+		int x = (this.width - formW) / 2;
+		int labelW = 104;
+		int fieldX = x + labelW;
+		int fieldW = formW - labelW;
+		int y = 24;
+
+		this.providerButton = addRenderableWidget(
+				Button.builder(Component.literal(PROVIDERS.get(providerIndex)), b -> {
+					providerIndex = (providerIndex + 1) % PROVIDERS.size();
+					b.setMessage(Component.literal(PROVIDERS.get(providerIndex)));
+				}).bounds(fieldX, y, fieldW, 18).build()
+		);
+		y += 24;
+
+		this.modelBox = addBox(fieldX, y, fieldW, draftModel, "Model ID (e.g. gemini-2.5-flash)");
+		y += 22;
+
+		this.baseUrlBox = addBox(fieldX, y, fieldW, draftBaseUrl, "Optional custom base URL");
+		y += 22;
+
+		this.apiKeyBox = new EditBox(this.font, fieldX, y, fieldW - 46, 18, Component.literal("API Key"));
+		this.apiKeyBox.setMaxLength(512);
+		boolean editableKey = revealApiKey || rawApiKey.isEmpty();
+		this.apiKeyBox.setValue(editableKey ? rawApiKey : maskKey(rawApiKey));
+		this.apiKeyBox.setEditable(editableKey);
+		this.apiKeyBox.setHint(Component.literal("API key (blank for Ollama)"));
+		addRenderableWidget(this.apiKeyBox);
+		this.revealButton = addRenderableWidget(
+				Button.builder(Component.literal(revealApiKey ? "Hide" : "Show"), b -> toggleReveal())
+						.bounds(fieldX + fieldW - 42, y, 42, 18).build()
+		);
+		y += 26;
+
+		int smallW = 54;
+		this.maxStepsBox = addBox(fieldX, y, smallW, draftMaxSteps, "Steps");
+		this.maxRetriesBox = addBox(fieldX + 60, y, smallW, draftMaxRetries, "Retries");
+		this.maxImagesBox = addBox(fieldX + 120, y, smallW, draftMaxImages, "Images");
+		y += 28;
+
+		// Permission category toggles (2x2 grid).
+		PermissionKind[] kinds = PermissionKind.values();
+		int cellW = (formW - 8) / 2;
+		for (int i = 0; i < kinds.length; i++) {
+			PermissionKind kind = kinds[i];
+			int col = i % 2;
+			int row = i / 2;
+			int bx = x + col * (cellW + 8);
+			int by = y + row * 22;
+			addRenderableWidget(Button.builder(Component.literal(permissionLabel(kind)), b -> {
+				PermissionDecision next = cycle(permissions.getOrDefault(kind, PermissionDecision.ASK));
+				permissions.put(kind, next);
+				b.setMessage(Component.literal(permissionLabel(kind)));
+			}).bounds(bx, by, cellW, 18).build());
+		}
+		y += 52;
+
+		addRenderableWidget(Button.builder(Component.literal("Save & Reload"), b -> saveAndClose())
+				.bounds(x, y, 110, 20).build());
+		addRenderableWidget(Button.builder(Component.literal("Back"), b -> closeToParent())
+				.bounds(x + 116, y, 64, 20).build());
+	}
+
+	@Override
+	public void extractRenderState(GuiGraphicsExtractor graphics) {
+		graphics.fill(0, 0, this.width, this.height, COLOR_BG);
+		int formW = Math.min(360, this.width - 40);
+		int x = (this.width - formW) / 2;
+
+		graphics.centeredText(this.font, "Anvil Settings", this.width / 2, 8, COLOR_TEXT);
+		graphics.text(this.font, "Provider", x, 29, COLOR_MUTED, false);
+		graphics.text(this.font, "Model", x, 53, COLOR_MUTED, false);
+		graphics.text(this.font, "Base URL", x, 75, COLOR_MUTED, false);
+		graphics.text(this.font, "API Key", x, 97, COLOR_MUTED, false);
+		graphics.text(this.font, "Steps / Retry / Img", x, 123, COLOR_MUTED, false);
+
+		if (!feedback.isEmpty()) {
+			graphics.centeredText(this.font, feedback, this.width / 2, 224, COLOR_ERROR);
+		}
+		super.extractRenderState(graphics);
+	}
+
+	private void captureDraftFields() {
+		if (modelBox != null) {
+			draftModel = modelBox.getValue();
+		}
+		if (baseUrlBox != null) {
+			draftBaseUrl = baseUrlBox.getValue();
+		}
+		if (apiKeyBox != null && (revealApiKey || rawApiKey.isEmpty())) {
+			rawApiKey = apiKeyBox.getValue().trim();
+		}
+		if (maxStepsBox != null) {
+			draftMaxSteps = maxStepsBox.getValue();
+		}
+		if (maxRetriesBox != null) {
+			draftMaxRetries = maxRetriesBox.getValue();
+		}
+		if (maxImagesBox != null) {
+			draftMaxImages = maxImagesBox.getValue();
+		}
+	}
+
+	private void toggleReveal() {
+		if (revealApiKey || rawApiKey.isEmpty()) {
+			rawApiKey = apiKeyBox.getValue().trim();
+		}
+		revealApiKey = !revealApiKey;
+		boolean editableKey = revealApiKey || rawApiKey.isEmpty();
+		apiKeyBox.setValue(editableKey ? rawApiKey : maskKey(rawApiKey));
+		apiKeyBox.setEditable(editableKey);
+		revealButton.setMessage(Component.literal(revealApiKey ? "Hide" : "Show"));
+	}
+
+	private void saveAndClose() {
+		captureDraftFields();
+		String keyToSave = rawApiKey;
+
+		int steps = parsePositive(draftMaxSteps, AnvilConfig.DEFAULT_MAX_STEPS);
+		int retries = parseNonNegative(draftMaxRetries, AnvilConfig.DEFAULT_MAX_RETRIES);
+		int images = parseNonNegative(draftMaxImages, AnvilConfig.DEFAULT_MAX_RETAINED_IMAGES);
+
+		Map<String, String> permsMap = new LinkedHashMap<>();
+		for (PermissionKind kind : PermissionKind.values()) {
+			permsMap.put(kind.name(), permissions.getOrDefault(kind, PermissionDecision.ASK).name());
+		}
+
+		AnvilConfig updated = new AnvilConfig(
+				PROVIDERS.get(providerIndex),
+				draftBaseUrl.trim(),
+				keyToSave,
+				draftModel.trim(),
+				steps,
+				runtime.currentConfig().contextTokenBudget(),
+				retries,
+				images,
+				permsMap
+		);
+		String error = runtime.saveConfigAndReload(updated);
+		if (error == null) {
+			closeToParent();
+		} else {
+			feedback = error;
+		}
+	}
+
+	private void closeToParent() {
+		Minecraft.getInstance().gui.setScreen(parent);
+	}
+
+	private EditBox addBox(int x, int y, int width, String value, String hint) {
+		EditBox box = new EditBox(this.font, x, y, width, 18, Component.literal(hint));
+		box.setMaxLength(256);
+		box.setValue(value == null ? "" : value);
+		box.setHint(Component.literal(hint));
+		addRenderableWidget(box);
+		return box;
+	}
+
+	private String permissionLabel(PermissionKind kind) {
+		PermissionDecision d = permissions.getOrDefault(kind, PermissionDecision.ASK);
+		return kind.name() + ": " + d.name();
+	}
+
+	private static PermissionDecision cycle(PermissionDecision current) {
+		return switch (current) {
+			case ALLOW -> PermissionDecision.ASK;
+			case ASK -> PermissionDecision.DENY;
+			case DENY -> PermissionDecision.ALLOW;
+		};
+	}
+
+	private static String maskKey(String key) {
+		if (key == null || key.isEmpty()) {
+			return "";
+		}
+		int keep = Math.min(4, key.length());
+		return "••••••" + key.substring(key.length() - keep);
+	}
+
+	private static int parsePositive(String raw, int fallback) {
+		try {
+			int v = Integer.parseInt(raw.trim());
+			return v > 0 ? v : fallback;
+		} catch (NumberFormatException e) {
+			return fallback;
+		}
+	}
+
+	private static int parseNonNegative(String raw, int fallback) {
+		try {
+			int v = Integer.parseInt(raw.trim());
+			return v >= 0 ? v : fallback;
+		} catch (NumberFormatException e) {
+			return fallback;
+		}
+	}
+}

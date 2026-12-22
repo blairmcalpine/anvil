@@ -51,6 +51,7 @@ public final class AnvilRuntime implements AutoCloseable {
 	private volatile AnvilConfig config;
 	private volatile ProviderConfig providerConfig;
 	private volatile AgentSession session;
+	private volatile PermissionPolicy permissionPolicy;
 	private volatile SessionLog sessionLog;
 
 	public AnvilRuntime(Path configDir) {
@@ -70,6 +71,70 @@ public final class AnvilRuntime implements AutoCloseable {
 	public boolean canResume() {
 		AgentSession current = this.session;
 		return current != null && current.canResume();
+	}
+
+	public AnvilConfig currentConfig() {
+		AnvilConfig cfg = this.config;
+		return cfg != null ? cfg : AnvilConfig.defaults();
+	}
+
+	public synchronized String saveConfigAndReload(AnvilConfig updated) {
+		Objects.requireNonNull(updated, "updated config must not be null");
+		if (isRunning()) {
+			String msg = "Stop the active run before saving settings.";
+			transcript.add(TranscriptStore.EntryKind.SYSTEM, msg);
+			sayClient("§e[Anvil] " + msg);
+			return msg;
+		}
+		try {
+			ProviderFactory.create(updated.toProviderConfig());
+		} catch (IllegalArgumentException e) {
+			String msg = "Invalid provider config: " + e.getMessage();
+			transcript.add(TranscriptStore.EntryKind.ERROR, msg);
+			return msg;
+		}
+		try {
+			AnvilConfig.save(configDir.resolve("anvil.json"), updated);
+		} catch (IOException e) {
+			LOG.log(Level.WARNING, "Failed to save Anvil config", e);
+			String msg = "Failed to save settings: " + e.getMessage();
+			transcript.add(TranscriptStore.EntryKind.ERROR, msg);
+			return msg;
+		}
+		reload();
+		transcript.add(TranscriptStore.EntryKind.SYSTEM, "Settings saved (" + updated.provider() + " / " + updated.model() + ").");
+		return null;
+	}
+
+	public synchronized void allowCategoryPermanently(dev.anvil.core.permission.PermissionKind kind) {
+		Objects.requireNonNull(kind, "kind must not be null");
+		PermissionPolicy policy = this.permissionPolicy;
+		if (policy != null) {
+			policy.setRule(kind, dev.anvil.core.permission.PermissionDecision.ALLOW);
+		}
+		AnvilConfig current = currentConfig();
+		java.util.Map<String, String> nextPerms = new java.util.LinkedHashMap<>(current.permissions());
+		nextPerms.put(kind.name(), dev.anvil.core.permission.PermissionDecision.ALLOW.name());
+		AnvilConfig updated = new AnvilConfig(
+				current.provider(),
+				current.baseUrl(),
+				current.apiKey(),
+				current.model(),
+				current.maxSteps(),
+				current.contextTokenBudget(),
+				current.maxRetries(),
+				current.maxRetainedImages(),
+				nextPerms
+		);
+		try {
+			AnvilConfig.save(configDir.resolve("anvil.json"), updated);
+			this.config = updated;
+			transcript.add(TranscriptStore.EntryKind.SYSTEM, "Always allowing " + kind + " (saved to anvil.json).");
+		} catch (IOException e) {
+			LOG.log(Level.WARNING, "Failed to persist Always Allow rule for " + kind, e);
+			transcript.add(TranscriptStore.EntryKind.ERROR, "Allowed in memory, failed to save anvil.json: " + e.getMessage());
+		}
+		transcript.resolvePendingApproval(true);
 	}
 
 	public void onDisconnect() {
@@ -139,6 +204,7 @@ public final class AnvilRuntime implements AutoCloseable {
 
 		this.config = loaded;
 		this.providerConfig = nextProviderConfig;
+		this.permissionPolicy = permissions;
 		this.session = new AgentSession(provider, tools, permissions, agentConfig, this::onEvent);
 	}
 
