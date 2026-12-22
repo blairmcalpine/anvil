@@ -1,0 +1,420 @@
+package dev.anvil.mod.builder;
+
+import java.awt.Color;
+import java.awt.Font;
+import java.awt.Graphics2D;
+import java.awt.Polygon;
+import java.awt.RenderingHints;
+import java.awt.image.BufferedImage;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.util.Base64;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+
+import javax.imageio.IIOImage;
+import javax.imageio.ImageIO;
+import javax.imageio.ImageWriteParam;
+import javax.imageio.ImageWriter;
+import javax.imageio.stream.ImageOutputStream;
+
+/**
+ * Pure-software Java2D isometric renderer that turns any paletted 3D world region into a
+ * labeled 2x2 contact sheet (NW / NE / SE / SW views) with optional cutaway {@code cutY}.
+ *
+ * <p>Gives vision models a free, multi-angle view of any structure in the world—independent of
+ * the player's camera—with zero GPU/Chromium overhead.
+ */
+public final class RegionRenderer {
+
+	private static final int PANEL_W = 480;
+	private static final int PANEL_H = 360;
+	private static final int SHEET_W = PANEL_W * 2;
+	private static final int SHEET_H = PANEL_H * 2;
+	private static final float JPEG_QUALITY = 0.85f;
+	private static final Color BG_COLOR = new Color(0x1E2530);
+	private static final Color LABEL_BG = new Color(0, 0, 0, 160);
+	private static final Color GRID_COLOR = new Color(255, 255, 255, 24);
+
+	private RegionRenderer() {}
+
+	public static RenderedSheet renderContactSheet(RegionData data, Integer cutY) throws IOException {
+		int maxY = cutY == null ? data.maxY() : Math.min(data.maxY(), Math.max(data.minY(), cutY));
+		int sizeX = data.maxX() - data.minX() + 1;
+		int sizeY = maxY - data.minY() + 1;
+		int sizeZ = data.maxZ() - data.minZ() + 1;
+
+		int nonAirBlocks = 0;
+		Map<String, Integer> counts = new LinkedHashMap<>();
+		for (int y = data.minY(); y <= maxY; y++) {
+			int dy = y - data.minY();
+			for (int z = data.minZ(); z <= data.maxZ(); z++) {
+				int dz = z - data.minZ();
+				for (int x = data.minX(); x <= data.maxX(); x++) {
+					int dx = x - data.minX();
+					String base = BlockStateBuilder.stripProperties(data.palette()[data.voxelAt(dx, dy, dz)]);
+					if (isAir(base)) {
+						continue;
+					}
+					nonAirBlocks++;
+					counts.merge(base, 1, Integer::sum);
+				}
+			}
+		}
+
+		BufferedImage sheet = new BufferedImage(SHEET_W, SHEET_H, BufferedImage.TYPE_INT_RGB);
+		Graphics2D g = sheet.createGraphics();
+		try {
+			g.setColor(BG_COLOR);
+			g.fillRect(0, 0, SHEET_W, SHEET_H);
+			g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+
+			String[] labels = {"NW (from -X,-Z)", "NE (from +X,-Z)", "SW (from -X,+Z)", "SE (from +X,+Z)"};
+			int[] turns = {2, 1, 3, 0};
+			int[][] offsets = {{0, 0}, {PANEL_W, 0}, {0, PANEL_H}, {PANEL_W, PANEL_H}};
+
+			for (int i = 0; i < 4; i++) {
+				renderPanel(g, data, maxY, turns[i], offsets[i][0], offsets[i][1], labels[i]);
+			}
+
+			// Subtle divider lines between quadrants.
+			g.setColor(new Color(0x3B4554));
+			g.drawLine(PANEL_W, 0, PANEL_W, SHEET_H);
+			g.drawLine(0, PANEL_H, SHEET_W, PANEL_H);
+		} finally {
+			g.dispose();
+		}
+
+		byte[] jpegBytes = encodeJpeg(sheet);
+		List<Map.Entry<String, Integer>> topMaterials = counts.entrySet().stream()
+				.sorted(Map.Entry.<String, Integer>comparingByValue(Comparator.reverseOrder()))
+				.limit(8)
+				.toList();
+
+		return new RenderedSheet(
+				SHEET_W,
+				SHEET_H,
+				sizeX,
+				sizeY,
+				sizeZ,
+				nonAirBlocks,
+				jpegBytes.length,
+				Base64.getEncoder().encodeToString(jpegBytes),
+				topMaterials
+		);
+	}
+
+	private static void renderPanel(
+			Graphics2D g,
+			RegionData data,
+			int maxY,
+			int quarterTurns,
+			int ox,
+			int oy,
+			String label
+	) {
+		int sizeX = data.maxX() - data.minX() + 1;
+		int sizeY = maxY - data.minY() + 1;
+		int sizeZ = data.maxZ() - data.minZ() + 1;
+		int rotW = (quarterTurns % 2 == 1) ? sizeZ : sizeX;
+		int rotD = (quarterTurns % 2 == 1) ? sizeX : sizeZ;
+
+		// Fit the rotated box comfortably inside PANEL_W x PANEL_H.
+		double horizUnits = rotW + rotD;
+		double vertUnits = (rotW + rotD) * 0.5 + sizeY * 1.15;
+		double tileHalfW = Math.min((PANEL_W - 40.0) / horizUnits, (PANEL_H - 56.0) / Math.max(1.0, vertUnits));
+		tileHalfW = Math.max(3.0, Math.min(22.0, tileHalfW));
+		double tileHalfH = tileHalfW * 0.5;
+		double blockH = tileHalfW * 1.1;
+
+		double centerX = ox + PANEL_W / 2.0 + (rotD - rotW) * tileHalfW * 0.5;
+		double topMargin = oy + 32.0 + sizeY * blockH + tileHalfH;
+
+		g.setClip(ox, oy, PANEL_W, PANEL_H);
+
+		// Draw subtle base grid so grounding and floating blocks are immediately obvious.
+		g.setColor(GRID_COLOR);
+		for (int gx = 0; gx <= rotW; gx++) {
+			double x1 = centerX + (gx - 0) * tileHalfW;
+			double y1 = topMargin + (gx + 0) * tileHalfH;
+			double x2 = centerX + (gx - rotD) * tileHalfW;
+			double y2 = topMargin + (gx + rotD) * tileHalfH;
+			g.drawLine((int) Math.round(x1), (int) Math.round(y1), (int) Math.round(x2), (int) Math.round(y2));
+		}
+		for (int gz = 0; gz <= rotD; gz++) {
+			double x1 = centerX + (0 - gz) * tileHalfW;
+			double y1 = topMargin + (0 + gz) * tileHalfH;
+			double x2 = centerX + (rotW - gz) * tileHalfW;
+			double y2 = topMargin + (rotW + gz) * tileHalfH;
+			g.drawLine((int) Math.round(x1), (int) Math.round(y1), (int) Math.round(x2), (int) Math.round(y2));
+		}
+
+		// Painter's algorithm: back-to-front in rotated (rx + rz), bottom-to-top in ry.
+		for (int ry = 0; ry < sizeY; ry++) {
+			for (int sum = 0; sum <= (rotW - 1) + (rotD - 1); sum++) {
+				for (int rx = 0; rx < rotW; rx++) {
+					int rz = sum - rx;
+					if (rz < 0 || rz >= rotD) {
+						continue;
+					}
+					int[] src = unrotateCoordCw(rx, rz, sizeX, sizeZ, quarterTurns);
+					String sig = data.palette()[data.voxelAt(src[0], ry, src[1])];
+					String base = BlockStateBuilder.stripProperties(sig);
+					if (isAir(base)) {
+						continue;
+					}
+
+					Color baseColor = blockColor(base);
+					int alpha = isTranslucent(base) ? 140 : 255;
+					double sx = centerX + (rx - rz) * tileHalfW;
+					double sy = topMargin + (rx + rz) * tileHalfH - ry * blockH;
+
+					boolean drawTop = isExposed(data, maxY, src[0], ry + 1, src[1]);
+					boolean drawLeft = isExposedRotated(data, maxY, rx, ry, rz + 1, sizeX, sizeZ, quarterTurns);
+					boolean drawRight = isExposedRotated(data, maxY, rx + 1, ry, rz, sizeX, sizeZ, quarterTurns);
+
+					// Slab height hint for slightly cleaner roofs/floors.
+					double h = base.endsWith("_slab") && !sig.contains("type=double") ? blockH * 0.5 : blockH;
+					double yTop = sy - h;
+
+					if (drawTop) {
+						drawTopFace(g, sx, yTop, tileHalfW, tileHalfH, shade(baseColor, 1.0, alpha));
+					}
+					if (drawLeft) {
+						drawLeftFace(g, sx, yTop, tileHalfW, tileHalfH, h, shade(baseColor, 0.80, alpha));
+					}
+					if (drawRight) {
+						drawRightFace(g, sx, yTop, tileHalfW, tileHalfH, h, shade(baseColor, 0.62, alpha));
+					}
+				}
+			}
+		}
+
+		// Quadrant label pill.
+		g.setClip(null);
+		g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 12));
+		int labelW = g.getFontMetrics().stringWidth(label) + 12;
+		g.setColor(LABEL_BG);
+		g.fillRoundRect(ox + 8, oy + 8, labelW, 20, 6, 6);
+		g.setColor(Color.WHITE);
+		g.drawString(label, ox + 14, oy + 22);
+	}
+
+	private static boolean isExposed(RegionData data, int maxY, int dx, int dy, int dz) {
+		int sizeX = data.maxX() - data.minX() + 1;
+		int sizeY = maxY - data.minY() + 1;
+		int sizeZ = data.maxZ() - data.minZ() + 1;
+		if (dx < 0 || dx >= sizeX || dy < 0 || dy >= sizeY || dz < 0 || dz >= sizeZ) {
+			return true;
+		}
+		String neighbor = BlockStateBuilder.stripProperties(data.palette()[data.voxelAt(dx, dy, dz)]);
+		return isAir(neighbor) || isTranslucent(neighbor);
+	}
+
+	private static boolean isExposedRotated(
+			RegionData data,
+			int maxY,
+			int rx,
+			int ry,
+			int rz,
+			int sizeX,
+			int sizeZ,
+			int quarterTurns
+	) {
+		int rotW = (quarterTurns % 2 == 1) ? sizeZ : sizeX;
+		int rotD = (quarterTurns % 2 == 1) ? sizeX : sizeZ;
+		if (rx < 0 || rx >= rotW || rz < 0 || rz >= rotD) {
+			return true;
+		}
+		int[] src = unrotateCoordCw(rx, rz, sizeX, sizeZ, quarterTurns);
+		return isExposed(data, maxY, src[0], ry, src[1]);
+	}
+
+	private static int[] unrotateCoordCw(int rx, int rz, int sizeX, int sizeZ, int quarterTurns) {
+		return switch (Math.floorMod(quarterTurns, 4)) {
+			case 1 -> new int[]{rz, sizeZ - 1 - rx};
+			case 2 -> new int[]{sizeX - 1 - rx, sizeZ - 1 - rz};
+			case 3 -> new int[]{sizeX - 1 - rz, rx};
+			default -> new int[]{rx, rz};
+		};
+	}
+
+	private static void drawTopFace(Graphics2D g, double sx, double yTop, double hw, double hh, Color c) {
+		Polygon p = new Polygon(
+				new int[]{r(sx), r(sx + hw), r(sx), r(sx - hw)},
+				new int[]{r(yTop - hh), r(yTop), r(yTop + hh), r(yTop)},
+				4
+		);
+		g.setColor(c);
+		g.fillPolygon(p);
+		g.setColor(new Color(0, 0, 0, 32));
+		g.drawPolygon(p);
+	}
+
+	private static void drawLeftFace(Graphics2D g, double sx, double yTop, double hw, double hh, double h, Color c) {
+		Polygon p = new Polygon(
+				new int[]{r(sx - hw), r(sx), r(sx), r(sx - hw)},
+				new int[]{r(yTop), r(yTop + hh), r(yTop + hh + h), r(yTop + h)},
+				4
+		);
+		g.setColor(c);
+		g.fillPolygon(p);
+	}
+
+	private static void drawRightFace(Graphics2D g, double sx, double yTop, double hw, double hh, double h, Color c) {
+		Polygon p = new Polygon(
+				new int[]{r(sx), r(sx + hw), r(sx + hw), r(sx)},
+				new int[]{r(yTop + hh), r(yTop), r(yTop + h), r(yTop + hh + h)},
+				4
+		);
+		g.setColor(c);
+		g.fillPolygon(p);
+	}
+
+	private static int r(double v) {
+		return (int) Math.round(v);
+	}
+
+	private static Color shade(Color base, double factor, int alpha) {
+		return new Color(
+				Math.max(0, Math.min(255, (int) Math.round(base.getRed() * factor))),
+				Math.max(0, Math.min(255, (int) Math.round(base.getGreen() * factor))),
+				Math.max(0, Math.min(255, (int) Math.round(base.getBlue() * factor))),
+				alpha
+		);
+	}
+
+	private static boolean isAir(String id) {
+		return "air".equals(id) || "cave_air".equals(id) || "void_air".equals(id);
+	}
+
+	private static boolean isTranslucent(String id) {
+		return id.contains("glass") || id.contains("water") || id.contains("ice");
+	}
+
+	private static Color blockColor(String rawId) {
+		String id = rawId.toLowerCase(Locale.ROOT);
+		if (id.contains("spruce")) {
+			return id.contains("log") ? new Color(0x3B2611) : new Color(0x735430);
+		}
+		if (id.contains("dark_oak")) {
+			return id.contains("log") ? new Color(0x342111) : new Color(0x432B14);
+		}
+		if (id.contains("birch")) {
+			return id.contains("log") ? new Color(0xD8D4CC) : new Color(0xC0AF79);
+		}
+		if (id.contains("oak")) {
+			return id.contains("log") ? new Color(0x6C5131) : new Color(0xA2824E);
+		}
+		if (id.contains("cherry")) {
+			return new Color(0xE2B2AC);
+		}
+		if (id.contains("deepslate")) {
+			return new Color(0x48484D);
+		}
+		if (id.contains("cobblestone") || id.contains("andesite") || id.contains("gravel")) {
+			return new Color(0x7F7F7F);
+		}
+		if (id.contains("stone_brick")) {
+			return new Color(0x7A7A7A);
+		}
+		if (id.contains("stone")) {
+			return new Color(0x888888);
+		}
+		if (id.contains("brick")) {
+			return new Color(0x966153);
+		}
+		if (id.contains("glass")) {
+			return new Color(0x9BD2F0);
+		}
+		if (id.contains("water")) {
+			return new Color(0x3B6EE0);
+		}
+		if (id.contains("lava")) {
+			return new Color(0xE86A17);
+		}
+		if (id.contains("grass_block")) {
+			return new Color(0x6AA84F);
+		}
+		if (id.contains("leaves")) {
+			return new Color(0x4C8C3A);
+		}
+		if (id.contains("dirt") || id.contains("mud")) {
+			return new Color(0x866043);
+		}
+		if (id.contains("sandstone") || id.contains("sand")) {
+			return new Color(0xDCCFA3);
+		}
+		if (id.contains("lantern") || id.contains("glowstone") || id.contains("torch")) {
+			return new Color(0xF6D365);
+		}
+		if (id.contains("door") || id.contains("fence") || id.contains("trapdoor")) {
+			return new Color(0x926D44);
+		}
+		if (id.contains("white") || id.contains("quartz") || id.contains("snow") || id.contains("calcite")) {
+			return new Color(0xE6E4DF);
+		}
+		if (id.contains("black") || id.contains("obsidian")) {
+			return new Color(0x282633);
+		}
+		if (id.contains("red")) {
+			return new Color(0xA63636);
+		}
+		if (id.contains("blue")) {
+			return new Color(0x3C5DA6);
+		}
+		// Deterministic pleasant fallback color for any unmapped block ID.
+		int hash = id.hashCode();
+		int r = 90 + Math.abs(hash % 110);
+		int gr = 90 + Math.abs((hash / 7) % 110);
+		int b = 90 + Math.abs((hash / 13) % 110);
+		return new Color(r, gr, b);
+	}
+
+	private static byte[] encodeJpeg(BufferedImage image) throws IOException {
+		ByteArrayOutputStream out = new ByteArrayOutputStream();
+		ImageWriter writer = ImageIO.getImageWritersByFormatName("jpeg").next();
+		try (ImageOutputStream ios = ImageIO.createImageOutputStream(out)) {
+			writer.setOutput(ios);
+			ImageWriteParam param = writer.getDefaultWriteParam();
+			param.setCompressionMode(ImageWriteParam.MODE_EXPLICIT);
+			param.setCompressionQuality(JPEG_QUALITY);
+			writer.write(null, new IIOImage(image, null, null), param);
+		} finally {
+			writer.dispose();
+		}
+		return out.toByteArray();
+	}
+
+	public record RegionData(
+			int minX,
+			int minY,
+			int minZ,
+			int maxX,
+			int maxY,
+			int maxZ,
+			String[] palette,
+			int[] voxels
+	) {
+		int voxelAt(int dx, int dy, int dz) {
+			int sizeX = maxX - minX + 1;
+			int sizeZ = maxZ - minZ + 1;
+			return voxels[(dy * sizeZ + dz) * sizeX + dx];
+		}
+	}
+
+	public record RenderedSheet(
+			int width,
+			int height,
+			int sizeX,
+			int sizeY,
+			int sizeZ,
+			int nonAirBlocks,
+			int rawByteCount,
+			String base64,
+			List<Map.Entry<String, Integer>> topMaterials
+	) {}
+}
