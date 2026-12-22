@@ -43,6 +43,7 @@ public final class AnvilRuntime implements AutoCloseable {
 	private static final DateTimeFormatter STAMP = DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss");
 
 	private final Path configDir;
+	private final Object snapshotLock = new Object();
 	private final TranscriptStore transcript = new TranscriptStore();
 	private final ExecutorService executor = Executors.newSingleThreadExecutor(r -> {
 		Thread t = new Thread(r, "anvil-agent-loop");
@@ -205,12 +206,15 @@ public final class AnvilRuntime implements AutoCloseable {
 				AgentConfig.DEFAULT_DOOM_LOOP_THRESHOLD
 		);
 
+		AgentSession previous = this.session;
 		this.config = loaded;
 		this.providerConfig = nextProviderConfig;
 		this.permissionPolicy = permissions;
 		AgentSession nextSession = new AgentSession(provider, tools, permissions, agentConfig, this::onEvent);
 		this.session = nextSession;
-		restoreSessionSnapshot(nextSession);
+		if (previous == null) {
+			restoreSessionSnapshot(nextSession);
+		}
 	}
 
 	public void ask(String prompt) {
@@ -288,10 +292,12 @@ public final class AnvilRuntime implements AutoCloseable {
 			}
 			current.clear();
 			transcript.clear();
-			try {
-				SessionSnapshotStore.deleteIfExists(snapshotPath());
-			} catch (IOException e) {
-				LOG.log(Level.WARNING, "Failed to delete session snapshot", e);
+			synchronized (snapshotLock) {
+				try {
+					SessionSnapshotStore.deleteIfExists(snapshotPath());
+				} catch (IOException e) {
+					LOG.log(Level.WARNING, "Failed to delete session snapshot", e);
+				}
 			}
 			sayClient("§7[Anvil] Conversation history cleared.");
 		}
@@ -303,7 +309,10 @@ public final class AnvilRuntime implements AutoCloseable {
 
 	private void restoreSessionSnapshot(AgentSession target) {
 		try {
-			List<Message> saved = SessionSnapshotStore.load(snapshotPath());
+			List<Message> saved;
+			synchronized (snapshotLock) {
+				saved = SessionSnapshotStore.load(snapshotPath());
+			}
 			if (!saved.isEmpty()) {
 				target.restoreHistory(saved);
 				transcript.add(
@@ -321,10 +330,16 @@ public final class AnvilRuntime implements AutoCloseable {
 		if (current == null) {
 			return;
 		}
-		try {
-			SessionSnapshotStore.save(snapshotPath(), current.history());
-		} catch (IOException e) {
-			LOG.log(Level.WARNING, "Failed to save session snapshot", e);
+		List<Message> history = current.history();
+		if (history.isEmpty()) {
+			return;
+		}
+		synchronized (snapshotLock) {
+			try {
+				SessionSnapshotStore.save(snapshotPath(), history);
+			} catch (IOException e) {
+				LOG.log(Level.WARNING, "Failed to save session snapshot", e);
+			}
 		}
 	}
 

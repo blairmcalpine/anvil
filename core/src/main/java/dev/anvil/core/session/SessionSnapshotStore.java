@@ -13,9 +13,12 @@ import dev.anvil.core.message.Role;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.time.Instant;
+import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
@@ -59,7 +62,18 @@ public final class SessionSnapshotStore {
 		if (parent != null) {
 			Files.createDirectories(parent);
 		}
-		Files.writeString(path, GSON.toJson(root) + "\n", StandardCharsets.UTF_8);
+		Path temp = Files.createTempFile(parent != null ? parent : Path.of("."), "latest-session-", ".tmp");
+		try {
+			Files.writeString(temp, GSON.toJson(root) + "\n", StandardCharsets.UTF_8);
+			try {
+				Files.move(temp, path, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+			} catch (AtomicMoveNotSupportedException e) {
+				Files.move(temp, path, StandardCopyOption.REPLACE_EXISTING);
+			}
+		} catch (IOException e) {
+			Files.deleteIfExists(temp);
+			throw e;
+		}
 	}
 
 	public static List<Message> load(Path path) throws IOException {
@@ -71,34 +85,43 @@ public final class SessionSnapshotStore {
 		if (raw.isBlank()) {
 			return List.of();
 		}
-		JsonElement parsed = JsonParser.parseString(raw);
-		if (!parsed.isJsonObject()) {
-			throw new IOException("Session snapshot is not a JSON object: " + path);
-		}
-		JsonObject root = parsed.getAsJsonObject();
-		if (!root.has("messages") || !root.get("messages").isJsonArray()) {
-			return List.of();
-		}
-
-		List<Message> result = new ArrayList<>();
-		for (JsonElement elem : root.getAsJsonArray("messages")) {
-			if (!elem.isJsonObject()) {
-				continue;
+		try {
+			JsonElement parsed = JsonParser.parseString(raw);
+			if (!parsed.isJsonObject()) {
+				throw new IOException("Session snapshot is not a JSON object: " + path);
 			}
-			JsonObject mObj = elem.getAsJsonObject();
-			Role role = Role.valueOf(mObj.get("role").getAsString());
-			Instant ts = mObj.has("timestamp") ? Instant.parse(mObj.get("timestamp").getAsString()) : Instant.now();
-			List<ContentBlock> blocks = new ArrayList<>();
-			if (mObj.has("blocks") && mObj.get("blocks").isJsonArray()) {
-				for (JsonElement bElem : mObj.getAsJsonArray("blocks")) {
-					if (bElem.isJsonObject()) {
-						blocks.add(decodeBlock(bElem.getAsJsonObject()));
+			JsonObject root = parsed.getAsJsonObject();
+			if (!root.has("messages") || !root.get("messages").isJsonArray()) {
+				return List.of();
+			}
+
+			List<Message> result = new ArrayList<>();
+			for (JsonElement elem : root.getAsJsonArray("messages")) {
+				if (!elem.isJsonObject()) {
+					continue;
+				}
+				JsonObject mObj = elem.getAsJsonObject();
+				if (!mObj.has("role") || !mObj.get("role").isJsonPrimitive()) {
+					continue;
+				}
+				Role role = Role.valueOf(mObj.get("role").getAsString());
+				Instant ts = (mObj.has("timestamp") && mObj.get("timestamp").isJsonPrimitive())
+						? Instant.parse(mObj.get("timestamp").getAsString())
+						: Instant.now();
+				List<ContentBlock> blocks = new ArrayList<>();
+				if (mObj.has("blocks") && mObj.get("blocks").isJsonArray()) {
+					for (JsonElement bElem : mObj.getAsJsonArray("blocks")) {
+						if (bElem.isJsonObject()) {
+							blocks.add(decodeBlock(bElem.getAsJsonObject()));
+						}
 					}
 				}
+				result.add(new Message(role, blocks, ts));
 			}
-			result.add(new Message(role, blocks, ts));
+			return List.copyOf(result);
+		} catch (com.google.gson.JsonParseException | IllegalArgumentException | DateTimeParseException e) {
+			throw new IOException("Failed to parse session snapshot " + path + ": " + e.getMessage(), e);
 		}
-		return List.copyOf(result);
 	}
 
 	public static void deleteIfExists(Path path) throws IOException {

@@ -108,9 +108,11 @@ public final class BuildPalettes {
 			return Optional.empty();
 		}
 		String needle = style.trim().toLowerCase(Locale.ROOT).replace('-', '_').replace(' ', '_');
-		return PALETTES.stream()
-				.filter(p -> p.style().equals(needle) || p.style().contains(needle))
-				.findFirst();
+		Optional<Palette> exact = PALETTES.stream().filter(p -> p.style().equals(needle)).findFirst();
+		if (exact.isPresent()) {
+			return exact;
+		}
+		return PALETTES.stream().filter(p -> p.style().contains(needle)).findFirst();
 	}
 
 	public record Palette(
