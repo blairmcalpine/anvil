@@ -172,22 +172,42 @@ public final class RegionRenderer {
 					double sx = centerX + (rx - rz) * tileHalfW;
 					double sy = topMargin + (rx + rz) * tileHalfH - ry * blockH;
 
+					if (base.endsWith("_stairs")) {
+						drawStair(g, sx, sy, tileHalfW, tileHalfH, blockH, sig, quarterTurns, baseColor, alpha);
+						continue;
+					}
+					if (base.endsWith("_slab") && !sig.contains("type=double")) {
+						double h0 = sig.contains("type=top") ? 0.5 : 0.0;
+						double h1 = sig.contains("type=top") ? 1.0 : 0.5;
+						drawSubBox(g, sx, sy, tileHalfW, tileHalfH, blockH, 0.0, 1.0, 0.0, 1.0, h0, h1, baseColor, alpha);
+						continue;
+					}
+					if (base.endsWith("_fence") || base.endsWith("_wall")) {
+						drawSubBox(g, sx, sy, tileHalfW, tileHalfH, blockH, 0.35, 0.65, 0.35, 0.65, 0.0, 1.0, baseColor, alpha);
+						continue;
+					}
+					if (base.endsWith("_door")) {
+						Facing df = BlockStateBuilder.extractFacing(
+								BlockStateBuilder.rotateStateCw(sig, quarterTurns),
+								Facing.SOUTH
+						);
+						drawDoorPanel(g, sx, sy, tileHalfW, tileHalfH, blockH, df, baseColor, alpha);
+						continue;
+					}
+
 					boolean drawTop = isExposed(data, maxY, src[0], ry + 1, src[1]);
 					boolean drawLeft = isExposedRotated(data, maxY, rx, ry, rz + 1, sizeX, sizeZ, quarterTurns);
 					boolean drawRight = isExposedRotated(data, maxY, rx + 1, ry, rz, sizeX, sizeZ, quarterTurns);
-
-					// Slab height hint for slightly cleaner roofs/floors.
-					double h = base.endsWith("_slab") && !sig.contains("type=double") ? blockH * 0.5 : blockH;
-					double yTop = sy - h;
+					double yTop = sy - blockH;
 
 					if (drawTop) {
 						drawTopFace(g, sx, yTop, tileHalfW, tileHalfH, shade(baseColor, 1.0, alpha));
 					}
 					if (drawLeft) {
-						drawLeftFace(g, sx, yTop, tileHalfW, tileHalfH, h, shade(baseColor, 0.80, alpha));
+						drawLeftFace(g, sx, yTop, tileHalfW, tileHalfH, blockH, shade(baseColor, 0.80, alpha));
 					}
 					if (drawRight) {
-						drawRightFace(g, sx, yTop, tileHalfW, tileHalfH, h, shade(baseColor, 0.62, alpha));
+						drawRightFace(g, sx, yTop, tileHalfW, tileHalfH, blockH, shade(baseColor, 0.62, alpha));
 					}
 				}
 			}
@@ -240,6 +260,125 @@ public final class RegionRenderer {
 			case 3 -> new int[]{sizeX - 1 - rz, rx};
 			default -> new int[]{rx, rz};
 		};
+	}
+
+	private static void drawStair(
+			Graphics2D g,
+			double sx,
+			double sy,
+			double hw,
+			double hh,
+			double bh,
+			String sig,
+			int quarterTurns,
+			Color color,
+			int alpha
+	) {
+		String rotated = BlockStateBuilder.rotateStateCw(sig, quarterTurns);
+		Facing tallSide = BlockStateBuilder.extractFacing(rotated, Facing.NORTH);
+		boolean inverted = rotated.contains("half=top");
+
+		double slabH0 = inverted ? 0.5 : 0.0;
+		double slabH1 = inverted ? 1.0 : 0.5;
+		double stepH0 = inverted ? 0.0 : 0.5;
+		double stepH1 = inverted ? 0.5 : 1.0;
+
+		double u0 = tallSide == Facing.EAST ? 0.5 : 0.0;
+		double u1 = tallSide == Facing.WEST ? 0.5 : 1.0;
+		double v0 = tallSide == Facing.SOUTH ? 0.5 : 0.0;
+		double v1 = tallSide == Facing.NORTH ? 0.5 : 1.0;
+
+		if (inverted) {
+			// Draw lower riser first, then top slab cap over it.
+			drawSubBox(g, sx, sy, hw, hh, bh, u0, u1, v0, v1, stepH0, stepH1, color, alpha);
+			drawSubBox(g, sx, sy, hw, hh, bh, 0.0, 1.0, 0.0, 1.0, slabH0, slabH1, color, alpha);
+		} else {
+			// Draw bottom slab first, then tall riser half on the facing side.
+			drawSubBox(g, sx, sy, hw, hh, bh, 0.0, 1.0, 0.0, 1.0, slabH0, slabH1, color, alpha);
+			drawSubBox(g, sx, sy, hw, hh, bh, u0, u1, v0, v1, stepH0, stepH1, color, alpha);
+		}
+	}
+
+	private static void drawDoorPanel(
+			Graphics2D g,
+			double sx,
+			double sy,
+			double hw,
+			double hh,
+			double bh,
+			Facing facing,
+			Color color,
+			int alpha
+	) {
+		double t = 0.2;
+		double u0 = facing == Facing.EAST ? 1.0 - t : 0.0;
+		double u1 = facing == Facing.WEST ? t : 1.0;
+		double v0 = facing == Facing.SOUTH ? 1.0 - t : 0.0;
+		double v1 = facing == Facing.NORTH ? t : 1.0;
+		drawSubBox(g, sx, sy, hw, hh, bh, u0, u1, v0, v1, 0.0, 1.0, color, alpha);
+	}
+
+	/**
+	 * Draws an axis-aligned sub-box inside a voxel using local coordinates:
+	 * {@code u} in [0..1] along +rx, {@code v} in [0..1] along +rz, {@code h} in [0..1] upward.
+	 */
+	private static void drawSubBox(
+			Graphics2D g,
+			double sx,
+			double sy,
+			double hw,
+			double hh,
+			double bh,
+			double u0,
+			double u1,
+			double v0,
+			double v1,
+			double h0,
+			double h1,
+			Color base,
+			int alpha
+	) {
+		// Corner helper centered around voxel center (u=0.5, v=0.5).
+		double px00 = sx + ((u0 - 0.5) - (v0 - 0.5)) * hw;
+		double py00 = sy + ((u0 - 0.5) + (v0 - 0.5)) * hh;
+		double px10 = sx + ((u1 - 0.5) - (v0 - 0.5)) * hw;
+		double py10 = sy + ((u1 - 0.5) + (v0 - 0.5)) * hh;
+		double px11 = sx + ((u1 - 0.5) - (v1 - 0.5)) * hw;
+		double py11 = sy + ((u1 - 0.5) + (v1 - 0.5)) * hh;
+		double px01 = sx + ((u0 - 0.5) - (v1 - 0.5)) * hw;
+		double py01 = sy + ((u0 - 0.5) + (v1 - 0.5)) * hh;
+
+		double yBot = h0 * bh;
+		double yTop = h1 * bh;
+
+		// Top face.
+		Polygon top = new Polygon(
+				new int[]{r(px00), r(px10), r(px11), r(px01)},
+				new int[]{r(py00 - yTop), r(py10 - yTop), r(py11 - yTop), r(py01 - yTop)},
+				4
+		);
+		g.setColor(shade(base, 1.0, alpha));
+		g.fillPolygon(top);
+		g.setColor(new Color(0, 0, 0, 36));
+		g.drawPolygon(top);
+
+		// Left face (v = v1).
+		Polygon left = new Polygon(
+				new int[]{r(px01), r(px11), r(px11), r(px01)},
+				new int[]{r(py01 - yTop), r(py11 - yTop), r(py11 - yBot), r(py01 - yBot)},
+				4
+		);
+		g.setColor(shade(base, 0.80, alpha));
+		g.fillPolygon(left);
+
+		// Right face (u = u1).
+		Polygon right = new Polygon(
+				new int[]{r(px11), r(px10), r(px10), r(px11)},
+				new int[]{r(py11 - yTop), r(py10 - yTop), r(py10 - yBot), r(py11 - yBot)},
+				4
+		);
+		g.setColor(shade(base, 0.62, alpha));
+		g.fillPolygon(right);
 	}
 
 	private static void drawTopFace(Graphics2D g, double sx, double yTop, double hw, double hh, Color c) {
