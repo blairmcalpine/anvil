@@ -18,9 +18,12 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
+import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 
 /**
  * Adapter for the OpenAI Chat Completions API and compatible endpoints:
@@ -65,6 +68,118 @@ public final class OpenAiCompatibleProvider implements LlmProvider {
 		HttpResponse<String> response = ProviderHttpHelper.send(http, reqBuilder.build(), cancelled, "OpenAI-compatible");
 		ProviderHttpHelper.ensureSuccess(response, "OpenAI-compatible", config.apiKey());
 		return parseResponse(response.body());
+	}
+
+	@Override
+	public LlmResponse complete(LlmRequest request, AtomicBoolean cancelled, Consumer<String> onTextDelta)
+			throws Exception {
+		Objects.requireNonNull(request, "request must not be null");
+		JsonObject body = buildRequestBody(request);
+		body.addProperty("stream", true);
+		String endpoint = config.resolvedBaseUrl() + "/chat/completions";
+
+		HttpRequest.Builder reqBuilder = HttpRequest.newBuilder()
+				.uri(URI.create(endpoint))
+				.timeout(Duration.ofSeconds(config.timeoutSeconds()))
+				.header("Content-Type", "application/json")
+				.header("Accept", "text/event-stream")
+				.POST(HttpRequest.BodyPublishers.ofString(GSON.toJson(body)));
+		if (!config.apiKey().isEmpty()) {
+			reqBuilder.header("Authorization", "Bearer " + config.apiKey());
+		}
+
+		OpenAiStreamAccumulator acc = new OpenAiStreamAccumulator(onTextDelta);
+		ProviderHttpHelper.streamSse(http, reqBuilder.build(), cancelled, "OpenAI-compatible", config.apiKey(), acc::accept);
+		return acc.build();
+	}
+
+	static final class OpenAiStreamAccumulator {
+		private final Consumer<String> onTextDelta;
+		private final StringBuilder text = new StringBuilder();
+		private final Map<Integer, ToolFragment> toolFragments = new TreeMap<>();
+		private String stopReason = "stop";
+
+		OpenAiStreamAccumulator(Consumer<String> onTextDelta) {
+			this.onTextDelta = onTextDelta != null ? onTextDelta : s -> {};
+		}
+
+		void accept(String jsonLine) {
+			JsonObject chunk = ProviderHttpHelper.parseJsonObject(jsonLine, "OpenAI-compatible stream");
+			if (!chunk.has("choices") || !chunk.get("choices").isJsonArray()) {
+				return;
+			}
+			JsonArray choices = chunk.getAsJsonArray("choices");
+			if (choices.isEmpty() || !choices.get(0).isJsonObject()) {
+				return;
+			}
+			JsonObject choice = choices.get(0).getAsJsonObject();
+			String finish = ProviderHttpHelper.optionalString(choice, "finish_reason", "");
+			if (!finish.isEmpty()) {
+				stopReason = finish;
+			}
+			if (!choice.has("delta") || !choice.get("delta").isJsonObject()) {
+				return;
+			}
+			JsonObject delta = choice.getAsJsonObject("delta");
+			String content = ProviderHttpHelper.optionalString(delta, "content", "");
+			if (!content.isEmpty()) {
+				text.append(content);
+				onTextDelta.accept(content);
+			}
+			if (delta.has("tool_calls") && delta.get("tool_calls").isJsonArray()) {
+				for (JsonElement elem : delta.getAsJsonArray("tool_calls")) {
+					if (!elem.isJsonObject()) {
+						continue;
+					}
+					JsonObject tc = elem.getAsJsonObject();
+					int idx = ProviderHttpHelper.optionalInt(tc, "index", 0);
+					ToolFragment frag = toolFragments.computeIfAbsent(idx, k -> new ToolFragment());
+					String id = ProviderHttpHelper.optionalString(tc, "id", "");
+					if (!id.isEmpty()) {
+						frag.id = id;
+					}
+					if (tc.has("function") && tc.get("function").isJsonObject()) {
+						JsonObject fn = tc.getAsJsonObject("function");
+						String name = ProviderHttpHelper.optionalString(fn, "name", "");
+						if (!name.isEmpty()) {
+							frag.name += name;
+						}
+						String argsPart = ProviderHttpHelper.optionalString(fn, "arguments", "");
+						if (!argsPart.isEmpty()) {
+							frag.arguments.append(argsPart);
+						}
+					}
+				}
+			}
+		}
+
+		LlmResponse build() {
+			List<ContentBlock> blocks = new ArrayList<>();
+			if (!text.isEmpty()) {
+				blocks.add(new ContentBlock.Text(text.toString()));
+			}
+			for (ToolFragment frag : toolFragments.values()) {
+				if (frag.name.isBlank()) {
+					continue;
+				}
+				String rawArgs = frag.arguments.toString();
+				JsonObject parsedArgs = rawArgs.isBlank()
+						? new JsonObject()
+						: ProviderHttpHelper.parseJsonObject(
+								rawArgs,
+								"OpenAI-compatible streamed tool arguments (finish_reason=" + stopReason + ")"
+						);
+				String id = frag.id.isBlank() ? UUID.randomUUID().toString() : frag.id;
+				blocks.add(new ContentBlock.ToolCall(id, frag.name, parsedArgs));
+			}
+			return new LlmResponse(blocks, stopReason, LlmResponse.Usage.EMPTY);
+		}
+
+		private static final class ToolFragment {
+			String id = "";
+			String name = "";
+			final StringBuilder arguments = new StringBuilder();
+		}
 	}
 
 	JsonObject buildRequestBody(LlmRequest request) {

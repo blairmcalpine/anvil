@@ -151,7 +151,9 @@ public final class AgentLoop {
 
 			if (!text.isEmpty()) {
 				lastText = text;
-				emit(new AgentEvent.AssistantText(text));
+				if (!callResult.streamedText) {
+					emit(new AgentEvent.AssistantText(text));
+				}
 			}
 
 			if (toolCalls.isEmpty()) {
@@ -203,12 +205,18 @@ public final class AgentLoop {
 			);
 
 			try {
-				LlmResponse response = provider.complete(request, abort);
+				boolean[] streamedAny = {false};
+				LlmResponse response = provider.complete(request, abort, delta -> {
+					if (delta != null && !delta.isEmpty()) {
+						streamedAny[0] = true;
+						emit(new AgentEvent.TextDelta(delta));
+					}
+				});
 				if (response == null) {
 					emit(new AgentEvent.Error("Provider returned null response."));
 					return ProviderCallResult.stopped(AgentEvent.StopReason.ERROR, overflowCompacted);
 				}
-				return ProviderCallResult.ok(response, overflowCompacted);
+				return ProviderCallResult.ok(response, overflowCompacted, streamedAny[0]);
 			} catch (Exception e) {
 				if (abort.get()) {
 					return ProviderCallResult.stopped(AgentEvent.StopReason.CANCELLED, overflowCompacted);
@@ -407,13 +415,18 @@ public final class AgentLoop {
 
 	public record RunResult(int steps, String finalText, AgentEvent.StopReason reason) {}
 
-	private record ProviderCallResult(LlmResponse response, AgentEvent.StopReason stopReason, boolean overflowCompacted) {
-		static ProviderCallResult ok(LlmResponse response, boolean overflowCompacted) {
-			return new ProviderCallResult(response, null, overflowCompacted);
+	private record ProviderCallResult(
+			LlmResponse response,
+			AgentEvent.StopReason stopReason,
+			boolean overflowCompacted,
+			boolean streamedText
+	) {
+		static ProviderCallResult ok(LlmResponse response, boolean overflowCompacted, boolean streamedText) {
+			return new ProviderCallResult(response, null, overflowCompacted, streamedText);
 		}
 
 		static ProviderCallResult stopped(AgentEvent.StopReason reason, boolean overflowCompacted) {
-			return new ProviderCallResult(null, reason, overflowCompacted);
+			return new ProviderCallResult(null, reason, overflowCompacted, false);
 		}
 	}
 }

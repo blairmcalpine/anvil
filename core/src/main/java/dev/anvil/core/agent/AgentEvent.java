@@ -13,6 +13,7 @@ import java.util.Objects;
  */
 public sealed interface AgentEvent permits
 		AgentEvent.TurnStart,
+		AgentEvent.TextDelta,
 		AgentEvent.AssistantText,
 		AgentEvent.ToolCallStart,
 		AgentEvent.ToolCallEnd,
@@ -30,6 +31,17 @@ public sealed interface AgentEvent permits
 		@Override
 		public String type() {
 			return "turn_start";
+		}
+	}
+
+	record TextDelta(String delta) implements AgentEvent {
+		public TextDelta {
+			delta = delta == null ? "" : delta;
+		}
+
+		@Override
+		public String type() {
+			return "text_delta";
 		}
 	}
 

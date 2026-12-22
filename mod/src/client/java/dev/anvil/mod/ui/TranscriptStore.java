@@ -47,6 +47,7 @@ public final class TranscriptStore {
 	private final Object lock = new Object();
 	private final AtomicLong nextId = new AtomicLong(1);
 	private final List<Entry> entries = new ArrayList<>();
+	private boolean streamingAssistant = false;
 	private volatile String status = "Idle";
 	private volatile int estimatedTokens = 0;
 	private final AtomicReference<PendingApproval> pendingApproval = new AtomicReference<>(null);
@@ -56,10 +57,41 @@ public final class TranscriptStore {
 			return;
 		}
 		synchronized (lock) {
+			streamingAssistant = false;
 			if (entries.size() >= MAX_ENTRIES) {
 				entries.removeFirst();
 			}
 			entries.add(new Entry(nextId.getAndIncrement(), kind, text));
+		}
+	}
+
+	/**
+	 * Appends a streamed assistant text delta to the active assistant entry (creating one if needed).
+	 */
+	public void appendAssistantDelta(String delta) {
+		if (delta == null || delta.isEmpty()) {
+			return;
+		}
+		synchronized (lock) {
+			if (streamingAssistant && !entries.isEmpty() && entries.getLast().kind() == EntryKind.ASSISTANT) {
+				Entry last = entries.getLast();
+				entries.set(entries.size() - 1, new Entry(last.id(), EntryKind.ASSISTANT, last.text() + delta));
+				return;
+			}
+			if (delta.isBlank()) {
+				return;
+			}
+			if (entries.size() >= MAX_ENTRIES) {
+				entries.removeFirst();
+			}
+			entries.add(new Entry(nextId.getAndIncrement(), EntryKind.ASSISTANT, delta));
+			streamingAssistant = true;
+		}
+	}
+
+	public void endAssistantStream() {
+		synchronized (lock) {
+			streamingAssistant = false;
 		}
 	}
 
@@ -72,6 +104,7 @@ public final class TranscriptStore {
 	public void clear() {
 		cancelPendingApproval();
 		synchronized (lock) {
+			streamingAssistant = false;
 			entries.clear();
 		}
 		status = "Idle";

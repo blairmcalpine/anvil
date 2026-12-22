@@ -396,6 +396,10 @@ public final class AnvilRuntime implements AutoCloseable {
 		}
 
 		switch (event) {
+			case AgentEvent.TextDelta delta -> {
+				transcript.appendAssistantDelta(delta.delta());
+				transcript.setStatus("Streaming...");
+			}
 			case AgentEvent.AssistantText text -> {
 				transcript.add(TranscriptStore.EntryKind.ASSISTANT, text.text());
 				transcript.setStatus("Thinking...");
@@ -413,16 +417,21 @@ public final class AnvilRuntime implements AutoCloseable {
 			case AgentEvent.DoomLoopDetected loop ->
 					transcript.add(TranscriptStore.EntryKind.SYSTEM, "Breaking repeated loop on " + loop.toolName() + ".");
 			case AgentEvent.Error err -> {
+				transcript.endAssistantStream();
 				transcript.add(TranscriptStore.EntryKind.ERROR, err.message());
 				transcript.setStatus("Error — press Resume");
 			}
-			case AgentEvent.TurnEnd end when end.reason() == AgentEvent.StopReason.COMPLETED ->
-					transcript.setStatus("Idle");
+			case AgentEvent.TurnEnd end when end.reason() == AgentEvent.StopReason.COMPLETED -> {
+				transcript.endAssistantStream();
+				transcript.setStatus("Idle");
+			}
 			case AgentEvent.TurnEnd end when end.reason() == AgentEvent.StopReason.MAX_STEPS -> {
+				transcript.endAssistantStream();
 				transcript.setStatus("Max steps — press Resume");
 				transcript.add(TranscriptStore.EntryKind.SYSTEM, "Reached max steps (" + end.steps() + "). Press Resume to continue.");
 			}
 			case AgentEvent.TurnEnd end when end.reason() == AgentEvent.StopReason.CANCELLED -> {
+				transcript.endAssistantStream();
 				transcript.setStatus("Stopped — press Resume");
 				transcript.add(TranscriptStore.EntryKind.SYSTEM, "Stopped. Press Resume to continue.");
 			}
