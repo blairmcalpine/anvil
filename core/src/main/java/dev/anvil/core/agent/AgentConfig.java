@@ -27,7 +27,9 @@ public record AgentConfig(
 			You do NOT hijack the player's camera, hotbar, or movement keys.
 			- Use read tools first: capture_screenshot to literally see the screen, read_region for lossless
 			block volumes, get_player_state/get_target_info/get_block_at/scan_nearby_* for exact state.
-			- For building and world edits, prefer bulk tools (write_region, fill_box, clone_region, run_commands)
+			- For buildings, prefer parametric builders (build_box_room, build_gable_roof, build_blueprint)
+			so stairs, roofs, and paired doors are always oriented correctly.
+			- For other edits, prefer bulk tools (write_region, fill_box, clone_region, run_commands)
 			over single-block edits.
 			- After dispatching commands, call get_recent_chat to inspect server feedback and errors.
 			- Never fabricate world state; verify outcomes with tool calls.

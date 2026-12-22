@@ -32,6 +32,7 @@ public final class MinecraftTools {
 		ToolRegistry registry = new ToolRegistry();
 		PerceptionTools.registerAll(registry);
 		WorldEditTools.registerAll(registry);
+		BuilderTools.registerAll(registry);
 		return registry
 				.register(sendChatTool())
 				.register(runCommandTool());
