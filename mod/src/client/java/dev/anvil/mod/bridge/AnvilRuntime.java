@@ -13,6 +13,7 @@ import dev.anvil.core.tool.ToolRegistry;
 import dev.anvil.core.tool.ToolResult;
 import dev.anvil.mod.config.AnvilConfig;
 import dev.anvil.mod.tools.MinecraftTools;
+import dev.anvil.mod.ui.TranscriptStore;
 
 import net.minecraft.client.Minecraft;
 import net.minecraft.network.chat.Component;
@@ -39,6 +40,7 @@ public final class AnvilRuntime implements AutoCloseable {
 	private static final DateTimeFormatter STAMP = DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss");
 
 	private final Path configDir;
+	private final TranscriptStore transcript = new TranscriptStore();
 	private final ExecutorService executor = Executors.newSingleThreadExecutor(r -> {
 		Thread t = new Thread(r, "anvil-agent-loop");
 		t.setDaemon(true);
@@ -54,6 +56,25 @@ public final class AnvilRuntime implements AutoCloseable {
 	public AnvilRuntime(Path configDir) {
 		this.configDir = Objects.requireNonNull(configDir, "configDir must not be null");
 		reload();
+	}
+
+	public TranscriptStore transcript() {
+		return transcript;
+	}
+
+	public boolean isRunning() {
+		AgentSession current = this.session;
+		return current != null && current.isRunning();
+	}
+
+	public boolean canResume() {
+		AgentSession current = this.session;
+		return current != null && current.canResume();
+	}
+
+	public void onDisconnect() {
+		transcript.cancelPendingApproval();
+		stop();
 	}
 
 	public synchronized void reload() {
@@ -94,10 +115,7 @@ public final class AnvilRuntime implements AutoCloseable {
 		ToolRegistry tools = MinecraftTools.createDefaultRegistry();
 		PermissionPolicy permissions = new PermissionPolicy(
 				loaded.toPermissionMap(),
-				(kind, toolName, args) -> {
-					sayClient("§e[Anvil] Denied " + toolName + " (" + kind + " set to ASK; update config/anvil/anvil.json to ALLOW).");
-					return false;
-				}
+				transcript::awaitApproval
 		);
 		RetryPolicy retryPolicy = new RetryPolicy(
 				loaded.maxRetries(),
@@ -133,6 +151,8 @@ public final class AnvilRuntime implements AutoCloseable {
 			sayClient("§e[Anvil] Already running. Use /anvil steer <msg> to follow up or /anvil stop to cancel.");
 			return;
 		}
+		transcript.add(TranscriptStore.EntryKind.USER, prompt);
+		transcript.setStatus("Thinking...");
 		sayClient("§7[Anvil] Thinking...");
 		executor.submit(() -> {
 			try {
@@ -173,14 +193,17 @@ public final class AnvilRuntime implements AutoCloseable {
 			ask(message);
 			return;
 		}
+		transcript.add(TranscriptStore.EntryKind.USER, message);
 		current.steer(message);
 		sayClient("§7[Anvil] Queued follow-up message.");
 	}
 
 	public void stop() {
+		transcript.cancelPendingApproval();
 		AgentSession current = this.session;
 		if (current != null) {
 			current.stop();
+			transcript.setStatus("Stopping...");
 			sayClient("§7[Anvil] Cancellation requested.");
 		}
 	}
@@ -193,6 +216,7 @@ public final class AnvilRuntime implements AutoCloseable {
 				return;
 			}
 			current.clear();
+			transcript.clear();
 			sayClient("§7[Anvil] Conversation history cleared.");
 		}
 	}
@@ -202,6 +226,7 @@ public final class AnvilRuntime implements AutoCloseable {
 		if (!closed.compareAndSet(false, true)) {
 			return;
 		}
+		transcript.cancelPendingApproval();
 		AgentSession current = this.session;
 		if (current != null) {
 			current.stop();
@@ -248,22 +273,50 @@ public final class AnvilRuntime implements AutoCloseable {
 		}
 
 		switch (event) {
-			case AgentEvent.AssistantText text -> sayClient("§a[Anvil] §f" + text.text());
-			case AgentEvent.ToolCallStart start -> sayClient("§8[Anvil] → " + start.toolName());
+			case AgentEvent.AssistantText text -> {
+				transcript.add(TranscriptStore.EntryKind.ASSISTANT, text.text());
+				transcript.setStatus("Thinking...");
+				sayClient("§a[Anvil] §f" + text.text());
+			}
+			case AgentEvent.ToolCallStart start -> {
+				transcript.add(TranscriptStore.EntryKind.TOOL, start.toolName());
+				transcript.setStatus("Running " + start.toolName() + "...");
+				sayClient("§8[Anvil] → " + start.toolName());
+			}
 			case AgentEvent.RetryScheduled retry -> {
 				long secs = Math.max(1, (retry.delayMs() + 999) / 1_000);
-				sayClient("§e[Anvil] Retrying in " + secs + "s (" + retry.attempt() + "/" + retry.maxAttempts() + ")...");
+				String msg = "Retrying in " + secs + "s (" + retry.attempt() + "/" + retry.maxAttempts() + ")...";
+				transcript.add(TranscriptStore.EntryKind.RETRY, msg);
+				transcript.setStatus(msg);
+				sayClient("§e[Anvil] " + msg);
 			}
-			case AgentEvent.DoomLoopDetected loop ->
-					sayClient("§e[Anvil] Breaking repeated loop on " + loop.toolName() + ".");
-			case AgentEvent.Error err ->
-					sayClient("§c[Anvil] Error: " + err.message() + " §7(use /anvil resume to retry)");
-			case AgentEvent.TurnEnd end when end.reason() == AgentEvent.StopReason.MAX_STEPS ->
-					sayClient("§e[Anvil] Reached max steps (" + end.steps() + "). Use /anvil resume to continue.");
-			case AgentEvent.TurnEnd end when end.reason() == AgentEvent.StopReason.CANCELLED ->
-					sayClient("§7[Anvil] Stopped. Use /anvil resume to continue.");
+			case AgentEvent.DoomLoopDetected loop -> {
+				String msg = "Breaking repeated loop on " + loop.toolName() + ".";
+				transcript.add(TranscriptStore.EntryKind.SYSTEM, msg);
+				sayClient("§e[Anvil] " + msg);
+			}
+			case AgentEvent.Error err -> {
+				transcript.add(TranscriptStore.EntryKind.ERROR, err.message());
+				transcript.setStatus("Error — press Resume");
+				sayClient("§c[Anvil] Error: " + err.message() + " §7(use /anvil resume to retry)");
+			}
+			case AgentEvent.TurnEnd end when end.reason() == AgentEvent.StopReason.COMPLETED -> {
+				transcript.setStatus("Idle");
+			}
+			case AgentEvent.TurnEnd end when end.reason() == AgentEvent.StopReason.MAX_STEPS -> {
+				transcript.setStatus("Max steps — press Resume");
+				sayClient("§e[Anvil] Reached max steps (" + end.steps() + "). Use /anvil resume to continue.");
+			}
+			case AgentEvent.TurnEnd end when end.reason() == AgentEvent.StopReason.CANCELLED -> {
+				transcript.setStatus("Stopped — press Resume");
+				sayClient("§7[Anvil] Stopped. Use /anvil resume to continue.");
+			}
 			default -> {
 			}
+		}
+		AgentSession current = this.session;
+		if (current != null) {
+			transcript.setEstimatedTokens(current.snapshot().estimatedTokens());
 		}
 	}
 

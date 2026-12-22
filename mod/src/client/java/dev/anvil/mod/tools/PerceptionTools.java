@@ -11,9 +11,11 @@ import dev.anvil.core.tool.ToolContext;
 import dev.anvil.core.tool.ToolRegistry;
 import dev.anvil.core.tool.ToolResult;
 import dev.anvil.mod.bridge.GameThreadBridge;
+import dev.anvil.mod.ui.AnvilScreen;
 
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.Screenshot;
+import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.BuiltInRegistries;
@@ -147,16 +149,40 @@ final class PerceptionTools {
 				CompletableFuture<EncodedScreenshot> captured = new CompletableFuture<>();
 				Minecraft client = Minecraft.getInstance();
 				client.execute(() -> {
-					try {
-						Screenshot.takeScreenshot(client.gameRenderer.mainRenderTarget(), image -> {
-							try (image) {
-								captured.complete(encodeScreenshot(image, maxWidth));
-							} catch (Throwable t) {
-								captured.completeExceptionally(t);
+					Screen previousScreen = client.gui.screen();
+					boolean hidAnvilUi = previousScreen instanceof AnvilScreen;
+					if (hidAnvilUi) {
+						client.gui.setScreen(null);
+					}
+					// If we hid AnvilScreen, defer the grab to the next tick so a frame renders without the UI.
+					Runnable grab = () -> {
+						try {
+							Screenshot.takeScreenshot(client.gameRenderer.mainRenderTarget(), image -> {
+								try (image) {
+									captured.complete(encodeScreenshot(image, maxWidth));
+								} catch (Throwable t) {
+									captured.completeExceptionally(t);
+								} finally {
+									if (hidAnvilUi) {
+										client.execute(() -> {
+											if (client.gui.screen() == null && client.level != null) {
+												client.gui.setScreen(previousScreen);
+											}
+										});
+									}
+								}
+							});
+						} catch (Throwable t) {
+							if (hidAnvilUi && client.gui.screen() == null && client.level != null) {
+								client.gui.setScreen(previousScreen);
 							}
-						});
-					} catch (Throwable t) {
-						captured.completeExceptionally(t);
+							captured.completeExceptionally(t);
+						}
+					};
+					if (hidAnvilUi) {
+						client.execute(grab);
+					} else {
+						grab.run();
 					}
 				});
 

@@ -6,12 +6,15 @@ import dev.anvil.mod.bridge.AnvilRuntime;
 import dev.anvil.mod.bridge.ChatHistory;
 import dev.anvil.mod.bridge.CommandDispatcher;
 import dev.anvil.mod.bridge.UndoHistory;
+import dev.anvil.mod.ui.AnvilScreen;
 
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
 import net.fabricmc.fabric.api.client.command.v2.ClientCommands;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientLifecycleEvents;
+import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
 import net.fabricmc.loader.api.FabricLoader;
+import net.minecraft.client.Minecraft;
 
 /**
  * Fabric client entrypoint for Anvil.
@@ -40,9 +43,20 @@ public final class AnvilClientMod implements ClientModInitializer {
 				this.runtime.close();
 			}
 		});
+		ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> {
+			if (this.runtime != null) {
+				this.runtime.onDisconnect();
+			}
+		});
 
 		ClientCommandRegistrationCallback.EVENT.register((dispatcher, registryAccess) ->
 				dispatcher.register(ClientCommands.literal("anvil")
+						.then(ClientCommands.literal("ui")
+								.executes(ctx -> {
+									Minecraft client = ctx.getSource().getClient();
+									client.execute(() -> client.gui.setScreen(new AnvilScreen(runtime, runtime.transcript())));
+									return 1;
+								}))
 						.then(ClientCommands.literal("ask")
 								.then(ClientCommands.argument("prompt", StringArgumentType.greedyString())
 										.executes(ctx -> {
