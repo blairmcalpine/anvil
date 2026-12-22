@@ -1,5 +1,6 @@
 package dev.anvil.mod.tools;
 
+import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 
@@ -10,6 +11,7 @@ import dev.anvil.core.tool.ToolRegistry;
 import dev.anvil.core.tool.ToolResult;
 import dev.anvil.mod.bridge.CommandDispatcher;
 import dev.anvil.mod.bridge.UndoHistory;
+import dev.anvil.mod.builder.BuildPalettes;
 import dev.anvil.mod.builder.Facing;
 import dev.anvil.mod.builder.StructureCompiler;
 
@@ -35,9 +37,67 @@ final class BuilderTools {
 
 	static void registerAll(ToolRegistry registry) {
 		registry
+				.register(getBuildPalettesTool())
 				.register(buildBoxRoomTool())
 				.register(buildGableRoofTool())
 				.register(buildBlueprintTool());
+	}
+
+	private static Tool getBuildPalettesTool() {
+		return new Tool() {
+			@Override
+			public String name() {
+				return "get_build_palettes";
+			}
+
+			@Override
+			public String description() {
+				return "List curated architectural Minecraft block palettes (foundation, walls, accent, pillars, "
+						+ "roof stairs/ridge, trim, window, door, lighting, and design notes). "
+						+ "Optional 'style' filter (e.g. 'spruce_cottage', 'stone_watchtower', 'modern_quartz').";
+			}
+
+			@Override
+			public JsonObject parametersSchema() {
+				JsonObject props = new JsonObject();
+				props.add("style", property("string", "Optional style name filter."));
+				return objectSchema(props);
+			}
+
+			@Override
+			public PermissionKind permissionKind() {
+				return PermissionKind.READ;
+			}
+
+			@Override
+			public ToolResult execute(JsonObject arguments, ToolContext context) {
+				String style = optionalString(arguments, "style", "");
+				List<BuildPalettes.Palette> list = style.isEmpty()
+						? BuildPalettes.all()
+						: BuildPalettes.find(style).map(List::of).orElse(List.of());
+				if (list.isEmpty()) {
+					return ToolResult.error("Unknown style '" + style + "'. Call with no style to list all palettes.");
+				}
+				JsonArray arr = new JsonArray();
+				for (BuildPalettes.Palette p : list) {
+					JsonObject obj = new JsonObject();
+					obj.addProperty("style", p.style());
+					obj.addProperty("foundation", p.foundation());
+					obj.addProperty("wallPrimary", p.wallPrimary());
+					obj.addProperty("wallAccent", p.wallAccent());
+					obj.addProperty("pillar", p.pillar());
+					obj.addProperty("roofStair", p.roofStair());
+					obj.addProperty("roofRidge", p.roofRidge());
+					obj.addProperty("trim", p.trim());
+					obj.addProperty("window", p.window());
+					obj.addProperty("door", p.door());
+					obj.addProperty("lighting", p.lighting());
+					obj.addProperty("notes", p.notes());
+					arr.add(obj);
+				}
+				return ToolResult.ok(arr.toString());
+			}
+		};
 	}
 
 	private static Tool buildBoxRoomTool() {
