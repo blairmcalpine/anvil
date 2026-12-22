@@ -13,6 +13,7 @@ import dev.anvil.core.tool.ToolRegistry;
 import dev.anvil.core.tool.ToolResult;
 import dev.anvil.mod.config.AnvilConfig;
 import dev.anvil.mod.tools.MinecraftTools;
+import dev.anvil.mod.ui.AnvilScreen;
 import dev.anvil.mod.ui.TranscriptStore;
 
 import net.minecraft.client.Minecraft;
@@ -389,7 +390,8 @@ public final class AnvilRuntime implements AutoCloseable {
 	private static void sayClient(String message) {
 		Minecraft client = Minecraft.getInstance();
 		client.execute(() -> {
-			if (client.player != null) {
+			// Avoid duplicating Anvil's UI transcript into vanilla chat while AnvilScreen is open.
+			if (client.player != null && !(client.gui.screen() instanceof AnvilScreen)) {
 				client.player.sendSystemMessage(Component.literal(message));
 			}
 		});
