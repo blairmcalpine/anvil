@@ -8,7 +8,7 @@ import dev.anvil.core.tool.ToolResult;
 import java.util.Objects;
 
 /**
- * Typed event stream emitted by {@link AgentLoop}.
+ * Typed event stream emitted by {@link AgentLoop} and {@link AgentSession}.
  * UI overlays, chat printers, and JSONL session logs all subscribe to this same stream.
  */
 public sealed interface AgentEvent permits
@@ -18,6 +18,9 @@ public sealed interface AgentEvent permits
 		AgentEvent.ToolCallEnd,
 		AgentEvent.PermissionChecked,
 		AgentEvent.CompactionPerformed,
+		AgentEvent.RetryScheduled,
+		AgentEvent.DoomLoopDetected,
+		AgentEvent.StateChanged,
 		AgentEvent.TurnEnd,
 		AgentEvent.Error {
 
@@ -88,6 +91,39 @@ public sealed interface AgentEvent permits
 		@Override
 		public String type() {
 			return "compaction_performed";
+		}
+	}
+
+	record RetryScheduled(int attempt, int maxAttempts, long delayMs, String reason) implements AgentEvent {
+		public RetryScheduled {
+			reason = reason == null ? "transient error" : reason;
+		}
+
+		@Override
+		public String type() {
+			return "retry_scheduled";
+		}
+	}
+
+	record DoomLoopDetected(String toolName, int repeatCount) implements AgentEvent {
+		public DoomLoopDetected {
+			Objects.requireNonNull(toolName, "toolName must not be null");
+		}
+
+		@Override
+		public String type() {
+			return "doom_loop_detected";
+		}
+	}
+
+	record StateChanged(AgentSession.State state) implements AgentEvent {
+		public StateChanged {
+			Objects.requireNonNull(state, "state must not be null");
+		}
+
+		@Override
+		public String type() {
+			return "state_changed";
 		}
 	}
 

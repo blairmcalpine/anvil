@@ -1,0 +1,208 @@
+package dev.anvil.core.agent;
+
+import dev.anvil.core.message.Message;
+import dev.anvil.core.permission.PermissionPolicy;
+import dev.anvil.core.provider.LlmProvider;
+import dev.anvil.core.tool.ToolRegistry;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Objects;
+import java.util.Queue;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
+
+/**
+ * Pure-Java session controller wrapping {@link AgentLoop} with explicit lifecycle states,
+ * resumable continuation after transient errors/cancels, and mid-run steering.
+ */
+public final class AgentSession {
+
+	public enum State {
+		IDLE,
+		RUNNING,
+		RETRYING,
+		STOPPED,
+		ERROR
+	}
+
+	private final AgentLoop loop;
+	private final Consumer<AgentEvent> listener;
+	private final AtomicReference<State> state = new AtomicReference<>(State.IDLE);
+	private final AtomicBoolean activeRun = new AtomicBoolean(false);
+	private final Queue<String> steerQueue = new ConcurrentLinkedQueue<>();
+	private volatile AtomicBoolean activeCancel = new AtomicBoolean(false);
+	private volatile String lastError = "";
+	private volatile int estimatedTokens = 0;
+
+	public AgentSession(
+			LlmProvider provider,
+			ToolRegistry tools,
+			PermissionPolicy permissions,
+			AgentConfig config,
+			Consumer<AgentEvent> listener
+	) {
+		this.listener = listener != null ? listener : e -> {};
+		this.loop = new AgentLoop(provider, tools, permissions, config, this::handleEvent);
+	}
+
+	public State state() {
+		return state.get();
+	}
+
+	public boolean isRunning() {
+		return activeRun.get();
+	}
+
+	public boolean canResume() {
+		State current = state.get();
+		return !activeRun.get()
+				&& !loop.history().isEmpty()
+				&& (current == State.ERROR || current == State.STOPPED);
+	}
+
+	/**
+	 * Starts a new turn with {@code prompt}.
+	 *
+	 * @throws IllegalStateException if a run is already active.
+	 */
+	public AgentLoop.RunResult send(String prompt) {
+		Objects.requireNonNull(prompt, "prompt must not be null");
+		if (prompt.isBlank()) {
+			throw new IllegalArgumentException("prompt must not be blank");
+		}
+		if (!activeRun.compareAndSet(false, true)) {
+			throw new IllegalStateException("Session is already running.");
+		}
+		AtomicBoolean cancel = new AtomicBoolean(false);
+		activeCancel = cancel;
+		lastError = "";
+		transition(State.RUNNING);
+		try {
+			AgentLoop.RunResult result = loop.run(prompt, cancel, this::drainSteers);
+			applyEndState(result.reason());
+			return result;
+		} finally {
+			activeRun.set(false);
+			updateTokenEstimate();
+		}
+	}
+
+	/**
+	 * Resumes from the existing durable history without appending a fake user message.
+	 */
+	public AgentLoop.RunResult resume() {
+		if (!activeRun.compareAndSet(false, true)) {
+			throw new IllegalStateException("Session is already running.");
+		}
+		if (loop.history().isEmpty()) {
+			activeRun.set(false);
+			throw new IllegalStateException("Nothing to resume — session history is empty.");
+		}
+		AtomicBoolean cancel = new AtomicBoolean(false);
+		activeCancel = cancel;
+		lastError = "";
+		transition(State.RUNNING);
+		try {
+			AgentLoop.RunResult result = loop.continueRun(cancel, this::drainSteers);
+			applyEndState(result.reason());
+			return result;
+		} finally {
+			activeRun.set(false);
+			updateTokenEstimate();
+		}
+	}
+
+	/**
+	 * Queues a follow-up user message to be delivered after the active tool batch finishes
+	 * (or before completing a turn with no tool calls). Does not interrupt a retry sleep.
+	 */
+	public void steer(String message) {
+		Objects.requireNonNull(message, "message must not be null");
+		if (message.isBlank()) {
+			throw new IllegalArgumentException("message must not be blank");
+		}
+		steerQueue.add(message);
+	}
+
+	public void stop() {
+		activeCancel.set(true);
+	}
+
+	public void clear() {
+		steerQueue.clear();
+		loop.clearHistory();
+		lastError = "";
+		estimatedTokens = 0;
+		transition(State.IDLE);
+	}
+
+	public Snapshot snapshot() {
+		List<Message> hist = loop.history();
+		return new Snapshot(
+				state.get(),
+				hist.size(),
+				estimatedTokens,
+				steerQueue.size(),
+				lastError,
+				canResume()
+		);
+	}
+
+	public List<Message> history() {
+		return loop.history();
+	}
+
+	private List<String> drainSteers() {
+		List<String> drained = new ArrayList<>();
+		String next;
+		while ((next = steerQueue.poll()) != null) {
+			drained.add(next);
+		}
+		return drained;
+	}
+
+	private void handleEvent(AgentEvent event) {
+		switch (event) {
+			case AgentEvent.RetryScheduled r -> transition(State.RETRYING);
+			case AgentEvent.TurnStart t -> transition(State.RUNNING);
+			case AgentEvent.Error err -> lastError = err.message();
+			default -> {
+			}
+		}
+		listener.accept(event);
+	}
+
+	private void applyEndState(AgentEvent.StopReason reason) {
+		State next = switch (reason) {
+			case COMPLETED -> State.IDLE;
+			case CANCELLED, MAX_STEPS -> State.STOPPED;
+			case ERROR -> State.ERROR;
+		};
+		transition(next);
+	}
+
+	private void transition(State next) {
+		State prev = state.getAndSet(next);
+		if (prev != next) {
+			listener.accept(new AgentEvent.StateChanged(next));
+		}
+	}
+
+	private void updateTokenEstimate() {
+		estimatedTokens = ContextManager.estimateTokens(
+				ContextManager.pruneImages(loop.history(), AgentConfig.DEFAULT_MAX_RETAINED_IMAGES)
+		);
+	}
+
+	public record Snapshot(
+			State state,
+			int messageCount,
+			int estimatedTokens,
+			int queuedSteers,
+			String lastError,
+			boolean canResume
+	) {}
+}

@@ -13,9 +13,14 @@ public record AgentConfig(
 		int maxToolOutputChars,
 		int contextTokenBudget,
 		int keepRecentMessages,
-		int maxOutputTokens
+		int maxOutputTokens,
+		RetryPolicy retryPolicy,
+		int maxRetainedImages,
+		int doomLoopThreshold
 ) {
 	public static final int DEFAULT_MAX_OUTPUT_TOKENS = 4_096;
+	public static final int DEFAULT_MAX_RETAINED_IMAGES = 2;
+	public static final int DEFAULT_DOOM_LOOP_THRESHOLD = 3;
 
 	public static final String DEFAULT_SYSTEM_PROMPT = """
 			You are Anvil, an AI collaborator operating alongside a Minecraft player.
@@ -46,6 +51,13 @@ public record AgentConfig(
 		if (maxOutputTokens <= 0) {
 			throw new IllegalArgumentException("maxOutputTokens must be positive: " + maxOutputTokens);
 		}
+		retryPolicy = retryPolicy == null ? RetryPolicy.defaults() : retryPolicy;
+		if (maxRetainedImages < 0) {
+			throw new IllegalArgumentException("maxRetainedImages must not be negative: " + maxRetainedImages);
+		}
+		if (doomLoopThreshold < 0) {
+			throw new IllegalArgumentException("doomLoopThreshold must not be negative: " + doomLoopThreshold);
+		}
 	}
 
 	public AgentConfig(
@@ -55,7 +67,38 @@ public record AgentConfig(
 			int contextTokenBudget,
 			int keepRecentMessages
 	) {
-		this(systemPrompt, maxSteps, maxToolOutputChars, contextTokenBudget, keepRecentMessages, DEFAULT_MAX_OUTPUT_TOKENS);
+		this(
+				systemPrompt,
+				maxSteps,
+				maxToolOutputChars,
+				contextTokenBudget,
+				keepRecentMessages,
+				DEFAULT_MAX_OUTPUT_TOKENS,
+				RetryPolicy.defaults(),
+				DEFAULT_MAX_RETAINED_IMAGES,
+				DEFAULT_DOOM_LOOP_THRESHOLD
+		);
+	}
+
+	public AgentConfig(
+			String systemPrompt,
+			int maxSteps,
+			int maxToolOutputChars,
+			int contextTokenBudget,
+			int keepRecentMessages,
+			int maxOutputTokens
+	) {
+		this(
+				systemPrompt,
+				maxSteps,
+				maxToolOutputChars,
+				contextTokenBudget,
+				keepRecentMessages,
+				maxOutputTokens,
+				RetryPolicy.defaults(),
+				DEFAULT_MAX_RETAINED_IMAGES,
+				DEFAULT_DOOM_LOOP_THRESHOLD
+		);
 	}
 
 	public static AgentConfig defaults() {
@@ -65,7 +108,10 @@ public record AgentConfig(
 				ToolResult.DEFAULT_MAX_CHARS,
 				32_000,
 				12,
-				DEFAULT_MAX_OUTPUT_TOKENS
+				DEFAULT_MAX_OUTPUT_TOKENS,
+				RetryPolicy.defaults(),
+				DEFAULT_MAX_RETAINED_IMAGES,
+				DEFAULT_DOOM_LOOP_THRESHOLD
 		);
 	}
 }

@@ -77,11 +77,13 @@ final class ProviderHttpHelper {
 	}
 
 	static void ensureSuccess(HttpResponse<String> response, String providerLabel) {
+		ensureSuccess(response, providerLabel, "");
+	}
+
+	static void ensureSuccess(HttpResponse<String> response, String providerLabel, String apiKey) {
 		int status = response.statusCode();
 		if (status < 200 || status >= 300) {
-			throw new IllegalStateException(
-					providerLabel + " API error " + status + ": " + truncateBody(response.body())
-			);
+			throw ErrorClassifier.fromHttpResponse(response, providerLabel, apiKey);
 		}
 	}
 

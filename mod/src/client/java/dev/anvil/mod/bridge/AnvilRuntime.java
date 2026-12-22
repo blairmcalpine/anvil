@@ -2,7 +2,8 @@ package dev.anvil.mod.bridge;
 
 import dev.anvil.core.agent.AgentConfig;
 import dev.anvil.core.agent.AgentEvent;
-import dev.anvil.core.agent.AgentLoop;
+import dev.anvil.core.agent.AgentSession;
+import dev.anvil.core.agent.RetryPolicy;
 import dev.anvil.core.permission.PermissionPolicy;
 import dev.anvil.core.provider.LlmProvider;
 import dev.anvil.core.provider.ProviderConfig;
@@ -29,7 +30,7 @@ import java.util.logging.Level;
 import java.util.logging.Logger;
 
 /**
- * Owns the active background executor, {@link AgentLoop}, and JSONL {@link SessionLog}
+ * Owns the active background executor, {@link AgentSession}, and JSONL {@link SessionLog}
  * inside the Minecraft client.
  */
 public final class AnvilRuntime implements AutoCloseable {
@@ -43,14 +44,12 @@ public final class AnvilRuntime implements AutoCloseable {
 		t.setDaemon(true);
 		return t;
 	});
-	private final AtomicBoolean running = new AtomicBoolean(false);
 	private final AtomicBoolean closed = new AtomicBoolean(false);
 
 	private volatile AnvilConfig config;
 	private volatile ProviderConfig providerConfig;
-	private volatile AgentLoop loop;
+	private volatile AgentSession session;
 	private volatile SessionLog sessionLog;
-	private volatile AtomicBoolean activeCancel = new AtomicBoolean(false);
 
 	public AnvilRuntime(Path configDir) {
 		this.configDir = Objects.requireNonNull(configDir, "configDir must not be null");
@@ -61,7 +60,8 @@ public final class AnvilRuntime implements AutoCloseable {
 		if (closed.get()) {
 			return;
 		}
-		if (running.get()) {
+		AgentSession current = this.session;
+		if (current != null && current.isRunning()) {
 			sayClient("§e[Anvil] Cannot reload while a task is running. Use /anvil stop first.");
 			return;
 		}
@@ -99,63 +99,96 @@ public final class AnvilRuntime implements AutoCloseable {
 					return false;
 				}
 		);
+		RetryPolicy retryPolicy = new RetryPolicy(
+				loaded.maxRetries(),
+				2_000L,
+				2.0,
+				0.25,
+				30_000L,
+				90_000L
+		);
 		AgentConfig agentConfig = new AgentConfig(
 				AgentConfig.DEFAULT_SYSTEM_PROMPT,
 				loaded.maxSteps(),
 				ToolResult.DEFAULT_MAX_CHARS,
 				loaded.contextTokenBudget(),
-				12
+				12,
+				AgentConfig.DEFAULT_MAX_OUTPUT_TOKENS,
+				retryPolicy,
+				loaded.maxRetainedImages(),
+				AgentConfig.DEFAULT_DOOM_LOOP_THRESHOLD
 		);
 
 		this.config = loaded;
 		this.providerConfig = nextProviderConfig;
-		this.loop = new AgentLoop(provider, tools, permissions, agentConfig, this::onEvent);
+		this.session = new AgentSession(provider, tools, permissions, agentConfig, this::onEvent);
 	}
 
 	public void ask(String prompt) {
-		if (closed.get()) {
+		if (!readyForRun()) {
 			return;
 		}
-		AgentLoop currentLoop = this.loop;
-		ProviderConfig currentProvider = this.providerConfig;
-		if (currentLoop == null || currentProvider == null) {
-			sayClient("§c[Anvil] Agent is not configured. Fix config/anvil/anvil.json and run /anvil reload.");
+		AgentSession current = this.session;
+		if (current.isRunning()) {
+			sayClient("§e[Anvil] Already running. Use /anvil steer <msg> to follow up or /anvil stop to cancel.");
 			return;
 		}
-		if (currentProvider.requiresApiKey() && currentProvider.apiKey().isBlank()) {
-			sayClient("§c[Anvil] Missing API key. Edit config/anvil/anvil.json and run /anvil reload.");
-			return;
-		}
-		if (!running.compareAndSet(false, true)) {
-			sayClient("§e[Anvil] Already running a task. Use /anvil stop to cancel.");
-			return;
-		}
-
-		AtomicBoolean cancel = new AtomicBoolean(false);
-		this.activeCancel = cancel;
 		sayClient("§7[Anvil] Thinking...");
-
 		executor.submit(() -> {
 			try {
-				currentLoop.run(prompt, cancel);
+				current.send(prompt);
 			} catch (RuntimeException e) {
-				LOG.log(Level.SEVERE, "Unexpected error in Anvil agent loop", e);
+				LOG.log(Level.SEVERE, "Unexpected error in Anvil agent session", e);
 				sayClient("§c[Anvil] Unexpected error: " + e.getMessage());
-			} finally {
-				running.set(false);
 			}
 		});
 	}
 
+	public void resume() {
+		if (!readyForRun()) {
+			return;
+		}
+		AgentSession current = this.session;
+		if (!current.canResume()) {
+			sayClient("§e[Anvil] Nothing to resume.");
+			return;
+		}
+		sayClient("§7[Anvil] Resuming...");
+		executor.submit(() -> {
+			try {
+				current.resume();
+			} catch (RuntimeException e) {
+				LOG.log(Level.SEVERE, "Unexpected error resuming Anvil agent session", e);
+				sayClient("§c[Anvil] Unexpected error: " + e.getMessage());
+			}
+		});
+	}
+
+	public void steer(String message) {
+		AgentSession current = this.session;
+		if (current == null) {
+			return;
+		}
+		if (!current.isRunning()) {
+			ask(message);
+			return;
+		}
+		current.steer(message);
+		sayClient("§7[Anvil] Queued follow-up message.");
+	}
+
 	public void stop() {
-		activeCancel.set(true);
-		sayClient("§7[Anvil] Cancellation requested.");
+		AgentSession current = this.session;
+		if (current != null) {
+			current.stop();
+			sayClient("§7[Anvil] Cancellation requested.");
+		}
 	}
 
 	public void clearHistory() {
-		AgentLoop currentLoop = this.loop;
-		if (currentLoop != null) {
-			currentLoop.clearHistory();
+		AgentSession current = this.session;
+		if (current != null) {
+			current.clear();
 			sayClient("§7[Anvil] Conversation history cleared.");
 		}
 	}
@@ -165,7 +198,10 @@ public final class AnvilRuntime implements AutoCloseable {
 		if (!closed.compareAndSet(false, true)) {
 			return;
 		}
-		activeCancel.set(true);
+		AgentSession current = this.session;
+		if (current != null) {
+			current.stop();
+		}
 		executor.shutdownNow();
 		try {
 			if (!executor.awaitTermination(2, TimeUnit.SECONDS)) {
@@ -175,6 +211,22 @@ public final class AnvilRuntime implements AutoCloseable {
 			Thread.currentThread().interrupt();
 		}
 		closeSessionLog();
+	}
+
+	private boolean readyForRun() {
+		if (closed.get()) {
+			return false;
+		}
+		ProviderConfig currentProvider = this.providerConfig;
+		if (this.session == null || currentProvider == null) {
+			sayClient("§c[Anvil] Agent is not configured. Fix config/anvil/anvil.json and run /anvil reload.");
+			return false;
+		}
+		if (currentProvider.requiresApiKey() && currentProvider.apiKey().isBlank()) {
+			sayClient("§c[Anvil] Missing API key. Edit config/anvil/anvil.json and run /anvil reload.");
+			return false;
+		}
+		return true;
 	}
 
 	private synchronized void closeSessionLog() {
@@ -194,11 +246,18 @@ public final class AnvilRuntime implements AutoCloseable {
 		switch (event) {
 			case AgentEvent.AssistantText text -> sayClient("§a[Anvil] §f" + text.text());
 			case AgentEvent.ToolCallStart start -> sayClient("§8[Anvil] → " + start.toolName());
-			case AgentEvent.Error err -> sayClient("§c[Anvil] Error: " + err.message());
+			case AgentEvent.RetryScheduled retry -> {
+				long secs = Math.max(1, (retry.delayMs() + 999) / 1_000);
+				sayClient("§e[Anvil] Retrying in " + secs + "s (" + retry.attempt() + "/" + retry.maxAttempts() + ")...");
+			}
+			case AgentEvent.DoomLoopDetected loop ->
+					sayClient("§e[Anvil] Breaking repeated loop on " + loop.toolName() + ".");
+			case AgentEvent.Error err ->
+					sayClient("§c[Anvil] Error: " + err.message() + " §7(use /anvil resume to retry)");
 			case AgentEvent.TurnEnd end when end.reason() == AgentEvent.StopReason.MAX_STEPS ->
-					sayClient("§e[Anvil] Reached max steps (" + end.steps() + ").");
+					sayClient("§e[Anvil] Reached max steps (" + end.steps() + "). Use /anvil resume to continue.");
 			case AgentEvent.TurnEnd end when end.reason() == AgentEvent.StopReason.CANCELLED ->
-					sayClient("§7[Anvil] Stopped.");
+					sayClient("§7[Anvil] Stopped. Use /anvil resume to continue.");
 			default -> {
 			}
 		}
