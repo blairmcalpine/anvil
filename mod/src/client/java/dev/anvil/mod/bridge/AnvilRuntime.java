@@ -4,6 +4,8 @@ import dev.anvil.core.agent.AgentConfig;
 import dev.anvil.core.agent.AgentEvent;
 import dev.anvil.core.agent.AgentSession;
 import dev.anvil.core.agent.RetryPolicy;
+import dev.anvil.core.permission.PermissionDecision;
+import dev.anvil.core.permission.PermissionKind;
 import dev.anvil.core.permission.PermissionPolicy;
 import dev.anvil.core.provider.LlmProvider;
 import dev.anvil.core.provider.ProviderConfig;
@@ -13,16 +15,14 @@ import dev.anvil.core.tool.ToolRegistry;
 import dev.anvil.core.tool.ToolResult;
 import dev.anvil.mod.config.AnvilConfig;
 import dev.anvil.mod.tools.MinecraftTools;
-import dev.anvil.mod.ui.AnvilScreen;
 import dev.anvil.mod.ui.TranscriptStore;
-
-import net.minecraft.client.Minecraft;
-import net.minecraft.network.chat.Component;
 
 import java.io.IOException;
 import java.nio.file.Path;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -33,7 +33,8 @@ import java.util.logging.Logger;
 
 /**
  * Owns the active background executor, {@link AgentSession}, and JSONL {@link SessionLog}
- * inside the Minecraft client.
+ * inside the Minecraft client. All user-visible output flows exclusively through {@link TranscriptStore}
+ * (never vanilla chat).
  */
 public final class AnvilRuntime implements AutoCloseable {
 
@@ -84,7 +85,6 @@ public final class AnvilRuntime implements AutoCloseable {
 		if (isRunning()) {
 			String msg = "Stop the active run before saving settings.";
 			transcript.add(TranscriptStore.EntryKind.SYSTEM, msg);
-			sayClient("§e[Anvil] " + msg);
 			return msg;
 		}
 		try {
@@ -103,19 +103,22 @@ public final class AnvilRuntime implements AutoCloseable {
 			return msg;
 		}
 		reload();
-		transcript.add(TranscriptStore.EntryKind.SYSTEM, "Settings saved (" + updated.provider() + " / " + updated.model() + ").");
+		transcript.add(
+				TranscriptStore.EntryKind.SYSTEM,
+				"Settings saved (" + updated.provider() + " / " + updated.model() + ")."
+		);
 		return null;
 	}
 
-	public synchronized void allowCategoryPermanently(dev.anvil.core.permission.PermissionKind kind) {
+	public synchronized void allowCategoryPermanently(PermissionKind kind) {
 		Objects.requireNonNull(kind, "kind must not be null");
 		PermissionPolicy policy = this.permissionPolicy;
 		if (policy != null) {
-			policy.setRule(kind, dev.anvil.core.permission.PermissionDecision.ALLOW);
+			policy.setRule(kind, PermissionDecision.ALLOW);
 		}
 		AnvilConfig current = currentConfig();
-		java.util.Map<String, String> nextPerms = new java.util.LinkedHashMap<>(current.permissions());
-		nextPerms.put(kind.name(), dev.anvil.core.permission.PermissionDecision.ALLOW.name());
+		Map<String, String> nextPerms = new LinkedHashMap<>(current.permissions());
+		nextPerms.put(kind.name(), PermissionDecision.ALLOW.name());
 		AnvilConfig updated = new AnvilConfig(
 				current.provider(),
 				current.baseUrl(),
@@ -149,7 +152,7 @@ public final class AnvilRuntime implements AutoCloseable {
 		}
 		AgentSession current = this.session;
 		if (current != null && current.isRunning()) {
-			sayClient("§e[Anvil] Cannot reload while a task is running. Use /anvil stop first.");
+			transcript.add(TranscriptStore.EntryKind.SYSTEM, "Cannot reload while a task is running. Stop it first.");
 			return;
 		}
 
@@ -160,7 +163,7 @@ public final class AnvilRuntime implements AutoCloseable {
 			provider = ProviderFactory.create(nextProviderConfig);
 		} catch (IllegalArgumentException e) {
 			LOG.log(Level.WARNING, "Invalid Anvil provider configuration", e);
-			sayClient("§c[Anvil] Invalid provider config: " + e.getMessage());
+			transcript.add(TranscriptStore.EntryKind.ERROR, "Invalid provider config: " + e.getMessage());
 			if (this.config == null) {
 				this.config = loaded;
 				this.providerConfig = nextProviderConfig;
@@ -215,18 +218,17 @@ public final class AnvilRuntime implements AutoCloseable {
 		}
 		AgentSession current = this.session;
 		if (current.isRunning()) {
-			sayClient("§e[Anvil] Already running. Use /anvil steer <msg> to follow up or /anvil stop to cancel.");
+			transcript.add(TranscriptStore.EntryKind.SYSTEM, "Already running. Send a steer message or press Stop.");
 			return;
 		}
 		transcript.add(TranscriptStore.EntryKind.USER, prompt);
 		transcript.setStatus("Thinking...");
-		sayClient("§7[Anvil] Thinking...");
 		executor.submit(() -> {
 			try {
 				current.send(prompt);
 			} catch (RuntimeException e) {
 				LOG.log(Level.SEVERE, "Unexpected error in Anvil agent session", e);
-				sayClient("§c[Anvil] Unexpected error: " + e.getMessage());
+				transcript.add(TranscriptStore.EntryKind.ERROR, "Unexpected error: " + e.getMessage());
 			}
 		});
 	}
@@ -237,16 +239,16 @@ public final class AnvilRuntime implements AutoCloseable {
 		}
 		AgentSession current = this.session;
 		if (!current.canResume()) {
-			sayClient("§e[Anvil] Nothing to resume.");
+			transcript.add(TranscriptStore.EntryKind.SYSTEM, "Nothing to resume.");
 			return;
 		}
-		sayClient("§7[Anvil] Resuming...");
+		transcript.setStatus("Resuming...");
 		executor.submit(() -> {
 			try {
 				current.resume();
 			} catch (RuntimeException e) {
 				LOG.log(Level.SEVERE, "Unexpected error resuming Anvil agent session", e);
-				sayClient("§c[Anvil] Unexpected error: " + e.getMessage());
+				transcript.add(TranscriptStore.EntryKind.ERROR, "Unexpected error: " + e.getMessage());
 			}
 		});
 	}
@@ -262,7 +264,7 @@ public final class AnvilRuntime implements AutoCloseable {
 		}
 		transcript.add(TranscriptStore.EntryKind.USER, message);
 		current.steer(message);
-		sayClient("§7[Anvil] Queued follow-up message.");
+		transcript.add(TranscriptStore.EntryKind.SYSTEM, "Queued follow-up message.");
 	}
 
 	public void stop() {
@@ -271,7 +273,6 @@ public final class AnvilRuntime implements AutoCloseable {
 		if (current != null) {
 			current.stop();
 			transcript.setStatus("Stopping...");
-			sayClient("§7[Anvil] Cancellation requested.");
 		}
 	}
 
@@ -279,12 +280,11 @@ public final class AnvilRuntime implements AutoCloseable {
 		AgentSession current = this.session;
 		if (current != null) {
 			if (current.isRunning()) {
-				sayClient("§e[Anvil] Cannot clear while running. Use /anvil stop first.");
+				transcript.add(TranscriptStore.EntryKind.SYSTEM, "Cannot clear while running. Press Stop first.");
 				return;
 			}
 			current.clear();
 			transcript.clear();
-			sayClient("§7[Anvil] Conversation history cleared.");
 		}
 	}
 
@@ -315,11 +315,11 @@ public final class AnvilRuntime implements AutoCloseable {
 		}
 		ProviderConfig currentProvider = this.providerConfig;
 		if (this.session == null || currentProvider == null) {
-			sayClient("§c[Anvil] Agent is not configured. Fix config/anvil/anvil.json and run /anvil reload.");
+			transcript.add(TranscriptStore.EntryKind.ERROR, "Agent is not configured. Open Settings to configure a provider.");
 			return false;
 		}
 		if (currentProvider.requiresApiKey() && currentProvider.apiKey().isBlank()) {
-			sayClient("§c[Anvil] Missing API key. Edit config/anvil/anvil.json and run /anvil reload.");
+			transcript.add(TranscriptStore.EntryKind.ERROR, "Missing API key. Open Settings to add one.");
 			return false;
 		}
 		return true;
@@ -343,40 +343,32 @@ public final class AnvilRuntime implements AutoCloseable {
 			case AgentEvent.AssistantText text -> {
 				transcript.add(TranscriptStore.EntryKind.ASSISTANT, text.text());
 				transcript.setStatus("Thinking...");
-				sayClient("§a[Anvil] §f" + text.text());
 			}
 			case AgentEvent.ToolCallStart start -> {
 				transcript.add(TranscriptStore.EntryKind.TOOL, start.toolName());
 				transcript.setStatus("Running " + start.toolName() + "...");
-				sayClient("§8[Anvil] → " + start.toolName());
 			}
 			case AgentEvent.RetryScheduled retry -> {
 				long secs = Math.max(1, (retry.delayMs() + 999) / 1_000);
 				String msg = "Retrying in " + secs + "s (" + retry.attempt() + "/" + retry.maxAttempts() + ")...";
 				transcript.add(TranscriptStore.EntryKind.RETRY, msg);
 				transcript.setStatus(msg);
-				sayClient("§e[Anvil] " + msg);
 			}
-			case AgentEvent.DoomLoopDetected loop -> {
-				String msg = "Breaking repeated loop on " + loop.toolName() + ".";
-				transcript.add(TranscriptStore.EntryKind.SYSTEM, msg);
-				sayClient("§e[Anvil] " + msg);
-			}
+			case AgentEvent.DoomLoopDetected loop ->
+					transcript.add(TranscriptStore.EntryKind.SYSTEM, "Breaking repeated loop on " + loop.toolName() + ".");
 			case AgentEvent.Error err -> {
 				transcript.add(TranscriptStore.EntryKind.ERROR, err.message());
 				transcript.setStatus("Error — press Resume");
-				sayClient("§c[Anvil] Error: " + err.message() + " §7(use /anvil resume to retry)");
 			}
-			case AgentEvent.TurnEnd end when end.reason() == AgentEvent.StopReason.COMPLETED -> {
-				transcript.setStatus("Idle");
-			}
+			case AgentEvent.TurnEnd end when end.reason() == AgentEvent.StopReason.COMPLETED ->
+					transcript.setStatus("Idle");
 			case AgentEvent.TurnEnd end when end.reason() == AgentEvent.StopReason.MAX_STEPS -> {
 				transcript.setStatus("Max steps — press Resume");
-				sayClient("§e[Anvil] Reached max steps (" + end.steps() + "). Use /anvil resume to continue.");
+				transcript.add(TranscriptStore.EntryKind.SYSTEM, "Reached max steps (" + end.steps() + "). Press Resume to continue.");
 			}
 			case AgentEvent.TurnEnd end when end.reason() == AgentEvent.StopReason.CANCELLED -> {
 				transcript.setStatus("Stopped — press Resume");
-				sayClient("§7[Anvil] Stopped. Use /anvil resume to continue.");
+				transcript.add(TranscriptStore.EntryKind.SYSTEM, "Stopped. Press Resume to continue.");
 			}
 			default -> {
 			}
@@ -385,15 +377,5 @@ public final class AnvilRuntime implements AutoCloseable {
 		if (current != null) {
 			transcript.setEstimatedTokens(current.snapshot().estimatedTokens());
 		}
-	}
-
-	private static void sayClient(String message) {
-		Minecraft client = Minecraft.getInstance();
-		client.execute(() -> {
-			// Avoid duplicating Anvil's UI transcript into vanilla chat while AnvilScreen is open.
-			if (client.player != null && !(client.gui.screen() instanceof AnvilScreen)) {
-				client.player.sendSystemMessage(Component.literal(message));
-			}
-		});
 	}
 }
