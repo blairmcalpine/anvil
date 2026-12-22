@@ -144,7 +144,30 @@ final class ProviderHttpHelper {
 			throw ErrorClassifier.fromHttpResponse(new StringBodyResponse(response, body), providerLabel, apiKey);
 		}
 
-		try (BufferedReader reader = new BufferedReader(new InputStreamReader(response.body(), StandardCharsets.UTF_8))) {
+		InputStream stream = response.body();
+		AtomicBoolean done = new AtomicBoolean(false);
+		Thread cancelWatcher = null;
+		if (cancelled != null) {
+			cancelWatcher = Thread.ofVirtual().name(providerLabel + "-sse-cancel").start(() -> {
+				while (!done.get()) {
+					if (cancelled.get()) {
+						try {
+							stream.close();
+						} catch (IOException ignored) {
+							// Closing unblocks reader.readLine().
+						}
+						return;
+					}
+					try {
+						Thread.sleep(CANCEL_POLL_MS);
+					} catch (InterruptedException e) {
+						return;
+					}
+				}
+			});
+		}
+
+		try (BufferedReader reader = new BufferedReader(new InputStreamReader(stream, StandardCharsets.UTF_8))) {
 			String line;
 			while ((line = reader.readLine()) != null) {
 				if (cancelled != null && cancelled.get()) {
@@ -156,6 +179,16 @@ final class ProviderHttpHelper {
 						onDataLine.accept(payload);
 					}
 				}
+			}
+		} catch (IOException e) {
+			if (cancelled != null && cancelled.get()) {
+				throw new CancellationException(providerLabel + " stream cancelled");
+			}
+			throw e;
+		} finally {
+			done.set(true);
+			if (cancelWatcher != null) {
+				cancelWatcher.interrupt();
 			}
 		}
 	}

@@ -1,88 +1,38 @@
 # Anvil
 
 A provider-agnostic LLM agent harness for **Minecraft 26.4.1** (Fabric).
-Plug in an API key from **OpenAI**, **Anthropic**, **Google Gemini**, or any **OpenAI-compatible** endpoint (OpenRouter, Groq, Ollama, LM Studio, vLLM) and give an LLM full player-level access to your Minecraft client.
+Plug in an API key from **Google Gemini**, **OpenAI**, **Anthropic**, or any **OpenAI-compatible** endpoint (OpenRouter, Groq, Ollama, LM Studio, vLLM) and collaborate with an LLM **alongside you** inside Minecraft—without hijacking your camera, hotbar, or movement.
+
+## Key features
+
+- **Dedicated in-game UI (`G` or `/anvil`)**: live non-pausing overlay with streaming responses, tool status/duration badges, **Stop / Resume / Steer / Undo / Clear**, inline **Allow / Always / Deny** permission prompts, and an in-game **Settings** screen (zero vanilla chat spam).
+- **Multi-angle visualization (`render_region`)**: pure-Java2D software isometric renderer producing a labeled **2×2 contact sheet** (`NW`, `NE`, `SE`, `SW` views, optional `cutY` cutaway) with L-shaped stair, slab, door, and fence silhouettes—independent of the player's camera.
+- **Deterministic building engine**: `build_box_room`, `build_gable_roof`, `build_blueprint`, and curated `get_build_palettes` backed by a tick-throttled `CommandDispatcher` and paletted `UndoHistory`.
+- **Resilient session core**: modeled after `pi-mono` and `opencode` with typed error classification (`429`, `5xx`, Anthropic `529`, Gemini `RetryInfo`, hard-quota separation), exponential backoff + jitter, outbound screenshot pruning, overflow recovery, canonicalized doom-loop guard, `resume()`, `steer()`, SSE streaming, and cross-restart session persistence.
 
 ## Repository layout
 
-Anvil is split into two Gradle modules so the harness itself can be developed and tested **without launching Minecraft**:
+- `core/` — **Pure Java 21 (zero Minecraft imports).** `AgentLoop`, `AgentSession`, `ContextManager`, `RetryPolicy`, `ErrorClassifier`, `ProviderException`, `PermissionPolicy`, `ToolRegistry`, `SessionLog`, `SessionSnapshotStore`, and streaming providers (`OpenAiCompatibleProvider`, `AnthropicProvider`, `GeminiProvider`).
+- `mod/` — **Fabric adapter (Minecraft 26.4.1, Java 25).** Pure-Java `builder/` (`Facing`, `BlockStateBuilder`, `StructureCompiler`, `BuildPalettes`, `RegionRenderer`), client bridges (`AnvilRuntime`, `CommandDispatcher`, `UndoHistory`, `ChatHistory`), tools (`PerceptionTools`, `WorldEditTools`, `BuilderTools`), and UI (`AnvilScreen`, `AnvilSettingsScreen`, `TranscriptStore`).
 
-- `core/` — **Pure Java (zero Minecraft imports, Java 21).** Contains the agent loop, canonical message/event model, tool registry, permission policy, context compaction, JSONL session logger, and LLM provider adapters.
-- `mod/` — **Thin Fabric adapter (Minecraft 26.4.1, Java 25).** Wires `core/` to the Minecraft client via a thread-safe bridge, immutable JSON config, and `/anvil` commands.
-
-Dependency versions are centralized in `gradle/libs.versions.toml`.
-
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for how the harness design borrows from **pi** and **opencode**.
-
-## Prerequisites
-
-- **JDK 21+** for running `:core:check` / `:core:test` (pure harness tests & checks)
-- **JDK 25** for building/running `:mod` (Minecraft 26.4.1 requirement)
-  - On macOS with Homebrew: `brew install openjdk@25`
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for architecture details.
 
 ## Quick commands
 
 ```bash
-# Run pure harness unit tests, Checkstyle, and strict compiler checks (fast, no Minecraft required)
-./gradlew :core:check
-
-# Run just the unit tests
-./gradlew :core:test
-
-# Check or apply Spotless formatting across the repo
-./gradlew spotlessCheck
+# Format code
 ./gradlew spotlessApply
 
-# Full verification across all modules (requires JDK 25)
-./gradlew check
-
-# Build the Fabric mod JAR (requires JDK 25)
-./gradlew :mod:build
+# Run Spotless, Checkstyle, unit tests, and build mod JAR (requires JDK 25)
+./gradlew spotlessCheck check :mod:build
 
 # Launch a dev Minecraft client with Anvil loaded (requires JDK 25)
 ./gradlew :mod:runClient
 ```
 
-## Code quality & conventions
+## Using Anvil in-game
 
-- **Version catalog:** `gradle/libs.versions.toml`
-- **Formatting:** Spotless (`./gradlew spotlessApply`) + `.editorconfig` (tab indentation for Java/Gradle, 2 spaces for JSON/TOML/XML)
-- **Static checks:** Checkstyle (`config/checkstyle/checkstyle.xml`) with zero warnings allowed
-- **Compiler flags:** `-Xlint:all,-serial,-classfile` across subprojects, plus `-Werror` on `:core`
-
-## Configuration
-
-On first launch, Anvil creates `config/anvil/anvil.json` inside your Minecraft directory:
-
-```json
-{
-  "provider": "openai",
-  "baseUrl": "",
-  "apiKey": "sk-...",
-  "model": "gpt-4.1",
-  "maxSteps": 20,
-  "contextTokenBudget": 32000,
-  "permissions": {
-    "READ": "ALLOW",
-    "WORLD_ACTION": "ALLOW",
-    "CHAT": "ASK",
-    "COMMAND": "ASK"
-  }
-}
-```
-
-Supported `provider` values:
-- `"openai"` (default `https://api.openai.com/v1`)
-- `"openrouter"` (default `https://openrouter.ai/api/v1`)
-- `"groq"` (default `https://api.groq.com/openai/v1`)
-- `"ollama"` (default `http://localhost:11434/v1`, no API key required)
-- `"openai-compatible"` (set `baseUrl` for LM Studio, vLLM, etc.; API key optional when `baseUrl` is set)
-- `"anthropic"` (default `https://api.anthropic.com`)
-- `"gemini"` (default `https://generativelanguage.googleapis.com`, API key sent via `x-goog-api-key` header)
-
-## In-game commands
-
-- `/anvil ask <prompt>` — give the agent a task or question
-- `/anvil stop` — cancel the active run
-- `/anvil clear` — reset conversation history
-- `/anvil reload` — reload `config/anvil/anvil.json` and rebuild the provider
+1. Drop `anvil-*.jar` into your Minecraft `26.4.1` Fabric `mods/` folder.
+2. Press **`G`** (rebindable in Controls) or run **`/anvil`** to open `AnvilScreen`.
+3. Click **Settings** to pick a provider, enter your API key (optional for Ollama), and choose permission tiers (`ALLOW` / `ASK` / `DENY`).
+4. Ask Anvil to inspect or build anything—it renders multi-angle contact sheets and iterates on its own work.

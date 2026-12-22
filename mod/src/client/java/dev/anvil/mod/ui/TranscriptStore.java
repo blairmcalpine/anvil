@@ -95,6 +95,26 @@ public final class TranscriptStore {
 		}
 	}
 
+	/**
+	 * Updates the most recent matching tool entry with its completion status and duration.
+	 */
+	public void finishTool(String toolName, boolean isError, long durationMs) {
+		if (toolName == null || toolName.isBlank()) {
+			return;
+		}
+		String updatedText = toolName + " (" + durationMs + "ms) " + (isError ? "✗" : "✓");
+		synchronized (lock) {
+			for (int i = entries.size() - 1; i >= 0; i--) {
+				Entry e = entries.get(i);
+				if (e.kind() == EntryKind.TOOL && e.text().equals(toolName)) {
+					entries.set(i, new Entry(e.id(), EntryKind.TOOL, updatedText));
+					return;
+				}
+			}
+			entries.add(new Entry(nextId.getAndIncrement(), EntryKind.TOOL, updatedText));
+		}
+	}
+
 	public List<Entry> snapshotEntries() {
 		synchronized (lock) {
 			return List.copyOf(entries);
