@@ -6,6 +6,7 @@ import java.io.IOException;
 import java.util.Base64;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class RegionRendererTest {
@@ -39,5 +40,18 @@ class RegionRendererTest {
 		RegionRenderer.RenderedSheet cut = RegionRenderer.renderContactSheet(data, 65);
 		assertEquals(2, cut.sizeY());
 		assertEquals(28, cut.nonAirBlocks());
+	}
+
+	@Test
+	void rendersDistinctSilhouettesForDifferentStairFacings() throws IOException {
+		RegionRenderer.RenderedSheet north = RegionRenderer.renderContactSheet(
+				new RegionRenderer.RegionData(0, 64, 0, 0, 64, 0, new String[]{"oak_stairs[facing=north,half=bottom]"}, new int[]{0}),
+				null
+		);
+		RegionRenderer.RenderedSheet south = RegionRenderer.renderContactSheet(
+				new RegionRenderer.RegionData(0, 64, 0, 0, 64, 0, new String[]{"oak_stairs[facing=south,half=bottom]"}, new int[]{0}),
+				null
+		);
+		assertNotEquals(north.base64(), south.base64());
 	}
 }
