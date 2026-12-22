@@ -1,5 +1,11 @@
 # Anvil TODO
 
+## Next up
+
+- [ ] **Give internet access** (web search / fetch tools for looking up building tutorials, recipes, block IDs, and references)
+- [ ] **Fix visualization tools** (improve `render_region` accuracy/readability and verify off-camera inspection works reliably)
+- [ ] **Build on the floor** (grounding/surface-snapping tied to what the agent sees so builds sit flush on terrain instead of floating or sinking)
+
 ## Architecture direction
 
 Anvil operates **alongside the player** (like a coding agent working next to you in the repo—never hijacking your camera, hotbar, or movement).
@@ -18,9 +24,9 @@ Anvil operates **alongside the player** (like a coding agent working next to you
 
 ## Harness & UX improvements
 
-- [ ] **Interactive permission prompts**: allow approving/denying `ASK` tool calls in-game (clickable chat buttons or keybind) instead of auto-denying
-- [ ] **Streaming responses**: stream token deltas to the client overlay/chat as they arrive
-- [ ] **In-game config & chat UI**: dedicated Fabric screen for API key/provider/model selection and permission toggles (so players don't have to edit `config/anvil/anvil.json` by hand)
+- [x] **Interactive permission prompts**: inline **Allow / Always / Deny** approval banner in `AnvilScreen`
+- [x] **Streaming responses**: SSE token streaming across OpenAI-compatible, Anthropic, and Gemini providers
+- [x] **In-game config & chat UI**: dedicated `AnvilScreen` (`G` / `/anvil`) and `AnvilSettingsScreen`
 - [ ] **LLM-backed compaction**: optional summarization call via the configured provider when history exceeds the token budget
-- [ ] **Persistent session reload**: load/resume previous `.jsonl` sessions from disk
+- [x] **Persistent session reload**: canonical `SessionSnapshotStore` saved/restored across restarts
 - [ ] **Model/provider presets**: built-in presets for OpenAI, Anthropic, Gemini, OpenRouter, Groq, and local Ollama
