@@ -11,6 +11,7 @@ import dev.anvil.core.tool.ToolContext;
 import dev.anvil.core.tool.ToolRegistry;
 import dev.anvil.core.tool.ToolResult;
 import dev.anvil.mod.bridge.GameThreadBridge;
+import dev.anvil.mod.builder.RegionRenderer;
 import dev.anvil.mod.ui.AnvilScreen;
 
 import net.minecraft.client.Minecraft;
@@ -82,6 +83,7 @@ final class PerceptionTools {
 	private static final int MAX_SCAN_RESULTS = 120;
 
 	private static final int MAX_REGION_VOLUME = 4_096;
+	private static final int MAX_RENDER_VOLUME = 24_576;
 
 	private static final int MIN_SCREENSHOT_WIDTH = 320;
 	private static final int MAX_SCREENSHOT_WIDTH = 1_920;
@@ -98,6 +100,7 @@ final class PerceptionTools {
 
 	static void registerAll(ToolRegistry registry) {
 		registry
+				.register(renderRegionTool())
 				.register(captureScreenshotTool())
 				.register(readRegionTool())
 				.register(getPlayerStateTool())
@@ -106,6 +109,128 @@ final class PerceptionTools {
 				.register(scanNearbyBlocksTool())
 				.register(scanNearbyEntitiesTool())
 				.register(getInventoryTool());
+	}
+
+	private static Tool renderRegionTool() {
+		return new Tool() {
+			@Override
+			public String name() {
+				return "render_region";
+			}
+
+			@Override
+			public String description() {
+				return "Render a labeled 2x2 isometric contact sheet (NW, NE, SE, SW views) of ANY loaded region "
+						+ "[x1..x2, y1..y2, z1..z2] (max 24576 blocks), independent of where the player is looking. "
+						+ "Optional 'cutY' hides everything above cutY so you can inspect interiors. "
+						+ "Use this after building to visually critique your work from all 4 sides.";
+			}
+
+			@Override
+			public JsonObject parametersSchema() {
+				JsonObject props = new JsonObject();
+				props.add("x1", property("integer", "First corner X."));
+				props.add("y1", property("integer", "First corner Y."));
+				props.add("z1", property("integer", "First corner Z."));
+				props.add("x2", property("integer", "Opposite corner X."));
+				props.add("y2", property("integer", "Opposite corner Y."));
+				props.add("z2", property("integer", "Opposite corner Z."));
+				props.add("cutY", property("integer", "Optional max Y cutaway height to inspect interiors."));
+				return objectSchema(props, "x1", "y1", "z1", "x2", "y2", "z2");
+			}
+
+			@Override
+			public PermissionKind permissionKind() {
+				return PermissionKind.READ;
+			}
+
+			@Override
+			public ToolResult execute(JsonObject arguments, ToolContext context) {
+				int ax = requireInt(arguments, "x1");
+				int ay = requireInt(arguments, "y1");
+				int az = requireInt(arguments, "z1");
+				int bx = requireInt(arguments, "x2");
+				int by = requireInt(arguments, "y2");
+				int bz = requireInt(arguments, "z2");
+				Integer cutY = (arguments != null && arguments.has("cutY") && !arguments.get("cutY").isJsonNull())
+						? requireInt(arguments, "cutY")
+						: null;
+
+				int minX = Math.min(ax, bx);
+				int maxX = Math.max(ax, bx);
+				int minY = Math.min(ay, by);
+				int maxY = Math.max(ay, by);
+				int minZ = Math.min(az, bz);
+				int maxZ = Math.max(az, bz);
+				long volume = checkedBoxVolume(minX, minY, minZ, maxX, maxY, maxZ, MAX_RENDER_VOLUME);
+
+				RegionRenderer.RegionData data = GameThreadBridge.call(client -> {
+					Level level = client.level;
+					if (level == null) {
+						return null;
+					}
+					for (int cx = minX >> 4; cx <= (maxX >> 4); cx++) {
+						for (int cz = minZ >> 4; cz <= (maxZ >> 4); cz++) {
+							if (!level.hasChunk(cx, cz)) {
+								throw new IllegalArgumentException(
+										"Chunk (" + cx + ", " + cz + ") is not loaded; move closer or render a smaller box."
+								);
+							}
+						}
+					}
+
+					Map<String, Integer> paletteMap = new LinkedHashMap<>();
+					List<String> palette = new ArrayList<>();
+					int[] voxels = new int[(int) volume];
+					BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
+					int idx = 0;
+					for (int y = minY; y <= maxY; y++) {
+						if (context.isCancelled()) {
+							throw new IllegalArgumentException("Render cancelled.");
+						}
+						for (int z = minZ; z <= maxZ; z++) {
+							for (int x = minX; x <= maxX; x++) {
+								cursor.set(x, y, z);
+								String sig = exactStateSignature(level.getBlockState(cursor));
+								Integer pIdx = paletteMap.get(sig);
+								if (pIdx == null) {
+									pIdx = palette.size();
+									paletteMap.put(sig, pIdx);
+									palette.add(sig);
+								}
+								voxels[idx++] = pIdx;
+							}
+						}
+					}
+					return new RegionRenderer.RegionData(
+							minX, minY, minZ, maxX, maxY, maxZ, palette.toArray(String[]::new), voxels
+					);
+				});
+
+				if (data == null) {
+					return ToolResult.error("Player is not currently in a world.");
+				}
+
+				try {
+					RegionRenderer.RenderedSheet sheet = RegionRenderer.renderContactSheet(data, cutY);
+					JsonObject meta = new JsonObject();
+					meta.addProperty("dimensions", sheet.sizeX() + "x" + sheet.sizeY() + "x" + sheet.sizeZ());
+					meta.addProperty("nonAirBlocks", sheet.nonAirBlocks());
+					meta.addProperty("bytes", sheet.rawByteCount());
+					JsonObject top = new JsonObject();
+					for (Map.Entry<String, Integer> entry : sheet.topMaterials()) {
+						top.addProperty(entry.getKey(), entry.getValue());
+					}
+					meta.add("topMaterials", top);
+					return ToolResult.okWithImages(
+							"Rendered 2x2 isometric contact sheet (NW, NE, SW, SE): " + meta,
+							List.of(new ContentBlock.Image("image/jpeg", sheet.base64()))
+					);
+				} catch (IOException e) {
+					return ToolResult.error("Failed to render region: " + e.getMessage());
+				}
+			}
+		};
 	}
 
 	private static Tool captureScreenshotTool() {
