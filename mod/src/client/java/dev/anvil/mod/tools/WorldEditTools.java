@@ -10,7 +10,8 @@ import dev.anvil.core.tool.ToolContext;
 import dev.anvil.core.tool.ToolRegistry;
 import dev.anvil.core.tool.ToolResult;
 import dev.anvil.mod.bridge.ChatHistory;
-import dev.anvil.mod.bridge.GameThreadBridge;
+import dev.anvil.mod.bridge.CommandDispatcher;
+import dev.anvil.mod.bridge.UndoHistory;
 
 import java.math.BigDecimal;
 import java.util.ArrayList;
@@ -273,11 +274,23 @@ final class WorldEditTools {
 				}
 
 				List<String> commands;
+				String undoWarning = "";
 				if (hasSparse) {
-					commands = compileSparseBlocks(requireArray(arguments, "blocks"));
+					JsonArray sparseBlocks = requireArray(arguments, "blocks");
+					commands = compileSparseBlocks(sparseBlocks);
+					if (!commands.isEmpty()) {
+						undoWarning = captureSparseBounds(sparseBlocks).warning();
+					}
 				} else if (arguments.has("min") && arguments.has("max")
 						&& arguments.has("palette") && arguments.has("voxels")) {
 					commands = compilePaletteRegion(arguments);
+					if (!commands.isEmpty()) {
+						int[] min = readVec3(arguments, "min");
+						int[] max = readVec3(arguments, "max");
+						undoWarning = UndoHistory.capture(
+								"write_region", min[0], min[1], min[2], max[0], max[1], max[2]
+						).warning();
+					}
 				} else {
 					return ToolResult.error(
 							"Provide either sparse 'blocks' array or palette fields ('min', 'max', 'palette', 'voxels')."
@@ -287,7 +300,7 @@ final class WorldEditTools {
 				if (commands.isEmpty()) {
 					return ToolResult.ok("No blocks to place.");
 				}
-				return dispatchCommands(commands, context);
+				return dispatchCommands(commands, context, undoWarning);
 			}
 		};
 	}
@@ -353,7 +366,8 @@ final class WorldEditTools {
 					cmd.append(' ').append(validateBlockSpec(replaceFilter, "replaceFilter"));
 				}
 
-				return dispatchCommands(List.of(cmd.toString()), context);
+				UndoHistory.CaptureOutcome cap = UndoHistory.capture("fill_box", x1, y1, z1, x2, y2, z2);
+				return dispatchCommands(List.of(cmd.toString()), context, cap.warning());
 			}
 		};
 	}
@@ -424,7 +438,18 @@ final class WorldEditTools {
 				} else if (!filter.isEmpty()) {
 					throw new IllegalArgumentException("'filter' can only be used with clone mode 'filtered'");
 				}
-				return dispatchCommands(List.of(cmd.toString()), context);
+				long destMaxXLong = (long) dx + Math.abs((long) x2 - x1);
+				long destMaxYLong = (long) dy + Math.abs((long) y2 - y1);
+				long destMaxZLong = (long) dz + Math.abs((long) z2 - z1);
+				String undoNote;
+				if (destMaxXLong > Integer.MAX_VALUE || destMaxYLong > Integer.MAX_VALUE || destMaxZLong > Integer.MAX_VALUE) {
+					undoNote = "Undo snapshot skipped: destination coordinates overflow integer bounds.";
+				} else {
+					undoNote = UndoHistory.capture(
+							"clone_region", dx, dy, dz, (int) destMaxXLong, (int) destMaxYLong, (int) destMaxZLong
+					).warning();
+				}
+				return dispatchCommands(List.of(cmd.toString()), context, undoNote);
 			}
 		};
 	}
@@ -672,24 +697,50 @@ final class WorldEditTools {
 		return commands;
 	}
 
+	private static UndoHistory.CaptureOutcome captureSparseBounds(JsonArray blocks) {
+		int minX = Integer.MAX_VALUE;
+		int minY = Integer.MAX_VALUE;
+		int minZ = Integer.MAX_VALUE;
+		int maxX = Integer.MIN_VALUE;
+		int maxY = Integer.MIN_VALUE;
+		int maxZ = Integer.MIN_VALUE;
+		for (JsonElement elem : blocks) {
+			if (!elem.isJsonObject()) {
+				return UndoHistory.CaptureOutcome.skipped("Undo snapshot skipped: invalid block entry.");
+			}
+			JsonObject obj = elem.getAsJsonObject();
+			int x = requireInt(obj, "x");
+			int y = requireInt(obj, "y");
+			int z = requireInt(obj, "z");
+			minX = Math.min(minX, x);
+			minY = Math.min(minY, y);
+			minZ = Math.min(minZ, z);
+			maxX = Math.max(maxX, x);
+			maxY = Math.max(maxY, y);
+			maxZ = Math.max(maxZ, z);
+		}
+		return UndoHistory.capture("write_region", minX, minY, minZ, maxX, maxY, maxZ);
+	}
+
 	private static ToolResult dispatchCommands(List<String> commands, ToolContext context) {
-		return GameThreadBridge.call(client -> {
-			if (client.player == null || client.player.connection == null) {
-				return ToolResult.error("Not connected to a world.");
-			}
-			int dispatched = 0;
-			for (String cmd : commands) {
-				if (context.isCancelled()) {
-					return ToolResult.error("Cancelled after dispatching " + dispatched + "/" + commands.size() + " commands.");
-				}
-				client.player.connection.sendCommand(cmd);
-				dispatched++;
-			}
-			JsonObject out = new JsonObject();
-			out.addProperty("dispatched", dispatched);
-			out.addProperty("note", "Call get_recent_chat to inspect server command feedback/errors.");
-			return ToolResult.ok(out.toString());
-		});
+		return dispatchCommands(commands, context, "");
+	}
+
+	private static ToolResult dispatchCommands(List<String> commands, ToolContext context, String undoNote) {
+		CommandDispatcher.DispatchResult result = CommandDispatcher.dispatchAndAwait(commands, context);
+		if (result.cancelled()) {
+			return ToolResult.error(
+					"Cancelled after dispatching " + result.dispatched() + "/" + result.total()
+							+ " commands: " + result.message()
+			);
+		}
+		JsonObject out = new JsonObject();
+		out.addProperty("dispatched", result.dispatched());
+		if (undoNote != null && !undoNote.isBlank()) {
+			out.addProperty("undoNote", undoNote);
+		}
+		out.addProperty("note", "Call get_recent_chat to inspect server command feedback/errors.");
+		return ToolResult.ok(out.toString());
 	}
 
 	private static JsonArray requireArray(JsonObject args, String field) {

@@ -4,6 +4,8 @@ import com.mojang.brigadier.arguments.StringArgumentType;
 
 import dev.anvil.mod.bridge.AnvilRuntime;
 import dev.anvil.mod.bridge.ChatHistory;
+import dev.anvil.mod.bridge.CommandDispatcher;
+import dev.anvil.mod.bridge.UndoHistory;
 
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
@@ -29,6 +31,8 @@ public final class AnvilClientMod implements ClientModInitializer {
 	@Override
 	public void onInitializeClient() {
 		ChatHistory.register();
+		CommandDispatcher.register();
+		UndoHistory.register();
 		this.runtime = new AnvilRuntime(FabricLoader.getInstance().getConfigDir().resolve("anvil"));
 
 		ClientLifecycleEvents.CLIENT_STOPPING.register(client -> {
@@ -66,6 +70,22 @@ public final class AnvilClientMod implements ClientModInitializer {
 						.then(ClientCommands.literal("clear")
 								.executes(ctx -> {
 									runtime.clearHistory();
+									return 1;
+								}))
+						.then(ClientCommands.literal("undo")
+								.executes(ctx -> {
+									Thread undoThread = new Thread(() -> {
+										UndoHistory.UndoOutcome outcome = UndoHistory.undoLatest(
+												dev.anvil.core.tool.ToolContext.noop()
+										);
+										ctx.getSource().getClient().execute(() -> ctx.getSource().sendFeedback(
+												net.minecraft.network.chat.Component.literal(
+														(outcome.success() ? "§a[Anvil] " : "§e[Anvil] ") + outcome.message()
+												)
+										));
+									}, "anvil-undo");
+									undoThread.setDaemon(true);
+									undoThread.start();
 									return 1;
 								}))
 						.then(ClientCommands.literal("reload")
