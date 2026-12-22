@@ -114,7 +114,6 @@ public final class TranscriptStore {
 			entries.add(new Entry(nextId.getAndIncrement(), EntryKind.TOOL, updatedText));
 		}
 	}
-
 	public List<Entry> snapshotEntries() {
 		synchronized (lock) {
 			return List.copyOf(entries);
