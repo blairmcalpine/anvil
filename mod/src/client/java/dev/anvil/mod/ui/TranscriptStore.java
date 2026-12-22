@@ -104,7 +104,7 @@ public final class TranscriptStore {
 		}
 		String updatedText = toolName + " (" + durationMs + "ms) " + (isError ? "✗" : "✓");
 		synchronized (lock) {
-			for (int i = entries.size() - 1; i >= 0; i--) {
+			for (int i = 0; i < entries.size(); i++) {
 				Entry e = entries.get(i);
 				if (e.kind() == EntryKind.TOOL && e.text().equals(toolName)) {
 					entries.set(i, new Entry(e.id(), EntryKind.TOOL, updatedText));

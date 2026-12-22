@@ -146,11 +146,13 @@ final class ProviderHttpHelper {
 
 		InputStream stream = response.body();
 		AtomicBoolean done = new AtomicBoolean(false);
+		AtomicBoolean watcherClosed = new AtomicBoolean(false);
 		Thread cancelWatcher = null;
 		if (cancelled != null) {
 			cancelWatcher = Thread.ofVirtual().name(providerLabel + "-sse-cancel").start(() -> {
 				while (!done.get()) {
 					if (cancelled.get()) {
+						watcherClosed.set(true);
 						try {
 							stream.close();
 						} catch (IOException ignored) {
@@ -181,7 +183,7 @@ final class ProviderHttpHelper {
 				}
 			}
 		} catch (IOException e) {
-			if (cancelled != null && cancelled.get()) {
+			if (watcherClosed.get()) {
 				throw new CancellationException(providerLabel + " stream cancelled");
 			}
 			throw e;
