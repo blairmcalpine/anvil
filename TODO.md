@@ -31,6 +31,6 @@ Anvil operates **alongside the player** (like a coding agent working next to you
 - [x] **Interactive permission prompts**: inline **Allow / Always / Deny** approval banner in `AnvilScreen`
 - [x] **Streaming responses**: SSE token streaming across OpenAI-compatible, Anthropic, and Gemini providers
 - [x] **In-game config & chat UI**: dedicated `AnvilScreen` (`G` / `/anvil`) and `AnvilSettingsScreen`
-- [ ] **LLM-backed compaction**: optional summarization call via the configured provider when history exceeds the token budget
+- [x] **LLM-backed compaction**: optional summarization call via the configured provider when history exceeds the token budget
 - [x] **Persistent session reload**: canonical `SessionSnapshotStore` saved/restored across restarts
 - [ ] **Model/provider presets**: built-in presets for OpenAI, Anthropic, Gemini, OpenRouter, Groq, and local Ollama

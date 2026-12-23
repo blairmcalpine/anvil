@@ -37,6 +37,7 @@ public record AnvilConfig(
 		int contextTokenBudget,
 		int maxRetries,
 		int maxRetainedImages,
+		boolean llmCompaction,
 		Map<String, String> permissions
 ) {
 	private static final Logger LOG = Logger.getLogger(AnvilConfig.class.getName());
@@ -71,6 +72,7 @@ public record AnvilConfig(
 				DEFAULT_CONTEXT_TOKEN_BUDGET,
 				DEFAULT_MAX_RETRIES,
 				DEFAULT_MAX_RETAINED_IMAGES,
+				false,
 				defaultPermissions()
 		);
 	}
@@ -124,6 +126,7 @@ public record AnvilConfig(
 		int contextTokenBudget = optionalInt(obj, "contextTokenBudget", DEFAULT_CONTEXT_TOKEN_BUDGET);
 		int maxRetries = optionalInt(obj, "maxRetries", DEFAULT_MAX_RETRIES);
 		int maxRetainedImages = optionalInt(obj, "maxRetainedImages", DEFAULT_MAX_RETAINED_IMAGES);
+		boolean llmCompaction = optionalBoolean(obj, "llmCompaction", false);
 		Map<String, String> permissions = null;
 		if (obj.has("permissions") && obj.get("permissions").isJsonObject()) {
 			permissions = new LinkedHashMap<>();
@@ -142,6 +145,7 @@ public record AnvilConfig(
 				contextTokenBudget,
 				maxRetries,
 				maxRetainedImages,
+				llmCompaction,
 				permissions
 		);
 	}
@@ -162,6 +166,13 @@ public record AnvilConfig(
 		} catch (NumberFormatException e) {
 			return fallback;
 		}
+	}
+
+	private static boolean optionalBoolean(JsonObject obj, String key, boolean fallback) {
+		if (!obj.has(key) || !obj.get(key).isJsonPrimitive()) {
+			return fallback;
+		}
+		return obj.get(key).getAsBoolean();
 	}
 
 	public static void save(Path path, AnvilConfig config) throws IOException {

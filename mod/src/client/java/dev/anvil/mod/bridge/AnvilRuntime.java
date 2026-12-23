@@ -140,6 +140,7 @@ public final class AnvilRuntime implements AutoCloseable {
 				current.contextTokenBudget(),
 				current.maxRetries(),
 				current.maxRetainedImages(),
+				current.llmCompaction(),
 				nextPerms
 		);
 		try {
@@ -198,7 +199,9 @@ public final class AnvilRuntime implements AutoCloseable {
 				AgentConfig.DEFAULT_MAX_OUTPUT_TOKENS,
 				retryPolicy,
 				loaded.maxRetainedImages(),
-				AgentConfig.DEFAULT_DOOM_LOOP_THRESHOLD
+				AgentConfig.DEFAULT_DOOM_LOOP_THRESHOLD,
+				loaded.llmCompaction(),
+				AgentConfig.DEFAULT_COMPACTION_TIMEOUT_MS
 		);
 
 		this.config = loaded;

@@ -44,6 +44,7 @@ public final class AnvilSettingsScreen extends Screen {
 	private String draftMaxSteps;
 	private String draftMaxRetries;
 	private String draftMaxImages;
+	private boolean llmCompaction;
 	private String feedback = "";
 
 	private EditBox modelBox;
@@ -67,6 +68,7 @@ public final class AnvilSettingsScreen extends Screen {
 		this.draftMaxSteps = String.valueOf(cfg.maxSteps());
 		this.draftMaxRetries = String.valueOf(cfg.maxRetries());
 		this.draftMaxImages = String.valueOf(cfg.maxRetainedImages());
+		this.llmCompaction = cfg.llmCompaction();
 		this.permissions.putAll(cfg.toPermissionMap());
 	}
 
@@ -141,6 +143,10 @@ public final class AnvilSettingsScreen extends Screen {
 				.bounds(x, y, 110, 20).build());
 		addRenderableWidget(Button.builder(Component.literal("Back"), b -> closeToParent())
 				.bounds(x + 116, y, 64, 20).build());
+		addRenderableWidget(Button.builder(Component.literal(compactionLabel()), b -> {
+			llmCompaction = !llmCompaction;
+			b.setMessage(Component.literal(compactionLabel()));
+		}).bounds(x + 186, y, formW - 186, 20).build());
 	}
 
 	@Override
@@ -216,6 +222,7 @@ public final class AnvilSettingsScreen extends Screen {
 				runtime.currentConfig().contextTokenBudget(),
 				retries,
 				images,
+				llmCompaction,
 				permsMap
 		);
 		String error = runtime.saveConfigAndReload(updated);
@@ -237,6 +244,10 @@ public final class AnvilSettingsScreen extends Screen {
 		box.setHint(Component.literal(hint));
 		addRenderableWidget(box);
 		return box;
+	}
+
+	private String compactionLabel() {
+		return "Summaries: " + (llmCompaction ? "ON" : "OFF");
 	}
 
 	private String permissionLabel(PermissionKind kind) {

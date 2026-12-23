@@ -37,4 +37,5 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for architecture details.
 1. Drop `anvil-*.jar` into your Minecraft `26.4.1` Fabric `mods/` folder.
 2. Press **`G`** (rebindable in Controls) or run **`/anvil`** to open `AnvilScreen`.
 3. Click **Settings** to pick a provider, enter your API key (optional for Ollama), and choose permission tiers (`ALLOW` / `ASK` / `DENY`).
+   - **Summaries** (`llmCompaction`, off by default) has the model summarize older history when it exceeds the token budget, at the cost of an extra API call.
 4. Ask Anvil to inspect or build anything—it renders multi-angle contact sheets and iterates on its own work.

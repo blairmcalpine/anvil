@@ -312,6 +312,14 @@ public final class SessionWorkspace implements AutoCloseable {
 				transcript.add(TranscriptStore.EntryKind.RETRY, msg);
 				transcript.setStatus(msg);
 			}
+			case AgentEvent.CompactionStarted started -> transcript.setStatus("Summarizing earlier context...");
+			// Heuristic-only compaction stays silent; opted-in players see which method ran.
+			case AgentEvent.CompactionPerformed done when done.method() != AgentEvent.CompactionMethod.HEURISTIC -> {
+				transcript.add(TranscriptStore.EntryKind.SYSTEM, done.method() == AgentEvent.CompactionMethod.LLM
+						? "Summarized earlier conversation to save context."
+						: "Summary unavailable; trimmed earlier conversation instead.");
+				transcript.setStatus("Thinking...");
+			}
 			case AgentEvent.DoomLoopDetected loop ->
 					transcript.add(TranscriptStore.EntryKind.SYSTEM, "Breaking repeated loop on " + loop.toolName() + ".");
 			case AgentEvent.Error err -> {

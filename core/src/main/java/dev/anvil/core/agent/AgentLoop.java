@@ -48,9 +48,12 @@ public final class AgentLoop {
 	private final PermissionPolicy permissions;
 	private final AgentConfig config;
 	private final Consumer<AgentEvent> listener;
+	private final LlmCompactor compactor;
 	private final Object historyLock = new Object();
 	private final List<Message> history = new ArrayList<>();
 	private final Deque<String> recentCallSignatures = new ArrayDeque<>();
+	/** Set by a failed summary call, so a slow or broken provider costs at most one timeout per run. */
+	private boolean summaryFailed;
 
 	public AgentLoop(
 			LlmProvider provider,
@@ -64,6 +67,7 @@ public final class AgentLoop {
 		this.permissions = Objects.requireNonNull(permissions, "permissions must not be null");
 		this.config = Objects.requireNonNull(config, "config must not be null");
 		this.listener = listener != null ? listener : e -> {};
+		this.compactor = new LlmCompactor(provider, config);
 	}
 
 	public List<Message> history() {
@@ -115,14 +119,18 @@ public final class AgentLoop {
 		int steps = 0;
 		String lastText = "";
 		boolean overflowRecoveryAttempted = false;
+		summaryFailed = false;
 
 		while (steps < config.maxSteps()) {
 			if (abort.get()) {
 				return finish(steps, lastText, AgentEvent.StopReason.CANCELLED);
 			}
 
+			List<Message> requestMessages = compactPruneAndSnapshot(abort);
+			if (abort.get()) {
+				return finish(steps, lastText, AgentEvent.StopReason.CANCELLED);
+			}
 			steps++;
-			List<Message> requestMessages = compactPruneAndSnapshot();
 			emit(new AgentEvent.TurnStart(steps, requestMessages.size()));
 
 			ProviderCallResult callResult = callWithRetry(requestMessages, abort, overflowRecoveryAttempted);
@@ -236,7 +244,10 @@ public final class AgentLoop {
 				if (classified.kind() == ProviderException.ErrorKind.CONTEXT_OVERFLOW
 						&& !overflowRecoveryAlreadyAttempted
 						&& !overflowCompacted) {
-					List<Message> compacted = forceCompactAndSnapshot();
+					List<Message> compacted = forceCompactAndSnapshot(abort);
+					if (abort.get()) {
+						return ProviderCallResult.stopped(AgentEvent.StopReason.CANCELLED, overflowCompacted);
+					}
 					if (compacted != null) {
 						overflowCompacted = true;
 						currentMessages = ContextManager.pruneImages(compacted, config.maxRetainedImages());
@@ -280,54 +291,67 @@ public final class AgentLoop {
 		return added;
 	}
 
-	private List<Message> compactPruneAndSnapshot() {
-		AgentEvent.CompactionPerformed compactionEvent = null;
-		List<Message> snapshot;
-		synchronized (historyLock) {
-			// Prune old images before estimating tokens so omitted images don't trigger needless compaction.
-			List<Message> pruned = ContextManager.pruneImages(history, config.maxRetainedImages());
-			ContextManager.CompactionResult compaction = ContextManager.compactIfNeeded(
-					pruned,
-					config.contextTokenBudget(),
-					config.keepRecentMessages()
-			);
-			if (compaction.compacted()) {
-				int before = history.size();
-				history.clear();
-				history.addAll(compaction.messages());
-				compactionEvent = new AgentEvent.CompactionPerformed(
-						before,
-						history.size(),
-						compaction.estimatedTokensBefore()
-				);
-			}
-			snapshot = ContextManager.pruneImages(history, config.maxRetainedImages());
+	private List<Message> compactPruneAndSnapshot(AtomicBoolean abort) {
+		List<Message> source = history();
+		// Prune old images before estimating tokens so omitted images don't trigger needless compaction.
+		List<Message> pruned = ContextManager.pruneImages(source, config.maxRetainedImages());
+		int tokens = ContextManager.estimateTokens(pruned);
+		if (tokens > config.contextTokenBudget() && pruned.size() > config.keepRecentMessages()) {
+			compact(source, pruned, config.keepRecentMessages(), tokens, abort);
 		}
-		if (compactionEvent != null) {
-			emit(compactionEvent);
-		}
-		return snapshot;
+		return ContextManager.pruneImages(history(), config.maxRetainedImages());
 	}
 
-	private List<Message> forceCompactAndSnapshot() {
-		AgentEvent.CompactionPerformed compactionEvent = null;
-		List<Message> snapshot = null;
-		synchronized (historyLock) {
-			int before = history.size();
-			int beforeTokens = ContextManager.estimateTokens(history);
-			int keep = Math.max(2, config.keepRecentMessages() / 2);
-			ContextManager.CompactionResult compaction = ContextManager.forceCompact(history, keep, beforeTokens);
-			if (compaction.compacted()) {
-				history.clear();
-				history.addAll(compaction.messages());
-				compactionEvent = new AgentEvent.CompactionPerformed(before, history.size(), beforeTokens);
-				snapshot = List.copyOf(history);
+	private List<Message> forceCompactAndSnapshot(AtomicBoolean abort) {
+		List<Message> source = history();
+		int keep = Math.max(2, config.keepRecentMessages() / 2);
+		boolean compacted = compact(source, source, keep, ContextManager.estimateTokens(source), abort);
+		return compacted ? history() : null;
+	}
+
+	/**
+	 * Replaces the durable history {@code source} with a compacted form of {@code input}. The
+	 * summarization call runs outside the history lock so readers are never blocked on the network.
+	 */
+	private boolean compact(
+			List<Message> source,
+			List<Message> input,
+			int keepRecent,
+			int tokensBefore,
+			AtomicBoolean abort
+	) {
+		List<Message> replacement = null;
+		AgentEvent.CompactionMethod method = AgentEvent.CompactionMethod.HEURISTIC;
+		if (config.llmCompaction() && !summaryFailed) {
+			boolean[] called = {false};
+			replacement = compactor.compact(input, keepRecent, abort, () -> {
+				called[0] = true;
+				emit(new AgentEvent.CompactionStarted(tokensBefore));
+			});
+			if (abort.get()) {
+				return false;
 			}
+			summaryFailed = called[0] && replacement == null;
+			method = replacement != null
+					? AgentEvent.CompactionMethod.LLM
+					: AgentEvent.CompactionMethod.HEURISTIC_FALLBACK;
 		}
-		if (compactionEvent != null) {
-			emit(compactionEvent);
+		if (replacement == null) {
+			ContextManager.CompactionResult result = ContextManager.forceCompact(input, keepRecent, tokensBefore);
+			if (!result.compacted()) {
+				return false;
+			}
+			replacement = result.messages();
 		}
-		return snapshot;
+		synchronized (historyLock) {
+			if (!history.equals(source)) {
+				return false;
+			}
+			history.clear();
+			history.addAll(replacement);
+		}
+		emit(new AgentEvent.CompactionPerformed(source.size(), replacement.size(), tokensBefore, method));
+		return true;
 	}
 
 	private void appendHistory(Message message) {

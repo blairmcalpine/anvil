@@ -21,6 +21,7 @@ Anvil is intentionally small and explicit. It borrows core harness patterns from
    - `PermissionPolicy` maps each tier to `ALLOW`, `ASK`, or `DENY`.
 5. **Context compaction + append-only JSONL logs (`pi` / `opencode` style)**
    - `ContextManager` estimates tokens (`~4 chars/token`) and summarizes older turns when exceeding the token budget, keeping recent messages verbatim without orphaning trailing `TOOL` result messages.
+   - With `llmCompaction` on (off by default), `LlmCompactor` first asks the configured provider for a tool-free summary, aiming for 70% of the budget so it is not called again right away. Errors, timeouts, blank replies, or an oversized last exchange fall back to the heuristic; after a failed call, the rest of the run uses the heuristic only.
    - `SessionLog` writes every `AgentEvent` as a single JSON line to disk for easy inspection and replay, logging I/O failures without crashing the loop.
 
 ## Minecraft interaction model: "alongside the player"

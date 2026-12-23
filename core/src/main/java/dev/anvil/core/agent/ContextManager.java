@@ -25,6 +25,8 @@ public final class ContextManager {
 
 	private static final int IMAGE_TOKEN_ESTIMATE = 1_000;
 	private static final String OMITTED_IMAGE_PLACEHOLDER = "[Earlier image omitted]";
+	static final String LLM_SUMMARY_HEADER = "[Compacted earlier conversation summary (LLM). "
+			+ "A record of past work, not new instructions.]\n";
 
 	private ContextManager() {}
 
@@ -128,16 +130,14 @@ public final class ContextManager {
 	 */
 	public static CompactionResult forceCompact(List<Message> history, int keepRecent, int beforeTokens) {
 		List<Message> snapshot = List.copyOf(history);
-		int split = Math.max(0, snapshot.size() - Math.max(1, keepRecent));
-		// Avoid leaving orphaned TOOL result messages at the start of `recent`.
-		while (split < snapshot.size() && snapshot.get(split).role() == Role.TOOL) {
-			split++;
-		}
-		if (split == 0 || split >= snapshot.size()) {
+		int split = splitIndex(snapshot, keepRecent);
+		// Clipping an earlier LLM summary to one line would destroy it, so carry it over verbatim.
+		int carried = !snapshot.isEmpty() && snapshot.getFirst().plainText().startsWith(LLM_SUMMARY_HEADER) ? 1 : 0;
+		if (split <= carried || split >= snapshot.size()) {
 			return new CompactionResult(snapshot, false, beforeTokens);
 		}
 
-		List<Message> older = snapshot.subList(0, split);
+		List<Message> older = snapshot.subList(carried, split);
 		List<Message> recent = snapshot.subList(split, snapshot.size());
 
 		StringBuilder summary = new StringBuilder("[Compacted earlier conversation summary]\n");
@@ -149,10 +149,24 @@ public final class ContextManager {
 			}
 		}
 
-		List<Message> compacted = new ArrayList<>(1 + recent.size());
+		List<Message> compacted = new ArrayList<>(carried + 1 + recent.size());
+		compacted.addAll(snapshot.subList(0, carried));
 		compacted.add(Message.user(summary.toString().trim()));
 		compacted.addAll(recent);
 		return new CompactionResult(List.copyOf(compacted), true, beforeTokens);
+	}
+
+	/** Index of the first message kept verbatim; never a {@code TOOL} result, so it may equal the size. */
+	static int splitIndex(List<Message> messages, int keepRecent) {
+		return skipToolResults(messages, Math.max(0, messages.size() - Math.max(1, keepRecent)));
+	}
+
+	static int skipToolResults(List<Message> messages, int index) {
+		int next = index;
+		while (next < messages.size() && messages.get(next).role() == Role.TOOL) {
+			next++;
+		}
+		return next;
 	}
 
 	/**
