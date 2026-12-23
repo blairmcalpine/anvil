@@ -11,6 +11,7 @@ import dev.anvil.core.tool.ToolContext;
 import dev.anvil.core.tool.ToolRegistry;
 import dev.anvil.core.tool.ToolResult;
 import dev.anvil.mod.bridge.GameThreadBridge;
+import dev.anvil.mod.builder.BuildQa;
 import dev.anvil.mod.builder.RegionRenderer;
 import dev.anvil.mod.ui.AnvilScreen;
 
@@ -101,6 +102,7 @@ final class PerceptionTools {
 	static void registerAll(ToolRegistry registry) {
 		registry
 				.register(renderRegionTool())
+				.register(checkBuildTool())
 				.register(captureScreenshotTool())
 				.register(readRegionTool())
 				.register(getPlayerStateTool())
@@ -120,10 +122,12 @@ final class PerceptionTools {
 
 			@Override
 			public String description() {
-				return "Render a labeled 2x2 isometric contact sheet (NW, NE, SE, SW views) of ANY loaded region "
-						+ "[x1..x2, y1..y2, z1..z2] (max 24576 blocks), independent of where the player is looking. "
-						+ "Optional 'cutY' hides everything above cutY so you can inspect interiors. "
-						+ "Use this after building to visually critique your work from all 4 sides.";
+				return "Render a labeled 2x2 contact sheet of ANY loaded region [x1..x2, y1..y2, z1..z2] "
+						+ "(max 24576 blocks), independent of where the player is looking. "
+						+ "Presets: 'overview' (default: SE iso, NW iso, Top Plan, South Elevation), "
+						+ "'elevations' (N/E/S/W straight-on ortho with Y-rulers), 'corners' (4 iso angles). "
+						+ "Supports optional 'cutY', 'hide' glob array (e.g. ['*_leaves','water']), and "
+						+ "'highlight' boxes ([{x1,y1,z1,x2,y2,z2}]).";
 			}
 
 			@Override
@@ -136,6 +140,22 @@ final class PerceptionTools {
 				props.add("y2", property("integer", "Opposite corner Y."));
 				props.add("z2", property("integer", "Opposite corner Z."));
 				props.add("cutY", property("integer", "Optional max Y cutaway height to inspect interiors."));
+				props.add("preset", property("string", "View preset: 'overview' (default), 'elevations', or 'corners'."));
+				JsonObject hideArr = new JsonObject();
+				hideArr.addProperty("type", "array");
+				hideArr.add("items", property("string", "Block glob to hide (e.g. '*_leaves')."));
+				props.add("hide", hideArr);
+				JsonObject boxProps = new JsonObject();
+				boxProps.add("x1", property("integer", "Min X"));
+				boxProps.add("y1", property("integer", "Min Y"));
+				boxProps.add("z1", property("integer", "Min Z"));
+				boxProps.add("x2", property("integer", "Max X"));
+				boxProps.add("y2", property("integer", "Max Y"));
+				boxProps.add("z2", property("integer", "Max Z"));
+				JsonObject hlArr = new JsonObject();
+				hlArr.addProperty("type", "array");
+				hlArr.add("items", objectSchema(boxProps, "x1", "y1", "z1", "x2", "y2", "z2"));
+				props.add("highlight", hlArr);
 				return objectSchema(props, "x1", "y1", "z1", "x2", "y2", "z2");
 			}
 
@@ -211,10 +231,38 @@ final class PerceptionTools {
 					return ToolResult.error("Player is not currently in a world.");
 				}
 
+				String preset = optionalString(arguments, "preset", "overview");
+				List<String> hideGlobs = new ArrayList<>();
+				if (arguments != null && arguments.has("hide") && arguments.get("hide").isJsonArray()) {
+					for (com.google.gson.JsonElement e : arguments.getAsJsonArray("hide")) {
+						if (e.isJsonPrimitive()) {
+							hideGlobs.add(e.getAsString());
+						}
+					}
+				}
+				List<RegionRenderer.HighlightBox> highlights = new ArrayList<>();
+				if (arguments != null && arguments.has("highlight") && arguments.get("highlight").isJsonArray()) {
+					for (com.google.gson.JsonElement e : arguments.getAsJsonArray("highlight")) {
+						if (e.isJsonObject()) {
+							JsonObject b = e.getAsJsonObject();
+							highlights.add(new RegionRenderer.HighlightBox(
+									Math.min(requireInt(b, "x1"), requireInt(b, "x2")),
+									Math.min(requireInt(b, "y1"), requireInt(b, "y2")),
+									Math.min(requireInt(b, "z1"), requireInt(b, "z2")),
+									Math.max(requireInt(b, "x1"), requireInt(b, "x2")),
+									Math.max(requireInt(b, "y1"), requireInt(b, "y2")),
+									Math.max(requireInt(b, "z1"), requireInt(b, "z2"))
+							));
+						}
+					}
+				}
+
 				try {
-					RegionRenderer.RenderedSheet sheet = RegionRenderer.renderContactSheet(data, cutY);
+					RegionRenderer.RenderOptions opts = new RegionRenderer.RenderOptions(cutY, preset, hideGlobs, highlights);
+					RegionRenderer.RenderedSheet sheet = RegionRenderer.renderContactSheet(data, opts);
 					JsonObject meta = new JsonObject();
 					meta.addProperty("dimensions", sheet.sizeX() + "x" + sheet.sizeY() + "x" + sheet.sizeZ());
+					meta.addProperty("preset", preset);
 					meta.addProperty("nonAirBlocks", sheet.nonAirBlocks());
 					meta.addProperty("bytes", sheet.rawByteCount());
 					JsonObject top = new JsonObject();
@@ -223,12 +271,137 @@ final class PerceptionTools {
 					}
 					meta.add("topMaterials", top);
 					return ToolResult.okWithImages(
-							"Rendered 2x2 isometric contact sheet (NW, NE, SW, SE): " + meta,
+							"Rendered 2x2 contact sheet (" + preset + "): " + meta,
 							List.of(new ContentBlock.Image("image/jpeg", sheet.base64()))
 					);
 				} catch (IOException e) {
 					return ToolResult.error("Failed to render region: " + e.getMessage());
 				}
+			}
+		};
+	}
+
+	private static Tool checkBuildTool() {
+		return new Tool() {
+			@Override
+			public String name() {
+				return "check_build";
+			}
+
+			@Override
+			public String description() {
+				return "Run deterministic structural QA on a loaded region [x1..x2, y1..y2, z1..z2] "
+						+ "(max 24576 blocks). Reports floating components (with span fraction), unsupported "
+						+ "torches/lanterns/doors/carpets, base grounding gaps, and dark spawnable interior cells "
+						+ "with exact (x, y, z) coordinates.";
+			}
+
+			@Override
+			public JsonObject parametersSchema() {
+				JsonObject props = new JsonObject();
+				props.add("x1", property("integer", "First corner X."));
+				props.add("y1", property("integer", "First corner Y."));
+				props.add("z1", property("integer", "First corner Z."));
+				props.add("x2", property("integer", "Opposite corner X."));
+				props.add("y2", property("integer", "Opposite corner Y."));
+				props.add("z2", property("integer", "Opposite corner Z."));
+				return objectSchema(props, "x1", "y1", "z1", "x2", "y2", "z2");
+			}
+
+			@Override
+			public PermissionKind permissionKind() {
+				return PermissionKind.READ;
+			}
+
+			@Override
+			public ToolResult execute(JsonObject arguments, ToolContext context) {
+				int minX = Math.min(requireInt(arguments, "x1"), requireInt(arguments, "x2"));
+				int maxX = Math.max(requireInt(arguments, "x1"), requireInt(arguments, "x2"));
+				int minY = Math.min(requireInt(arguments, "y1"), requireInt(arguments, "y2"));
+				int maxY = Math.max(requireInt(arguments, "y1"), requireInt(arguments, "y2"));
+				int minZ = Math.min(requireInt(arguments, "z1"), requireInt(arguments, "z2"));
+				int maxZ = Math.max(requireInt(arguments, "z1"), requireInt(arguments, "z2"));
+				long volume = checkedBoxVolume(minX, minY, minZ, maxX, maxY, maxZ, MAX_RENDER_VOLUME);
+
+				BuildQa.QaRegion region = GameThreadBridge.call(client -> {
+					Level level = client.level;
+					if (level == null) {
+						return null;
+					}
+					for (int cx = minX >> 4; cx <= (maxX >> 4); cx++) {
+						for (int cz = minZ >> 4; cz <= (maxZ >> 4); cz++) {
+							if (!level.hasChunk(cx, cz)) {
+								throw new IllegalArgumentException("Chunk (" + cx + ", " + cz + ") is not loaded.");
+							}
+						}
+					}
+					Map<String, Integer> paletteMap = new LinkedHashMap<>();
+					List<String> palette = new ArrayList<>();
+					int[] voxels = new int[(int) volume];
+					byte[] blockLight = new byte[(int) volume];
+					byte[] skyLight = new byte[(int) volume];
+					BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
+					int idx = 0;
+					for (int y = minY; y <= maxY; y++) {
+						for (int z = minZ; z <= maxZ; z++) {
+							for (int x = minX; x <= maxX; x++) {
+								cursor.set(x, y, z);
+								String sig = exactStateSignature(level.getBlockState(cursor));
+								Integer pIdx = paletteMap.get(sig);
+								if (pIdx == null) {
+									pIdx = palette.size();
+									paletteMap.put(sig, pIdx);
+									palette.add(sig);
+								}
+								voxels[idx] = pIdx;
+								blockLight[idx] = (byte) level.getBrightness(LightLayer.BLOCK, cursor);
+								skyLight[idx] = (byte) level.getBrightness(LightLayer.SKY, cursor);
+								idx++;
+							}
+						}
+					}
+					return new BuildQa.QaRegion(
+							minX, minY, minZ, maxX, maxY, maxZ,
+							palette.toArray(String[]::new), voxels, blockLight, skyLight
+					);
+				});
+
+				if (region == null) {
+					return ToolResult.error("Player is not currently in a world.");
+				}
+				BuildQa.QaReport report = BuildQa.inspect(region);
+				JsonObject out = new JsonObject();
+				out.addProperty("hasIssues", report.hasIssues());
+				out.addProperty("nonAirBlocks", report.nonAirBlocks());
+				out.addProperty("groundingGapsAtBase", report.groundingGapsAtBase());
+
+				JsonArray floatingArr = new JsonArray();
+				for (BuildQa.FloatingComponent fc : report.floatingComponents()) {
+					JsonObject o = new JsonObject();
+					o.addProperty("blocks", fc.blockCount());
+					o.addProperty("maxSpanFraction", fc.maxSpanFraction());
+					o.addProperty("min", fc.minX() + "," + fc.minY() + "," + fc.minZ());
+					o.addProperty("max", fc.maxX() + "," + fc.maxY() + "," + fc.maxZ());
+					floatingArr.add(o);
+				}
+				out.add("floatingComponents", floatingArr);
+
+				JsonArray unsupArr = new JsonArray();
+				for (BuildQa.BlockIssue issue : report.unsupportedBlocks()) {
+					JsonObject o = new JsonObject();
+					o.addProperty("pos", issue.x() + "," + issue.y() + "," + issue.z());
+					o.addProperty("block", issue.block());
+					o.addProperty("reason", issue.reason());
+					unsupArr.add(o);
+				}
+				out.add("unsupportedBlocks", unsupArr);
+
+				JsonArray darkArr = new JsonArray();
+				for (BuildQa.BlockPos3 pos : report.darkInteriorFloors()) {
+					darkArr.add(pos.x() + "," + pos.y() + "," + pos.z());
+				}
+				out.add("darkInteriorFloors", darkArr);
+				return ToolResult.ok(out.toString());
 			}
 		};
 	}

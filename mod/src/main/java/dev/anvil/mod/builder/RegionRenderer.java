@@ -42,7 +42,12 @@ public final class RegionRenderer {
 	private RegionRenderer() {}
 
 	public static RenderedSheet renderContactSheet(RegionData data, Integer cutY) throws IOException {
-		int maxY = cutY == null ? data.maxY() : Math.min(data.maxY(), Math.max(data.minY(), cutY));
+		return renderContactSheet(data, new RenderOptions(cutY, "corners", List.of(), List.of()));
+	}
+
+	public static RenderedSheet renderContactSheet(RegionData data, RenderOptions options) throws IOException {
+		RenderOptions opts = options != null ? options : new RenderOptions(null, "corners", List.of(), List.of());
+		int maxY = opts.cutY() == null ? data.maxY() : Math.min(data.maxY(), Math.max(data.minY(), opts.cutY()));
 		int sizeX = data.maxX() - data.minX() + 1;
 		int sizeY = maxY - data.minY() + 1;
 		int sizeZ = data.maxZ() - data.minZ() + 1;
@@ -56,7 +61,7 @@ public final class RegionRenderer {
 				for (int x = data.minX(); x <= data.maxX(); x++) {
 					int dx = x - data.minX();
 					String base = BlockStateBuilder.stripProperties(data.palette()[data.voxelAt(dx, dy, dz)]);
-					if (isAir(base)) {
+					if (isAir(base) || GlobMatcher.matchesAny(base, opts.hideGlobs())) {
 						continue;
 					}
 					nonAirBlocks++;
@@ -72,12 +77,24 @@ public final class RegionRenderer {
 			g.fillRect(0, 0, SHEET_W, SHEET_H);
 			g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
 
-			String[] labels = {"NW (from -X,-Z)", "NE (from +X,-Z)", "SW (from -X,+Z)", "SE (from +X,+Z)"};
-			int[] turns = {2, 1, 3, 0};
-			int[][] offsets = {{0, 0}, {PANEL_W, 0}, {0, PANEL_H}, {PANEL_W, PANEL_H}};
-
-			for (int i = 0; i < 4; i++) {
-				renderPanel(g, data, maxY, turns[i], offsets[i][0], offsets[i][1], labels[i]);
+			String preset = opts.preset() == null ? "overview" : opts.preset().trim().toLowerCase(Locale.ROOT);
+			if ("elevations".equals(preset)) {
+				renderOrthoElevation(g, data, maxY, Facing.NORTH, 0, 0, "North (-Z) Elevation", opts);
+				renderOrthoElevation(g, data, maxY, Facing.EAST, PANEL_W, 0, "East (+X) Elevation", opts);
+				renderOrthoElevation(g, data, maxY, Facing.SOUTH, 0, PANEL_H, "South (+Z) Elevation", opts);
+				renderOrthoElevation(g, data, maxY, Facing.WEST, PANEL_W, PANEL_H, "West (-X) Elevation", opts);
+			} else if ("overview".equals(preset)) {
+				renderPanel(g, data, maxY, 0, 0, 0, "SE Iso (+X,+Z)", opts);
+				renderPanel(g, data, maxY, 2, PANEL_W, 0, "NW Iso (-X,-Z)", opts);
+				renderTopPlan(g, data, maxY, 0, PANEL_H, "Top Plan (N=-Z up, W=-X left)", opts);
+				renderOrthoElevation(g, data, maxY, Facing.SOUTH, PANEL_W, PANEL_H, "South (+Z) Elevation", opts);
+			} else {
+				String[] labels = {"NW (from -X,-Z)", "NE (from +X,-Z)", "SW (from -X,+Z)", "SE (from +X,+Z)"};
+				int[] turns = {2, 1, 3, 0};
+				int[][] offsets = {{0, 0}, {PANEL_W, 0}, {0, PANEL_H}, {PANEL_W, PANEL_H}};
+				for (int i = 0; i < 4; i++) {
+					renderPanel(g, data, maxY, turns[i], offsets[i][0], offsets[i][1], labels[i], opts);
+				}
 			}
 
 			// Subtle divider lines between quadrants.
@@ -114,7 +131,8 @@ public final class RegionRenderer {
 			int quarterTurns,
 			int ox,
 			int oy,
-			String label
+			String label,
+			RenderOptions opts
 	) {
 		int sizeX = data.maxX() - data.minX() + 1;
 		int sizeY = maxY - data.minY() + 1;
@@ -163,7 +181,7 @@ public final class RegionRenderer {
 					int[] src = unrotateCoordCw(rx, rz, sizeX, sizeZ, quarterTurns);
 					String sig = data.palette()[data.voxelAt(src[0], ry, src[1])];
 					String base = BlockStateBuilder.stripProperties(sig);
-					if (isAir(base)) {
+					if (isAir(base) || GlobMatcher.matchesAny(base, opts.hideGlobs())) {
 						continue;
 					}
 
@@ -195,9 +213,9 @@ public final class RegionRenderer {
 						continue;
 					}
 
-					boolean drawTop = isExposed(data, maxY, src[0], ry + 1, src[1]);
-					boolean drawLeft = isExposedRotated(data, maxY, rx, ry, rz + 1, sizeX, sizeZ, quarterTurns);
-					boolean drawRight = isExposedRotated(data, maxY, rx + 1, ry, rz, sizeX, sizeZ, quarterTurns);
+					boolean drawTop = isExposed(data, maxY, src[0], ry + 1, src[1], opts.hideGlobs());
+					boolean drawLeft = isExposedRotated(data, maxY, rx, ry, rz + 1, sizeX, sizeZ, quarterTurns, opts.hideGlobs());
+					boolean drawRight = isExposedRotated(data, maxY, rx + 1, ry, rz, sizeX, sizeZ, quarterTurns, opts.hideGlobs());
 					double yTop = sy - blockH;
 
 					if (drawTop) {
@@ -213,6 +231,9 @@ public final class RegionRenderer {
 			}
 		}
 
+		// World RGB axis triad anchored in bottom-left corner of the panel (+X red, +Y green, +Z blue).
+		drawAxisLegend(g, ox + 12, oy + PANEL_H - 12);
+
 		// Quadrant label pill.
 		g.setClip(null);
 		g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 12));
@@ -223,7 +244,168 @@ public final class RegionRenderer {
 		g.drawString(label, ox + 14, oy + 22);
 	}
 
-	private static boolean isExposed(RegionData data, int maxY, int dx, int dy, int dz) {
+	private static void renderTopPlan(
+			Graphics2D g,
+			RegionData data,
+			int maxY,
+			int ox,
+			int oy,
+			String label,
+			RenderOptions opts
+	) {
+		int sizeX = data.maxX() - data.minX() + 1;
+		int sizeZ = data.maxZ() - data.minZ() + 1;
+		int sizeY = maxY - data.minY() + 1;
+		int cell = Math.max(1, Math.min((PANEL_W - 48) / sizeX, (PANEL_H - 64) / sizeZ));
+		int startX = ox + (PANEL_W - sizeX * cell) / 2;
+		int startY = oy + 36 + (PANEL_H - 52 - sizeZ * cell) / 2;
+
+		g.setClip(ox, oy, PANEL_W, PANEL_H);
+		for (int dz = 0; dz < sizeZ; dz++) {
+			for (int dx = 0; dx < sizeX; dx++) {
+				for (int dy = sizeY - 1; dy >= 0; dy--) {
+					String sig = data.palette()[data.voxelAt(dx, dy, dz)];
+					String base = BlockStateBuilder.stripProperties(sig);
+					if (isAir(base) || GlobMatcher.matchesAny(base, opts.hideGlobs())) {
+						continue;
+					}
+					double heightShade = 0.68 + 0.32 * ((double) dy / Math.max(1, sizeY - 1));
+					g.setColor(shade(blockColor(base), heightShade, 255));
+					g.fillRect(startX + dx * cell, startY + dz * cell, cell, cell);
+					break;
+				}
+				g.setColor(new Color(0, 0, 0, 40));
+				g.drawRect(startX + dx * cell, startY + dz * cell, cell, cell);
+			}
+		}
+		// Highlight boxes in top plan.
+		g.setColor(new Color(0xFF33CC));
+		for (HighlightBox hb : opts.highlights()) {
+			int hx1 = Math.max(data.minX(), hb.minX()) - data.minX();
+			int hx2 = Math.min(data.maxX(), hb.maxX()) - data.minX();
+			int hz1 = Math.max(data.minZ(), hb.minZ()) - data.minZ();
+			int hz2 = Math.min(data.maxZ(), hb.maxZ()) - data.minZ();
+			if (hx1 <= hx2 && hz1 <= hz2) {
+				g.drawRect(startX + hx1 * cell, startY + hz1 * cell, (hx2 - hx1 + 1) * cell, (hz2 - hz1 + 1) * cell);
+			}
+		}
+		g.setClip(null);
+		drawLabelPill(g, ox, oy, label + " [x=" + data.minX() + ".." + data.maxX() + ", z=" + data.minZ() + ".." + data.maxZ() + "]");
+	}
+
+	private static void renderOrthoElevation(
+			Graphics2D g,
+			RegionData data,
+			int maxY,
+			Facing viewFrom,
+			int ox,
+			int oy,
+			String label,
+			RenderOptions opts
+	) {
+		int sizeX = data.maxX() - data.minX() + 1;
+		int sizeY = maxY - data.minY() + 1;
+		int sizeZ = data.maxZ() - data.minZ() + 1;
+		boolean alongX = viewFrom == Facing.NORTH || viewFrom == Facing.SOUTH;
+		int cols = alongX ? sizeX : sizeZ;
+		int depth = alongX ? sizeZ : sizeX;
+		int cell = Math.max(1, Math.min((PANEL_W - 64) / cols, (PANEL_H - 64) / sizeY));
+		int startX = ox + 36 + (PANEL_W - 52 - cols * cell) / 2;
+		int startY = oy + 36 + (PANEL_H - 52 - sizeY * cell) / 2;
+
+		g.setClip(ox, oy, PANEL_W, PANEL_H);
+		for (int dy = 0; dy < sizeY; dy++) {
+			int py = startY + (sizeY - 1 - dy) * cell;
+			for (int c = 0; c < cols; c++) {
+				for (int d = 0; d < depth; d++) {
+					int dx;
+					int dz;
+					switch (viewFrom) {
+						case SOUTH -> {
+							dx = c;
+							dz = sizeZ - 1 - d;
+						}
+						case NORTH -> {
+							dx = sizeX - 1 - c;
+							dz = d;
+						}
+						case EAST -> {
+							dx = sizeX - 1 - d;
+							dz = sizeZ - 1 - c;
+						}
+						default -> {
+							dx = d;
+							dz = c;
+						}
+					}
+					String base = BlockStateBuilder.stripProperties(data.palette()[data.voxelAt(dx, dy, dz)]);
+					if (isAir(base) || GlobMatcher.matchesAny(base, opts.hideGlobs())) {
+						continue;
+					}
+					double depthShade = 1.0 - 0.35 * ((double) d / Math.max(1, depth - 1));
+					g.setColor(shade(blockColor(base), depthShade, 255));
+					g.fillRect(startX + c * cell, py, cell, cell);
+					g.setColor(new Color(0, 0, 0, 35));
+					g.drawRect(startX + c * cell, py, cell, cell);
+					break;
+				}
+			}
+			// Y-ruler tick every 2 blocks on left margin.
+			int worldY = data.minY() + dy;
+			if (dy == 0 || dy == sizeY - 1 || worldY % 2 == 0) {
+				g.setFont(new Font(Font.MONOSPACED, Font.PLAIN, 9));
+				g.setColor(new Color(220, 226, 236));
+				g.drawString(String.valueOf(worldY), ox + 8, py + cell - 1);
+			}
+		}
+		// Highlight boxes in orthographic elevation view.
+		g.setColor(new Color(0xFF33CC));
+		for (HighlightBox hb : opts.highlights()) {
+			int hy1 = Math.max(data.minY(), hb.minY()) - data.minY();
+			int hy2 = Math.min(maxY, hb.maxY()) - data.minY();
+			int hc1 = alongX
+					? (viewFrom == Facing.SOUTH
+							? Math.max(data.minX(), hb.minX()) - data.minX()
+							: data.maxX() - Math.min(data.maxX(), hb.maxX()))
+					: (viewFrom == Facing.EAST
+							? data.maxZ() - Math.min(data.maxZ(), hb.maxZ())
+							: Math.max(data.minZ(), hb.minZ()) - data.minZ());
+			int hc2 = alongX
+					? (viewFrom == Facing.SOUTH
+							? Math.min(data.maxX(), hb.maxX()) - data.minX()
+							: data.maxX() - Math.max(data.minX(), hb.minX()))
+					: (viewFrom == Facing.EAST
+							? data.maxZ() - Math.max(data.minZ(), hb.minZ())
+							: Math.min(data.maxZ(), hb.maxZ()) - data.minZ());
+			if (hy1 <= hy2 && hc1 <= hc2) {
+				int rectY = startY + (sizeY - 1 - hy2) * cell;
+				g.drawRect(startX + hc1 * cell, rectY, (hc2 - hc1 + 1) * cell, (hy2 - hy1 + 1) * cell);
+			}
+		}
+		g.setClip(null);
+		drawLabelPill(g, ox, oy, label);
+	}
+
+	private static void drawAxisLegend(Graphics2D g, int x, int y) {
+		g.setFont(new Font(Font.MONOSPACED, Font.BOLD, 10));
+		g.setColor(new Color(0xFF5555));
+		g.drawString("+X(E)", x, y);
+		g.setColor(new Color(0x55FF55));
+		g.drawString("+Y(Up)", x + 38, y);
+		g.setColor(new Color(0x55AAFF));
+		g.drawString("+Z(S)", x + 84, y);
+	}
+
+	private static void drawLabelPill(Graphics2D g, int ox, int oy, String label) {
+		g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 12));
+		int labelW = g.getFontMetrics().stringWidth(label) + 12;
+		g.setColor(LABEL_BG);
+		g.fillRoundRect(ox + 8, oy + 8, labelW, 20, 6, 6);
+		g.setColor(Color.WHITE);
+		g.drawString(label, ox + 14, oy + 22);
+	}
+
+	private static boolean isExposed(RegionData data, int maxY, int dx, int dy, int dz, List<String> hideGlobs) {
 		int sizeX = data.maxX() - data.minX() + 1;
 		int sizeY = maxY - data.minY() + 1;
 		int sizeZ = data.maxZ() - data.minZ() + 1;
@@ -231,7 +413,7 @@ public final class RegionRenderer {
 			return true;
 		}
 		String neighbor = BlockStateBuilder.stripProperties(data.palette()[data.voxelAt(dx, dy, dz)]);
-		return isAir(neighbor) || isTranslucent(neighbor);
+		return isAir(neighbor) || isTranslucent(neighbor) || GlobMatcher.matchesAny(neighbor, hideGlobs);
 	}
 
 	private static boolean isExposedRotated(
@@ -242,7 +424,8 @@ public final class RegionRenderer {
 			int rz,
 			int sizeX,
 			int sizeZ,
-			int quarterTurns
+			int quarterTurns,
+			List<String> hideGlobs
 	) {
 		int rotW = (quarterTurns % 2 == 1) ? sizeZ : sizeX;
 		int rotD = (quarterTurns % 2 == 1) ? sizeX : sizeZ;
@@ -250,7 +433,7 @@ public final class RegionRenderer {
 			return true;
 		}
 		int[] src = unrotateCoordCw(rx, rz, sizeX, sizeZ, quarterTurns);
-		return isExposed(data, maxY, src[0], ry, src[1]);
+		return isExposed(data, maxY, src[0], ry, src[1], hideGlobs);
 	}
 
 	private static int[] unrotateCoordCw(int rx, int rz, int sizeX, int sizeZ, int quarterTurns) {
@@ -542,6 +725,20 @@ public final class RegionRenderer {
 			int sizeX = maxX - minX + 1;
 			int sizeZ = maxZ - minZ + 1;
 			return voxels[(dy * sizeZ + dz) * sizeX + dx];
+		}
+	}
+
+	public record HighlightBox(int minX, int minY, int minZ, int maxX, int maxY, int maxZ) {}
+
+	public record RenderOptions(
+			Integer cutY,
+			String preset,
+			List<String> hideGlobs,
+			List<HighlightBox> highlights
+	) {
+		public RenderOptions {
+			hideGlobs = hideGlobs == null ? List.of() : List.copyOf(hideGlobs);
+			highlights = highlights == null ? List.of() : List.copyOf(highlights);
 		}
 	}
 
