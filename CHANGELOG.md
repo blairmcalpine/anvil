@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.6.0](https://github.com/blairmcalpine/anvil/compare/v0.5.2...v0.6.0) (2026-12-23)
+
+
+### Features
+
+* add built-in model and provider presets ([#41](https://github.com/blairmcalpine/anvil/issues/41)) ([69d1766](https://github.com/blairmcalpine/anvil/commit/69d17661d9a992b0f5f0df8a8bed1e4c8052331a))
+* add chat bubble layout in AnvilScreen ([#38](https://github.com/blairmcalpine/anvil/issues/38)) ([325e8c8](https://github.com/blairmcalpine/anvil/commit/325e8c837736d1308abd4747a56325865b217e6b))
+* add collapsible tool call dropdowns in AnvilScreen ([#36](https://github.com/blairmcalpine/anvil/issues/36)) ([3b41da9](https://github.com/blairmcalpine/anvil/commit/3b41da9ff758535152ba6f9b12f4c0d07fa45d68))
+* add multi-session tabs in AnvilScreen ([#39](https://github.com/blairmcalpine/anvil/issues/39)) ([4bd1dc5](https://github.com/blairmcalpine/anvil/commit/4bd1dc58ed3c3f3d3f94719eef7fb1353009aff6))
+* add optional LLM-backed context compaction ([#40](https://github.com/blairmcalpine/anvil/issues/40)) ([14f558b](https://github.com/blairmcalpine/anvil/commit/14f558bb2165544616a4a7497202ceb4dabfad1a))
+
 ## [0.5.2](https://github.com/blairmcalpine/anvil/compare/v0.5.1...v0.5.2) (2026-12-23)
 
 
