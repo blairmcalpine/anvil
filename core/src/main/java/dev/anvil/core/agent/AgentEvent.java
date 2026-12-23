@@ -18,6 +18,7 @@ public sealed interface AgentEvent permits
 		AgentEvent.ToolCallStart,
 		AgentEvent.ToolCallEnd,
 		AgentEvent.PermissionChecked,
+		AgentEvent.CompactionStarted,
 		AgentEvent.CompactionPerformed,
 		AgentEvent.RetryScheduled,
 		AgentEvent.DoomLoopDetected,
@@ -99,7 +100,24 @@ public sealed interface AgentEvent permits
 		}
 	}
 
-	record CompactionPerformed(int beforeMessages, int afterMessages, int estimatedTokensBefore) implements AgentEvent {
+	/** Emitted before an LLM summarization call, which can take a while. */
+	record CompactionStarted(int estimatedTokensBefore) implements AgentEvent {
+		@Override
+		public String type() {
+			return "compaction_started";
+		}
+	}
+
+	record CompactionPerformed(
+			int beforeMessages,
+			int afterMessages,
+			int estimatedTokensBefore,
+			CompactionMethod method
+	) implements AgentEvent {
+		public CompactionPerformed {
+			Objects.requireNonNull(method, "method must not be null");
+		}
+
 		@Override
 		public String type() {
 			return "compaction_performed";
@@ -160,6 +178,15 @@ public sealed interface AgentEvent permits
 		public String type() {
 			return "error";
 		}
+	}
+
+	enum CompactionMethod {
+		/** Deterministic clipping; LLM compaction is off, or backed off after a failure in this run. */
+		HEURISTIC,
+		/** Summarized by the configured provider. */
+		LLM,
+		/** LLM compaction is on but was not usable, so the heuristic ran instead. */
+		HEURISTIC_FALLBACK
 	}
 
 	enum StopReason {

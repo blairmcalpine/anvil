@@ -16,11 +16,14 @@ public record AgentConfig(
 		int maxOutputTokens,
 		RetryPolicy retryPolicy,
 		int maxRetainedImages,
-		int doomLoopThreshold
+		int doomLoopThreshold,
+		boolean llmCompaction,
+		long compactionTimeoutMs
 ) {
 	public static final int DEFAULT_MAX_OUTPUT_TOKENS = 32_768;
 	public static final int DEFAULT_MAX_RETAINED_IMAGES = 2;
 	public static final int DEFAULT_DOOM_LOOP_THRESHOLD = 3;
+	public static final long DEFAULT_COMPACTION_TIMEOUT_MS = 60_000;
 
 	public static final String DEFAULT_SYSTEM_PROMPT = """
 			You are Anvil, an AI collaborator operating alongside a Minecraft player.
@@ -69,6 +72,36 @@ public record AgentConfig(
 		if (doomLoopThreshold < 0) {
 			throw new IllegalArgumentException("doomLoopThreshold must not be negative: " + doomLoopThreshold);
 		}
+		if (compactionTimeoutMs <= 0) {
+			throw new IllegalArgumentException("compactionTimeoutMs must be positive: " + compactionTimeoutMs);
+		}
+	}
+
+	/** Heuristic-only compaction; LLM summarization is opt-in. */
+	public AgentConfig(
+			String systemPrompt,
+			int maxSteps,
+			int maxToolOutputChars,
+			int contextTokenBudget,
+			int keepRecentMessages,
+			int maxOutputTokens,
+			RetryPolicy retryPolicy,
+			int maxRetainedImages,
+			int doomLoopThreshold
+	) {
+		this(
+				systemPrompt,
+				maxSteps,
+				maxToolOutputChars,
+				contextTokenBudget,
+				keepRecentMessages,
+				maxOutputTokens,
+				retryPolicy,
+				maxRetainedImages,
+				doomLoopThreshold,
+				false,
+				DEFAULT_COMPACTION_TIMEOUT_MS
+		);
 	}
 
 	public AgentConfig(

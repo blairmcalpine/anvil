@@ -60,6 +60,9 @@ final class ProviderHttpHelper {
 			}
 			try {
 				return future.get(CANCEL_POLL_MS, TimeUnit.MILLISECONDS);
+			} catch (InterruptedException e) {
+				future.cancel(true);
+				throw e;
 			} catch (TimeoutException ignored) {
 				// Keep polling until the response arrives or cancellation is requested.
 			} catch (CancellationException e) {
@@ -115,6 +118,9 @@ final class ProviderHttpHelper {
 			try {
 				response = future.get(CANCEL_POLL_MS, TimeUnit.MILLISECONDS);
 				break;
+			} catch (InterruptedException e) {
+				future.cancel(true);
+				throw e;
 			} catch (TimeoutException ignored) {
 				// Keep polling until headers arrive or cancellation is requested.
 			} catch (CancellationException e) {
