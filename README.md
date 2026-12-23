@@ -37,5 +37,6 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for architecture details.
 1. Drop `anvil-*.jar` into your Minecraft `26.4.1` Fabric `mods/` folder.
 2. Press **`G`** (rebindable in Controls) or run **`/anvil`** to open `AnvilScreen`.
 3. Click **Settings** to pick a provider, enter your API key (optional for Ollama), and choose permission tiers (`ALLOW` / `ASK` / `DENY`).
+   - **Preset** fills in the provider, base URL, and default model for OpenAI, Anthropic, Gemini, OpenRouter, Groq, or local Ollama. It keeps your API key, so check the key belongs to that provider. The Ollama preset needs `ollama pull qwen3.8` first.
    - **Summaries** (`llmCompaction`, off by default) has the model summarize older history when it exceeds the token budget, at the cost of an extra API call.
 4. Ask Anvil to inspect or build anything—it renders multi-angle contact sheets and iterates on its own work.
