@@ -405,11 +405,11 @@ public final class AnvilRuntime implements AutoCloseable {
 				transcript.setStatus("Thinking...");
 			}
 			case AgentEvent.ToolCallStart start -> {
-				transcript.add(TranscriptStore.EntryKind.TOOL, start.toolName());
+				transcript.startTool(start.callId(), start.toolName(), start.arguments());
 				transcript.setStatus("Running " + start.toolName() + "...");
 			}
 			case AgentEvent.ToolCallEnd end ->
-					transcript.finishTool(end.toolName(), end.result(), end.durationMs());
+					transcript.finishTool(end.callId(), end.toolName(), end.result(), end.durationMs());
 			case AgentEvent.RetryScheduled retry -> {
 				long secs = Math.max(1, (retry.delayMs() + 999) / 1_000);
 				String msg = "Retrying in " + secs + "s (" + retry.attempt() + "/" + retry.maxAttempts() + ")...";
