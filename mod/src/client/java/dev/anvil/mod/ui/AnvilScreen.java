@@ -61,7 +61,6 @@ public final class AnvilScreen extends Screen {
 	private Button alwaysAllowButton;
 	private Button denyButton;
 	private int scrollOffsetPx = 0;
-	private long lastEntryId = 0;
 	private int lastTranscriptTop = 0;
 	private int lastTranscriptBottom = 0;
 	private int lastTranscriptLeft = 0;
@@ -188,14 +187,6 @@ public final class AnvilScreen extends Screen {
 		// Build wrapped rows (text + inline images) from transcript entries.
 		List<TranscriptStore.Entry> entries = store.snapshotEntries();
 		Set<Long> expanded = store.snapshotExpanded();
-		long latestId = entries.isEmpty() ? 0 : entries.getLast().id();
-		if (latestId != lastEntryId) {
-			lastEntryId = latestId;
-			// Only auto-follow if the user is already scrolled to the bottom.
-			if (scrollOffsetPx == 0) {
-				scrollOffsetPx = 0;
-			}
-		}
 
 		List<RenderRow> rows = buildRows(this.font, entries, expanded, transcriptWidth);
 		int totalHeight = 0;

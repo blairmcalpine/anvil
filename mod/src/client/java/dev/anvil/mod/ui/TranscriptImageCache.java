@@ -13,11 +13,9 @@ import net.minecraft.resources.Identifier;
 import java.awt.image.BufferedImage;
 import java.io.ByteArrayInputStream;
 import java.util.Base64;
-import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.Map;
-import java.util.Set;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -33,15 +31,21 @@ public final class TranscriptImageCache {
 
 	private static final Logger LOG = Logger.getLogger(TranscriptImageCache.class.getName());
 	private static final int MAX_CACHED_TEXTURES = TranscriptStore.MAX_RETAINED_IMAGES;
+	private static final int MAX_FAILED_ENTRIES = 64;
 
 	private static final Map<CacheKey, CachedTexture> CACHE = new LinkedHashMap<>(16, 0.75f, true);
-	private static final Set<CacheKey> FAILED = new HashSet<>();
+	private static final Map<CacheKey, Boolean> FAILED = new LinkedHashMap<>(16, 0.75f, true) {
+		@Override
+		protected boolean removeEldestEntry(Map.Entry<CacheKey, Boolean> eldest) {
+			return size() > MAX_FAILED_ENTRIES;
+		}
+	};
 
 	private TranscriptImageCache() {}
 
 	public record CachedTexture(Identifier id, int width, int height, TextureResources resources) {}
 
-	private record CacheKey(long entryId, int imageIndex) {}
+	private record CacheKey(long entryId, int imageIndex, int identityHash) {}
 
 	/**
 	 * Returns a cached GPU texture for the given transcript image, decoding and uploading it once.
@@ -51,12 +55,13 @@ public final class TranscriptImageCache {
 		if (image == null || image.base64Data().isBlank()) {
 			return null;
 		}
-		CacheKey key = new CacheKey(entryId, imageIndex);
+		int identityHash = System.identityHashCode(image);
+		CacheKey key = new CacheKey(entryId, imageIndex, identityHash);
 		CachedTexture existing = CACHE.get(key);
 		if (existing != null) {
 			return existing;
 		}
-		if (FAILED.contains(key)) {
+		if (Boolean.TRUE.equals(FAILED.get(key))) {
 			return null;
 		}
 
@@ -69,9 +74,9 @@ public final class TranscriptImageCache {
 			return null;
 		}
 
-		CachedTexture created = decodeAndRegister(textureManager, entryId, imageIndex, image);
+		CachedTexture created = decodeAndRegister(textureManager, entryId, imageIndex, identityHash, image);
 		if (created == null) {
-			FAILED.add(key);
+			FAILED.put(key, Boolean.TRUE);
 			return null;
 		}
 
@@ -97,6 +102,7 @@ public final class TranscriptImageCache {
 			TextureManager textureManager,
 			long entryId,
 			int imageIndex,
+			int identityHash,
 			ContentBlock.Image image
 	) {
 		try {
@@ -108,7 +114,10 @@ public final class TranscriptImageCache {
 			}
 			int width = buffered.getWidth();
 			int height = buffered.getHeight();
-			Identifier id = Identifier.fromNamespaceAndPath("anvil", "transcript_img_" + entryId + "_" + imageIndex);
+			Identifier id = Identifier.fromNamespaceAndPath(
+					"anvil",
+					"transcript_img_" + entryId + "_" + imageIndex + "_" + Integer.toHexString(identityHash)
+			);
 			TextureResources resources;
 			try (NativeImage nativeImage = new NativeImage(width, height, false)) {
 				for (int y = 0; y < height; y++) {
@@ -118,7 +127,16 @@ public final class TranscriptImageCache {
 				}
 				resources = TextureResources.from2dImage(id::toString, nativeImage);
 			}
-			textureManager.registerProvider(id, new ExternalTextureProvider(resources));
+			try {
+				textureManager.registerProvider(id, new ExternalTextureProvider(resources));
+			} catch (Exception e) {
+				try {
+					resources.close();
+				} catch (Exception closeEx) {
+					e.addSuppressed(closeEx);
+				}
+				throw e;
+			}
 			return new CachedTexture(id, width, height, resources);
 		} catch (Exception e) {
 			LOG.log(Level.WARNING, "Unable to upload transcript image texture for entry " + entryId, e);
