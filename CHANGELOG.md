@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.1](https://github.com/blairmcalpine/anvil/compare/v0.5.0...v0.5.1) (2026-12-23)
+
+
+### Bug Fixes
+
+* surface empty model responses, raise output budget, and preserve config defaults ([#31](https://github.com/blairmcalpine/anvil/issues/31)) ([82f465a](https://github.com/blairmcalpine/anvil/commit/82f465ae5de236b52b250fd3cfbb723a2ebae53d))
+
 ## [0.5.0](https://github.com/blairmcalpine/anvil/compare/v0.4.0...v0.5.0) (2026-12-23)
 
 
