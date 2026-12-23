@@ -2,9 +2,9 @@
 
 ## Next up
 
-- [ ] **Give internet access** (web search / fetch tools for looking up building tutorials, recipes, block IDs, and references)
-- [ ] **Fix visualization tools** (improve `render_region` accuracy/readability and verify off-camera inspection works reliably)
-- [ ] **Build on the floor** (grounding/surface-snapping tied to what the agent sees so builds sit flush on terrain instead of floating or sinking)
+- [x] **Give internet access** (`web_fetch` SSRF-safe read-only HTTP GET tool for looking up building tutorials, recipes, block IDs, and references)
+- [x] **Fix visualization tools** (improved `render_region` accuracy/readability, added `render_camera` and `check_build` for off-camera inspection)
+- [x] **Build on the floor** (`find_ground` surface scanning and grounding checks so builds sit flush on terrain instead of floating or sinking)
 
 ## Architecture direction
 
