@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.5.0](https://github.com/blairmcalpine/anvil/compare/v0.4.0...v0.5.0) (2026-12-23)
+
+
+### Features
+
+* add check_build structural QA and visual grounding overlays ([#23](https://github.com/blairmcalpine/anvil/issues/23)) ([ddbba6d](https://github.com/blairmcalpine/anvil/commit/ddbba6d6cfc3967f3efddabbac1c3ba6208d69e3))
+* add find_ground, render_camera, and terrain skirt grounding ([#25](https://github.com/blairmcalpine/anvil/issues/25)) ([b99741f](https://github.com/blairmcalpine/anvil/commit/b99741fce1a1c50cabb70583f05535d4c4e08933))
+* add live-asset RenderPearl offscreen region renderer ([#27](https://github.com/blairmcalpine/anvil/issues/27)) ([5d02fd0](https://github.com/blairmcalpine/anvil/commit/5d02fd0f300f80a39e0abfd3ed3d31c777ab494e))
+* add SSRF-safe web_fetch tool and update V2 docs ([#26](https://github.com/blairmcalpine/anvil/issues/26)) ([e9586ac](https://github.com/blairmcalpine/anvil/commit/e9586acb1e8ddbfc8fbe6430786f1d4fb24549bd))
+* render inline tool result text and images in AnvilScreen ([#29](https://github.com/blairmcalpine/anvil/issues/29)) ([6f2197e](https://github.com/blairmcalpine/anvil/commit/6f2197e29fc17cae8ff884fd452644d9dda4a83a))
+
+
+### Performance Improvements
+
+* avoid double region capture and clip GPU highlight wireframes ([#28](https://github.com/blairmcalpine/anvil/issues/28)) ([128e8fb](https://github.com/blairmcalpine/anvil/commit/128e8fbdfe8997af91e90c24475c240aa10a89ea))
+
 ## [0.4.0](https://github.com/blairmcalpine/anvil/compare/v0.3.0...v0.4.0) (2026-12-22)
 
 
