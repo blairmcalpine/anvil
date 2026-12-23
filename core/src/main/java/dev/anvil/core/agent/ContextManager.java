@@ -24,7 +24,7 @@ import java.util.TreeMap;
 public final class ContextManager {
 
 	private static final int IMAGE_TOKEN_ESTIMATE = 1_000;
-	private static final String OMITTED_IMAGE_PLACEHOLDER = "[Earlier screenshot omitted]";
+	private static final String OMITTED_IMAGE_PLACEHOLDER = "[Earlier image omitted]";
 
 	private ContextManager() {}
 

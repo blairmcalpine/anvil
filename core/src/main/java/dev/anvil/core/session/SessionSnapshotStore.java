@@ -33,7 +33,7 @@ import java.util.Objects;
 public final class SessionSnapshotStore {
 
 	private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
-	private static final String OMITTED_IMAGE_TEXT = "[Earlier screenshot omitted on save]";
+	private static final String OMITTED_IMAGE_TEXT = "[Earlier image omitted on save]";
 	private static final int SCHEMA_VERSION = 1;
 
 	private SessionSnapshotStore() {}

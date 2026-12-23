@@ -2,7 +2,7 @@
 
 ## Next up
 
-- [ ] **Remove `capture_screenshot`** (rely on `render_region` / `render_camera` instead of photographing the player's own screen)
+- [x] **Remove `capture_screenshot`** (rely on `render_region` / `render_camera` instead of photographing the player's own screen)
 - [ ] **Proper collapsible tool call dropdowns** (hide tool result text/images until the user clicks the tool dropdown to expand it)
 - [ ] **Chat bubble UI layout** (right-align player messages in distinct text bubbles, left-align assistant messages—similar to Grok Build)
 - [ ] **Multi-session tabs** (create, switch between, and navigate sessions via tabs in `AnvilScreen`)
@@ -16,7 +16,7 @@ Anvil operates **alongside the player** (like a coding agent working next to you
 
 ## World perception & feedback
 
-- [x] **World awareness (perception)**: `capture_screenshot` (live rendered frame via multimodal `ContentBlock.Image`), `read_region` (lossless palette-encoded 3D volume read with exact block IDs/states), `get_player_state`, `scan_nearby_entities`, `get_block_at`, `get_target_info`, `scan_nearby_blocks` (with filter), `get_inventory`
+- [x] **World awareness (perception)**: `render_region` / `render_camera` (off-screen renders via multimodal `ContentBlock.Image`), `read_region` (lossless palette-encoded 3D volume read with exact block IDs/states), `get_player_state`, `scan_nearby_entities`, `get_block_at`, `get_target_info`, `scan_nearby_blocks` (with filter), `get_inventory`
 - [x] **Chat & command feedback**: `get_recent_chat` (ring buffer hooked into incoming chat/game messages)
 
 ## World interaction (non-intrusive bulk building & commands)

@@ -4,7 +4,6 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonNull;
 import com.google.gson.JsonObject;
-import com.mojang.blaze3d.platform.NativeImage;
 
 import dev.anvil.core.message.ContentBlock;
 import dev.anvil.core.permission.PermissionKind;
@@ -18,11 +17,8 @@ import dev.anvil.mod.builder.GroundStats;
 import dev.anvil.mod.builder.RegionRenderer;
 import dev.anvil.mod.render.RegionGpuRenderer;
 import dev.anvil.mod.render.RegionSnapshot;
-import dev.anvil.mod.ui.AnvilScreen;
 
 import net.minecraft.client.Minecraft;
-import net.minecraft.client.Screenshot;
-import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.BlockPos;
@@ -43,26 +39,12 @@ import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.EntityHitResult;
 import net.minecraft.world.phys.HitResult;
 
-import java.awt.Graphics2D;
-import java.awt.RenderingHints;
-import java.awt.image.BufferedImage;
-import java.io.ByteArrayOutputStream;
-import java.io.IOException;
 import java.util.ArrayList;
-import java.util.Base64;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.TimeUnit;
-
-import javax.imageio.IIOImage;
-import javax.imageio.ImageIO;
-import javax.imageio.ImageWriteParam;
-import javax.imageio.ImageWriter;
-import javax.imageio.stream.ImageOutputStream;
 
 import static dev.anvil.mod.tools.ToolSupport.checkedBoxVolume;
 import static dev.anvil.mod.tools.ToolSupport.objectSchema;
@@ -77,7 +59,7 @@ import static dev.anvil.mod.tools.ToolSupport.shortId;
 /**
  * Read-only perception tools giving the LLM direct, lossless views of the Minecraft world:
  * <ul>
- *   <li>{@code capture_screenshot} — real rendered frame from the player's camera (multimodal image)</li>
+ *   <li>{@code render_region}, {@code render_camera} — off-screen renders of loaded regions (multimodal image)</li>
  *   <li>{@code read_region} — lossless palette-encoded 3D volume read with exact block IDs and states</li>
  *   <li>{@code get_player_state}, {@code get_target_info}, {@code get_block_at},
  *       {@code scan_nearby_blocks}, {@code scan_nearby_entities}, {@code get_inventory}</li>
@@ -105,12 +87,6 @@ final class PerceptionTools {
 	private static final double MAX_CAMERA_FOV = 100.0;
 	private static final double DEFAULT_CAMERA_FOV = 55.0;
 
-	private static final int MIN_SCREENSHOT_WIDTH = 320;
-	private static final int MAX_SCREENSHOT_WIDTH = 1_920;
-	private static final int DEFAULT_SCREENSHOT_WIDTH = 1_024;
-	private static final float JPEG_QUALITY = 0.82f;
-	private static final long SCREENSHOT_TIMEOUT_SECONDS = 5;
-
 	private static final int MIN_ENTITY_RADIUS = 1;
 	private static final int MAX_ENTITY_RADIUS = 32;
 	private static final int DEFAULT_ENTITY_RADIUS = 16;
@@ -124,7 +100,6 @@ final class PerceptionTools {
 				.register(renderCameraTool())
 				.register(renderRegionTool())
 				.register(checkBuildTool())
-				.register(captureScreenshotTool())
 				.register(readRegionTool())
 				.register(getPlayerStateTool())
 				.register(getTargetInfoTool())
@@ -691,105 +666,6 @@ final class PerceptionTools {
 				}
 				out.add("darkInteriorFloors", darkArr);
 				return ToolResult.ok(out.toString());
-			}
-		};
-	}
-
-	private static Tool captureScreenshotTool() {
-		return new Tool() {
-			@Override
-			public String name() {
-				return "capture_screenshot";
-			}
-
-			@Override
-			public String description() {
-				return "Capture the current live rendered frame from the player's Minecraft client "
-						+ "as an image attachment. Use this to literally see what is on screen.";
-			}
-
-			@Override
-			public JsonObject parametersSchema() {
-				JsonObject props = new JsonObject();
-				props.add(
-						"maxWidth",
-						property("integer", "Maximum image width in pixels (320 to 1920, default 1024).")
-				);
-				return objectSchema(props);
-			}
-
-			@Override
-			public PermissionKind permissionKind() {
-				return PermissionKind.READ;
-			}
-
-			@Override
-			public ToolResult execute(JsonObject arguments, ToolContext context) {
-				int maxWidth = optionalInt(
-						arguments,
-						"maxWidth",
-						DEFAULT_SCREENSHOT_WIDTH,
-						MIN_SCREENSHOT_WIDTH,
-						MAX_SCREENSHOT_WIDTH
-				);
-
-				CompletableFuture<EncodedScreenshot> captured = new CompletableFuture<>();
-				Minecraft client = Minecraft.getInstance();
-				client.execute(() -> {
-					Screen previousScreen = client.gui.screen();
-					boolean hidAnvilUi = previousScreen instanceof AnvilScreen;
-					if (hidAnvilUi) {
-						client.gui.setScreen(null);
-					}
-					// If we hid AnvilScreen, defer the grab to the next tick so a frame renders without the UI.
-					Runnable grab = () -> {
-						try {
-							Screenshot.takeScreenshot(client.gameRenderer.mainRenderTarget(), image -> {
-								try (image) {
-									captured.complete(encodeScreenshot(image, maxWidth));
-								} catch (Throwable t) {
-									captured.completeExceptionally(t);
-								} finally {
-									if (hidAnvilUi) {
-										client.execute(() -> {
-											if (client.gui.screen() == null && client.level != null) {
-												client.gui.setScreen(previousScreen);
-											}
-										});
-									}
-								}
-							});
-						} catch (Throwable t) {
-							if (hidAnvilUi && client.gui.screen() == null && client.level != null) {
-								client.gui.setScreen(previousScreen);
-							}
-							captured.completeExceptionally(t);
-						}
-					};
-					if (hidAnvilUi) {
-						client.execute(grab);
-					} else {
-						grab.run();
-					}
-				});
-
-				try {
-					EncodedScreenshot shot = captured.get(SCREENSHOT_TIMEOUT_SECONDS, TimeUnit.SECONDS);
-					JsonObject meta = new JsonObject();
-					meta.addProperty("width", shot.width);
-					meta.addProperty("height", shot.height);
-					meta.addProperty("mimeType", "image/jpeg");
-					meta.addProperty("bytes", shot.rawByteCount);
-					return ToolResult.okWithImages(
-							"Captured screenshot: " + meta,
-							List.of(new ContentBlock.Image("image/jpeg", shot.base64))
-					);
-				} catch (InterruptedException e) {
-					Thread.currentThread().interrupt();
-					return ToolResult.error("Screenshot capture interrupted.");
-				} catch (Exception e) {
-					return ToolResult.error("Failed to capture screenshot: " + e.getMessage());
-				}
 			}
 		};
 	}
@@ -1365,52 +1241,6 @@ final class PerceptionTools {
 		};
 	}
 
-	private static EncodedScreenshot encodeScreenshot(NativeImage nativeImage, int maxWidth) throws IOException {
-		int srcW = nativeImage.getWidth();
-		int srcH = nativeImage.getHeight();
-		BufferedImage full = new BufferedImage(srcW, srcH, BufferedImage.TYPE_INT_RGB);
-		for (int y = 0; y < srcH; y++) {
-			for (int x = 0; x < srcW; x++) {
-				// NativeImage.getPixel returns ARGB; drop alpha for JPEG encoding.
-				full.setRGB(x, y, nativeImage.getPixel(x, y) & 0x00FFFFFF);
-			}
-		}
-
-		BufferedImage target = full;
-		if (srcW > maxWidth) {
-			int dstW = maxWidth;
-			int dstH = Math.max(1, (int) Math.round((double) srcH * dstW / srcW));
-			target = new BufferedImage(dstW, dstH, BufferedImage.TYPE_INT_RGB);
-			Graphics2D g = target.createGraphics();
-			try {
-				g.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR);
-				g.drawImage(full, 0, 0, dstW, dstH, null);
-			} finally {
-				g.dispose();
-			}
-		}
-
-		ByteArrayOutputStream out = new ByteArrayOutputStream();
-		ImageWriter writer = ImageIO.getImageWritersByFormatName("jpeg").next();
-		try (ImageOutputStream ios = ImageIO.createImageOutputStream(out)) {
-			writer.setOutput(ios);
-			ImageWriteParam param = writer.getDefaultWriteParam();
-			param.setCompressionMode(ImageWriteParam.MODE_EXPLICIT);
-			param.setCompressionQuality(JPEG_QUALITY);
-			writer.write(null, new IIOImage(target, null, null), param);
-		} finally {
-			writer.dispose();
-		}
-
-		byte[] bytes = out.toByteArray();
-		return new EncodedScreenshot(
-				target.getWidth(),
-				target.getHeight(),
-				bytes.length,
-				Base64.getEncoder().encodeToString(bytes)
-		);
-	}
-
 	private static String exactStateSignature(BlockState state) {
 		String id = blockId(state);
 		StringBuilder sb = new StringBuilder(id);
@@ -1647,8 +1477,6 @@ final class PerceptionTools {
 			return data != null ? data : snapshot.toRegionData();
 		}
 	}
-
-	private record EncodedScreenshot(int width, int height, int rawByteCount, String base64) {}
 
 	private record BlockMatch(BlockPos pos, String id, int distSq) {}
 

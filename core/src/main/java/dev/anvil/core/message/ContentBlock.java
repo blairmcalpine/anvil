@@ -19,7 +19,7 @@ public sealed interface ContentBlock
 	}
 
 	/**
-	 * Base64-encoded image attachment (e.g. a live Minecraft framebuffer screenshot).
+	 * Base64-encoded image attachment (e.g. a rendered view of a Minecraft region).
 	 */
 	record Image(String mimeType, String base64Data) implements ContentBlock {
 		public Image {
