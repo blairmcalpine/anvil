@@ -10,6 +10,7 @@ import com.google.gson.JsonParser;
 import dev.anvil.core.permission.PermissionDecision;
 import dev.anvil.core.permission.PermissionKind;
 import dev.anvil.core.provider.ProviderConfig;
+import dev.anvil.core.provider.ProviderPreset;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -74,6 +75,22 @@ public record AnvilConfig(
 				DEFAULT_MAX_RETAINED_IMAGES,
 				false,
 				defaultPermissions()
+		);
+	}
+
+	/** Switches provider type, base URL, and model. The API key and all other settings are kept. */
+	public AnvilConfig withPreset(ProviderPreset preset) {
+		return new AnvilConfig(
+				preset.providerType(),
+				preset.baseUrl(),
+				apiKey,
+				preset.defaultModel(),
+				maxSteps,
+				contextTokenBudget,
+				maxRetries,
+				maxRetainedImages,
+				llmCompaction,
+				permissions
 		);
 	}
 

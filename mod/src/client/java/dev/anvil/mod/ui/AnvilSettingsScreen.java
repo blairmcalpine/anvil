@@ -2,6 +2,8 @@ package dev.anvil.mod.ui;
 
 import dev.anvil.core.permission.PermissionDecision;
 import dev.anvil.core.permission.PermissionKind;
+import dev.anvil.core.provider.ProviderConfig;
+import dev.anvil.core.provider.ProviderPreset;
 import dev.anvil.mod.bridge.AnvilRuntime;
 import dev.anvil.mod.config.AnvilConfig;
 
@@ -17,6 +19,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 
 /**
  * In-game settings screen for Anvil so players can configure providers, API keys,
@@ -46,6 +49,7 @@ public final class AnvilSettingsScreen extends Screen {
 	private String draftMaxImages;
 	private boolean llmCompaction;
 	private String feedback = "";
+	private int feedbackColor = COLOR_ERROR;
 
 	private EditBox modelBox;
 	private EditBox baseUrlBox;
@@ -54,6 +58,7 @@ public final class AnvilSettingsScreen extends Screen {
 	private EditBox maxRetriesBox;
 	private EditBox maxImagesBox;
 	private Button providerButton;
+	private Button presetButton;
 	private Button revealButton;
 
 	public AnvilSettingsScreen(AnvilRuntime runtime, Screen parent) {
@@ -89,15 +94,18 @@ public final class AnvilSettingsScreen extends Screen {
 		int fieldW = formW - labelW;
 		int y = 24;
 
+		int providerW = (fieldW - 4) / 2;
 		this.providerButton = addRenderableWidget(
-				Button.builder(Component.literal(PROVIDERS.get(providerIndex)), b -> {
-					providerIndex = (providerIndex + 1) % PROVIDERS.size();
-					b.setMessage(Component.literal(PROVIDERS.get(providerIndex)));
-				}).bounds(fieldX, y, fieldW, 18).build()
+				Button.builder(Component.literal(PROVIDERS.get(providerIndex)), b -> cycleProvider())
+						.bounds(fieldX, y, providerW, 18).build()
+		);
+		this.presetButton = addRenderableWidget(
+				Button.builder(Component.literal("Preset"), b -> applyNextPreset())
+						.bounds(fieldX + providerW + 4, y, fieldW - providerW - 4, 18).build()
 		);
 		y += 24;
 
-		this.modelBox = addBox(fieldX, y, fieldW, draftModel, "Model ID (e.g. gemini-2.5-flash)");
+		this.modelBox = addBox(fieldX, y, fieldW, draftModel, "Model ID (e.g. gemini-3.8-flash)");
 		y += 22;
 
 		this.baseUrlBox = addBox(fieldX, y, fieldW, draftBaseUrl, "Optional custom base URL");
@@ -108,8 +116,9 @@ public final class AnvilSettingsScreen extends Screen {
 		boolean editableKey = revealApiKey || rawApiKey.isEmpty();
 		this.apiKeyBox.setValue(editableKey ? rawApiKey : maskKey(rawApiKey));
 		this.apiKeyBox.setEditable(editableKey);
-		this.apiKeyBox.setHint(Component.literal("API key (blank for Ollama)"));
 		addRenderableWidget(this.apiKeyBox);
+		this.baseUrlBox.setResponder(value -> onBaseUrlChanged());
+		refreshProviderHints();
 		this.revealButton = addRenderableWidget(
 				Button.builder(Component.literal(revealApiKey ? "Hide" : "Show"), b -> toggleReveal())
 						.bounds(fieldX + fieldW - 42, y, 42, 18).build()
@@ -159,13 +168,69 @@ public final class AnvilSettingsScreen extends Screen {
 		graphics.text(this.font, "Provider", x, 29, COLOR_MUTED, false);
 		graphics.text(this.font, "Model", x, 53, COLOR_MUTED, false);
 		graphics.text(this.font, "Base URL", x, 75, COLOR_MUTED, false);
-		graphics.text(this.font, "API Key", x, 97, COLOR_MUTED, false);
+		graphics.text(this.font, keyRequired() ? "API Key" : "API Key (opt.)", x, 97, COLOR_MUTED, false);
 		graphics.text(this.font, "Steps / Retry / Img", x, 123, COLOR_MUTED, false);
 
 		if (!feedback.isEmpty()) {
-			graphics.centeredText(this.font, feedback, this.width / 2, 224, COLOR_ERROR);
+			graphics.centeredText(this.font, feedback, this.width / 2, 224, feedbackColor);
 		}
 		super.extractRenderState(graphics);
+	}
+
+	private void cycleProvider() {
+		providerIndex = (providerIndex + 1) % PROVIDERS.size();
+		String type = PROVIDERS.get(providerIndex);
+		providerButton.setMessage(Component.literal(type));
+		baseUrlBox.setValue(ProviderPreset.baseUrlForProviderType(type, baseUrlBox.getValue()));
+		feedback = "";
+		refreshProviderHints();
+	}
+
+	/** Fills provider, model, and base URL from the next preset. The API key field is left alone. */
+	private void applyNextPreset() {
+		ProviderPreset preset = currentPreset().map(ProviderPreset::next).orElse(ProviderPreset.values()[0]);
+		AnvilConfig applied = runtime.currentConfig().withPreset(preset);
+		providerIndex = PROVIDERS.indexOf(applied.provider());
+		providerButton.setMessage(Component.literal(applied.provider()));
+		modelBox.setValue(applied.model());
+		baseUrlBox.setValue(applied.baseUrl());
+		feedback = preset.requiresApiKey()
+				? "Check the API key is for " + preset.displayName()
+				: "No API key needed for " + preset.displayName();
+		feedbackColor = COLOR_MUTED;
+		refreshProviderHints();
+	}
+
+	/** A preset's API key note no longer applies once the endpoint changes. Save errors stay. */
+	private void onBaseUrlChanged() {
+		if (feedbackColor == COLOR_MUTED) {
+			feedback = "";
+		}
+		refreshProviderHints();
+	}
+
+	private Optional<ProviderPreset> currentPreset() {
+		return ProviderPreset.detect(PROVIDERS.get(providerIndex), baseUrlBox.getValue());
+	}
+
+	private boolean keyRequired() {
+		String url = baseUrlBox == null ? draftBaseUrl : baseUrlBox.getValue();
+		return new ProviderConfig(PROVIDERS.get(providerIndex), url, "", "", 0).requiresApiKey();
+	}
+
+	private void refreshProviderHints() {
+		String name = currentPreset().map(ProviderPreset::displayName).orElse("Custom");
+		String label = "Preset: " + name;
+		boolean fits = this.font.width(label) <= presetButton.getWidth() - 8;
+		presetButton.setMessage(Component.literal(fits ? label : name));
+		apiKeyBox.setHint(Component.literal(apiKeyHint()));
+	}
+
+	private String apiKeyHint() {
+		if (ProviderPreset.OLLAMA.providerType().equals(PROVIDERS.get(providerIndex))) {
+			return "No API key needed";
+		}
+		return keyRequired() ? "API key" : "API key (optional)";
 	}
 
 	private void captureDraftFields() {
@@ -230,6 +295,7 @@ public final class AnvilSettingsScreen extends Screen {
 			closeToParent();
 		} else {
 			feedback = error;
+			feedbackColor = COLOR_ERROR;
 		}
 	}
 
