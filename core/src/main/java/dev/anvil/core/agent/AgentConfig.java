@@ -18,7 +18,7 @@ public record AgentConfig(
 		int maxRetainedImages,
 		int doomLoopThreshold
 ) {
-	public static final int DEFAULT_MAX_OUTPUT_TOKENS = 4_096;
+	public static final int DEFAULT_MAX_OUTPUT_TOKENS = 32_768;
 	public static final int DEFAULT_MAX_RETAINED_IMAGES = 2;
 	public static final int DEFAULT_DOOM_LOOP_THRESHOLD = 3;
 

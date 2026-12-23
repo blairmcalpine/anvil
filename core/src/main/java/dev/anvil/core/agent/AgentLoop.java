@@ -141,10 +141,12 @@ public final class AgentLoop {
 			// Do not persist completely empty assistant messages (e.g. SAFETY / content_filter blocks),
 			// as sending empty content/parts back fails with 400 on Anthropic and Gemini.
 			if (text.isEmpty() && toolCalls.isEmpty()) {
-				if (appendSteers(drainSteers)) {
-					continue;
-				}
-				return finish(steps, lastText, AgentEvent.StopReason.COMPLETED);
+				emit(new AgentEvent.Error(
+						"Model returned an empty response (finishReason=" + response.stopReason()
+								+ ", in=" + response.usage().inputTokens()
+								+ ", out=" + response.usage().outputTokens() + ")."
+				));
+				return finish(steps, lastText, AgentEvent.StopReason.ERROR);
 			}
 
 			appendHistory(assistantMsg);

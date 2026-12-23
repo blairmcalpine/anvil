@@ -259,6 +259,39 @@ class AgentLoopTest {
 		assertEquals(0, result.steps());
 	}
 
+	@Test
+	void emptyResponseEmitsErrorWithFinishReasonAndStopsWithError() {
+		Deque<LlmResponse> scripted = new ArrayDeque<>(List.of(
+				new LlmResponse(
+						List.of(),
+						"MAX_TOKENS",
+						new LlmResponse.Usage(120, 4096)
+				)
+		));
+
+		List<AgentEvent> events = new ArrayList<>();
+		AgentLoop loop = new AgentLoop(
+				scriptedProvider(scripted),
+				new ToolRegistry(),
+				PermissionPolicy.allowAll(),
+				AgentConfig.defaults(),
+				events::add
+		);
+		AgentLoop.RunResult result = loop.run("hello", new AtomicBoolean(false));
+
+		assertEquals(AgentEvent.StopReason.ERROR, result.reason());
+		assertEquals(1, result.steps());
+		AgentEvent.Error error = events.stream()
+				.filter(AgentEvent.Error.class::isInstance)
+				.map(AgentEvent.Error.class::cast)
+				.findFirst()
+				.orElseThrow();
+		assertTrue(error.message().contains("finishReason=MAX_TOKENS"));
+		assertTrue(error.message().contains("in=120"));
+		assertTrue(error.message().contains("out=4096"));
+		assertTrue(loop.history().stream().noneMatch(m -> m.role() == Role.ASSISTANT));
+	}
+
 	private static LlmProvider scriptedProvider(Deque<LlmResponse> scripted) {
 		return new LlmProvider() {
 			@Override
