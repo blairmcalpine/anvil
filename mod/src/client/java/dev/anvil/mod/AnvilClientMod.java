@@ -6,6 +6,7 @@ import dev.anvil.mod.bridge.AnvilRuntime;
 import dev.anvil.mod.bridge.ChatHistory;
 import dev.anvil.mod.bridge.CommandDispatcher;
 import dev.anvil.mod.bridge.UndoHistory;
+import dev.anvil.mod.render.RegionGpuRenderer;
 import dev.anvil.mod.ui.AnvilScreen;
 
 import net.fabricmc.api.ClientModInitializer;
@@ -52,6 +53,7 @@ public final class AnvilClientMod implements ClientModInitializer {
 		});
 
 		ClientLifecycleEvents.CLIENT_STOPPING.register(client -> {
+			RegionGpuRenderer.close();
 			if (this.runtime != null) {
 				this.runtime.close();
 			}
