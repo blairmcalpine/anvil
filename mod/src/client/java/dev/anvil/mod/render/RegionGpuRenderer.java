@@ -522,48 +522,89 @@ public final class RegionGpuRenderer {
 		}
 	}
 
+	public static void close() {
+		TextureTarget t = target;
+		target = null;
+		if (t != null) {
+			t.destroyBuffers();
+		}
+		GpuBuffer proj = projectionUbo;
+		projectionUbo = null;
+		if (proj != null) {
+			proj.close();
+		}
+		GpuBuffer dyn = dynamicTransformsUbo;
+		dynamicTransformsUbo = null;
+		if (dyn != null) {
+			dyn.close();
+		}
+		GpuBuffer fog = fogUbo;
+		fogUbo = null;
+		if (fog != null) {
+			fog.close();
+		}
+		GpuTextureView view = whiteLightmapView;
+		whiteLightmapView = null;
+		if (view != null) {
+			view.close();
+		}
+		GpuTexture tex = whiteLightmap;
+		whiteLightmap = null;
+		if (tex != null) {
+			tex.close();
+		}
+	}
+
 	private static void ensureResources(int width, int height) {
-		if (target == null) {
-			target = new TextureTarget("anvil_region_target", width, height, GpuFormat.RGBA8_UNORM, GpuFormat.D32_FLOAT);
-		} else if (target.width != width || target.height != height) {
-			target.resize(width, height);
+		if (width <= 0 || height <= 0) {
+			throw new IllegalArgumentException("Render target dimensions must be positive: " + width + "x" + height);
 		}
-		GpuDevice device = RenderSystem.getDevice();
-		if (projectionUbo == null) {
-			projectionUbo = device.createBuffer(
-					() -> "anvil_region_proj",
-					GpuBuffer.USAGE_UNIFORM | GpuBuffer.USAGE_COPY_DST,
-					PROJECTION_UBO_SIZE
-			);
-		}
-		if (dynamicTransformsUbo == null) {
-			dynamicTransformsUbo = device.createBuffer(
-					() -> "anvil_region_transforms",
-					GpuBuffer.USAGE_UNIFORM | GpuBuffer.USAGE_COPY_DST,
-					DYNAMIC_TRANSFORMS_UBO_SIZE
-			);
-		}
-		if (fogUbo == null) {
-			fogUbo = device.createBuffer(
-					() -> "anvil_region_fog",
-					GpuBuffer.USAGE_UNIFORM | GpuBuffer.USAGE_COPY_DST,
-					FOG_UBO_SIZE
-			);
-		}
-		if (whiteLightmap == null) {
-			whiteLightmap = device.createTexture(
-					() -> "anvil_region_white_lightmap",
-					GpuTexture.USAGE_TEXTURE_BINDING | GpuTexture.USAGE_COPY_DST,
-					GpuFormat.RGBA8_UNORM,
-					1,
-					1,
-					1,
-					1
-			);
-			whiteLightmapView = device.createTextureView(whiteLightmap);
-			ByteBuffer pixel = ByteBuffer.allocateDirect(4).order(ByteOrder.nativeOrder());
-			pixel.put((byte) 255).put((byte) 255).put((byte) 255).put((byte) 255).flip();
-			device.createCommandEncoder().writeToTexture(whiteLightmap, pixel, 0, 0, 0, 0, 1, 1);
+		try {
+			if (target == null) {
+				target = new TextureTarget("anvil_region_target", width, height, GpuFormat.RGBA8_UNORM, GpuFormat.D32_FLOAT);
+			} else if (target.width != width || target.height != height) {
+				target.resize(width, height);
+			}
+			GpuDevice device = RenderSystem.getDevice();
+			if (projectionUbo == null) {
+				projectionUbo = device.createBuffer(
+						() -> "anvil_region_proj",
+						GpuBuffer.USAGE_UNIFORM | GpuBuffer.USAGE_COPY_DST,
+						PROJECTION_UBO_SIZE
+				);
+			}
+			if (dynamicTransformsUbo == null) {
+				dynamicTransformsUbo = device.createBuffer(
+						() -> "anvil_region_transforms",
+						GpuBuffer.USAGE_UNIFORM | GpuBuffer.USAGE_COPY_DST,
+						DYNAMIC_TRANSFORMS_UBO_SIZE
+				);
+			}
+			if (fogUbo == null) {
+				fogUbo = device.createBuffer(
+						() -> "anvil_region_fog",
+						GpuBuffer.USAGE_UNIFORM | GpuBuffer.USAGE_COPY_DST,
+						FOG_UBO_SIZE
+				);
+			}
+			if (whiteLightmap == null) {
+				whiteLightmap = device.createTexture(
+						() -> "anvil_region_white_lightmap",
+						GpuTexture.USAGE_TEXTURE_BINDING | GpuTexture.USAGE_COPY_DST,
+						GpuFormat.RGBA8_UNORM,
+						1,
+						1,
+						1,
+						1
+				);
+				whiteLightmapView = device.createTextureView(whiteLightmap);
+				ByteBuffer pixel = ByteBuffer.allocateDirect(4).order(ByteOrder.nativeOrder());
+				pixel.put((byte) 255).put((byte) 255).put((byte) 255).put((byte) 255).flip();
+				device.createCommandEncoder().writeToTexture(whiteLightmap, pixel, 0, 0, 0, 0, 1, 1);
+			}
+		} catch (Throwable t) {
+			close();
+			throw t;
 		}
 	}
 

@@ -55,9 +55,10 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.logging.Logger;
 
 import javax.imageio.IIOImage;
@@ -88,7 +89,7 @@ import static dev.anvil.mod.tools.ToolSupport.shortId;
 final class PerceptionTools {
 
 	private static final Logger LOG = Logger.getLogger(PerceptionTools.class.getName());
-	private static final AtomicBoolean WARNED_GPU_FALLBACK = new AtomicBoolean(false);
+	private static final Set<String> WARNED_GPU_FALLBACKS = ConcurrentHashMap.newKeySet();
 
 	private static final int MIN_SCAN_RADIUS = 1;
 	private static final int MAX_SCAN_RADIUS = 6;
@@ -374,6 +375,9 @@ final class PerceptionTools {
 									lighting
 							);
 							rendererKind = "gpu";
+						} catch (InterruptedException e) {
+							Thread.currentThread().interrupt();
+							return ToolResult.error("Render interrupted.");
 						} catch (Throwable t) {
 							logGpuFallback(t);
 						}
@@ -547,6 +551,9 @@ final class PerceptionTools {
 									lighting
 							);
 							rendererKind = "gpu";
+						} catch (InterruptedException e) {
+							Thread.currentThread().interrupt();
+							return ToolResult.error("Render interrupted.");
 						} catch (Throwable t) {
 							logGpuFallback(t);
 						}
@@ -1533,7 +1540,7 @@ final class PerceptionTools {
 	}
 
 	private static void logGpuFallback(Throwable t) {
-		if (WARNED_GPU_FALLBACK.compareAndSet(false, true)) {
+		if (WARNED_GPU_FALLBACKS.add(t.getClass().getName())) {
 			LOG.log(
 					java.util.logging.Level.WARNING,
 					"RenderPearl offscreen renderer unavailable; falling back to software RegionRenderer: " + t.getMessage(),

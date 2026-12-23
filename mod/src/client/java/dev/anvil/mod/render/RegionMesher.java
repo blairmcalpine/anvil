@@ -38,7 +38,6 @@ import java.util.Map;
 public final class RegionMesher {
 
 	public static final int VERTEX_STRIDE = 28;
-	public static final int FLOATS_PER_QUAD = 4 * 6; // 4 vertices * (x, y, z, u, v, packedColor)
 
 	private static final int FULL_BRIGHT_UV = 240;
 
