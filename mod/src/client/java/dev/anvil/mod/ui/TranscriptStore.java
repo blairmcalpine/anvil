@@ -9,6 +9,7 @@ import dev.anvil.core.tool.ToolResult;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
@@ -31,12 +32,26 @@ public final class TranscriptStore {
 		SYSTEM
 	}
 
+	public enum ToolStatus {
+		RUNNING,
+		OK,
+		ERROR
+	}
+
+	/** Call metadata carried by {@link EntryKind#TOOL} entries. */
+	public record ToolCall(String callId, String args, ToolStatus status, long durationMs) {}
+
+	/**
+	 * One transcript line. For tool entries, {@code text} is the tool name, {@code detail} the bounded
+	 * result text, and {@code tool} is non-null.
+	 */
 	public record Entry(
 			long id,
 			EntryKind kind,
 			String text,
 			String detail,
-			List<ContentBlock.Image> images
+			List<ContentBlock.Image> images,
+			ToolCall tool
 	) {
 		public Entry {
 			text = text == null ? "" : text;
@@ -45,7 +60,11 @@ public final class TranscriptStore {
 		}
 
 		public Entry(long id, EntryKind kind, String text) {
-			this(id, kind, text, "", List.of());
+			this(id, kind, text, "", List.of(), null);
+		}
+
+		private Entry withImages(List<ContentBlock.Image> newImages) {
+			return new Entry(id, kind, text, detail, newImages, tool);
 		}
 	}
 
@@ -62,7 +81,7 @@ public final class TranscriptStore {
 
 	public static final int MAX_DETAIL_CHARS = 2_000;
 	public static final int MAX_RETAINED_IMAGES = 12;
-	private static final int MAX_PREVIEW_CHARS = 120;
+	private static final int MAX_TOOL_ARGS_CHARS = 1_000;
 	private static final int MAX_ENTRIES = 300;
 	private static final int MAX_ARGS_PREVIEW = 180;
 	private static final long APPROVAL_TIMEOUT_SECONDS = 120;
@@ -76,7 +95,13 @@ public final class TranscriptStore {
 	private volatile int estimatedTokens = 0;
 	private final AtomicReference<PendingApproval> pendingApproval = new AtomicReference<>(null);
 
+	/**
+	 * Appends a text entry. Tool entries carry call metadata and must go through {@link #startTool}.
+	 */
 	public void add(EntryKind kind, String text) {
+		if (kind == EntryKind.TOOL) {
+			throw new IllegalArgumentException("Use startTool/finishTool for tool entries");
+		}
 		if (text == null || text.isBlank()) {
 			return;
 		}
@@ -116,38 +141,48 @@ public final class TranscriptStore {
 	}
 
 	/**
-	 * Updates the most recent matching tool entry with its completion status and duration.
+	 * Appends a tool entry in the {@link ToolStatus#RUNNING} state.
 	 */
-	public void finishTool(String toolName, boolean isError, long durationMs) {
-		finishTool(toolName, new ToolResult("", isError, false, List.of()), durationMs);
+	public void startTool(String callId, String toolName, JsonObject args) {
+		if (toolName == null || toolName.isBlank()) {
+			return;
+		}
+		ToolCall call = new ToolCall(callId, boundArgs(args), ToolStatus.RUNNING, 0);
+		synchronized (lock) {
+			streamingAssistant = false;
+			evictIfFull();
+			entries.add(new Entry(nextId.getAndIncrement(), EntryKind.TOOL, toolName, "", List.of(), call));
+		}
 	}
 
 	/**
-	 * Updates the most recent matching tool entry with its completion status, duration,
-	 * bounded text detail, and image attachments.
+	 * Completes the matching running tool entry with its status, duration, bounded text detail, and
+	 * image attachments. The entry keeps its id, so its expanded state survives completion.
 	 */
-	public void finishTool(String toolName, ToolResult result, long durationMs) {
+	public void finishTool(String callId, String toolName, ToolResult result, long durationMs) {
 		if (toolName == null || toolName.isBlank()) {
 			return;
 		}
 		ToolResult safeResult = result == null ? ToolResult.ok("") : result;
 		String detail = boundDetail(safeResult.text());
 		List<ContentBlock.Image> images = boundImages(safeResult.images());
-		String imgBadge = images.isEmpty()
-				? ""
-				: " [" + images.size() + " img]";
-		String updatedText = toolName + " (" + durationMs + "ms) " + (safeResult.isError() ? "✗" : "✓") + imgBadge;
+		ToolStatus finished = safeResult.isError() ? ToolStatus.ERROR : ToolStatus.OK;
 		synchronized (lock) {
 			for (int i = entries.size() - 1; i >= 0; i--) {
 				Entry e = entries.get(i);
-				if (e.kind() == EntryKind.TOOL && e.text().equals(toolName)) {
-					entries.set(i, new Entry(e.id(), EntryKind.TOOL, updatedText, detail, images));
+				if (e.tool() != null
+						&& e.tool().status() == ToolStatus.RUNNING
+						&& e.text().equals(toolName)
+						&& Objects.equals(e.tool().callId(), callId)) {
+					ToolCall call = new ToolCall(callId, e.tool().args(), finished, durationMs);
+					entries.set(i, new Entry(e.id(), EntryKind.TOOL, toolName, detail, images, call));
 					pruneOldImages();
 					return;
 				}
 			}
 			evictIfFull();
-			entries.add(new Entry(nextId.getAndIncrement(), EntryKind.TOOL, updatedText, detail, images));
+			ToolCall call = new ToolCall(callId, "", finished, durationMs);
+			entries.add(new Entry(nextId.getAndIncrement(), EntryKind.TOOL, toolName, detail, images, call));
 			pruneOldImages();
 		}
 	}
@@ -175,15 +210,15 @@ public final class TranscriptStore {
 		}
 	}
 
-	public static String previewText(String detail) {
-		if (detail == null || detail.isBlank()) {
+	private static String boundArgs(JsonObject args) {
+		if (args == null || args.isEmpty()) {
 			return "";
 		}
-		String singleLine = detail.replaceAll("\\s+", " ").trim();
-		if (singleLine.length() <= MAX_PREVIEW_CHARS) {
-			return singleLine;
+		String raw = args.toString();
+		if (raw.length() <= MAX_TOOL_ARGS_CHARS) {
+			return raw;
 		}
-		return singleLine.substring(0, MAX_PREVIEW_CHARS) + "...";
+		return raw.substring(0, MAX_TOOL_ARGS_CHARS) + "... [truncated]";
 	}
 
 	private static String boundDetail(String raw) {
@@ -231,11 +266,11 @@ public final class TranscriptStore {
 			}
 			if (imgs.size() <= toDrop) {
 				toDrop -= imgs.size();
-				entries.set(i, new Entry(entry.id(), entry.kind(), entry.text(), entry.detail(), List.of()));
+				entries.set(i, entry.withImages(List.of()));
 			} else {
 				List<ContentBlock.Image> kept = imgs.subList(toDrop, imgs.size());
 				toDrop = 0;
-				entries.set(i, new Entry(entry.id(), entry.kind(), entry.text(), entry.detail(), kept));
+				entries.set(i, entry.withImages(kept));
 			}
 		}
 	}
