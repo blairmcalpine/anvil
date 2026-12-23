@@ -1,6 +1,8 @@
 package dev.anvil.mod.tools;
 
 import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonNull;
 import com.google.gson.JsonObject;
 import com.mojang.blaze3d.platform.NativeImage;
 
@@ -12,6 +14,7 @@ import dev.anvil.core.tool.ToolRegistry;
 import dev.anvil.core.tool.ToolResult;
 import dev.anvil.mod.bridge.GameThreadBridge;
 import dev.anvil.mod.builder.BuildQa;
+import dev.anvil.mod.builder.GroundStats;
 import dev.anvil.mod.builder.RegionRenderer;
 import dev.anvil.mod.ui.AnvilScreen;
 
@@ -63,6 +66,7 @@ import static dev.anvil.mod.tools.ToolSupport.objectSchema;
 import static dev.anvil.mod.tools.ToolSupport.optionalInt;
 import static dev.anvil.mod.tools.ToolSupport.optionalString;
 import static dev.anvil.mod.tools.ToolSupport.property;
+import static dev.anvil.mod.tools.ToolSupport.requireFiniteDouble;
 import static dev.anvil.mod.tools.ToolSupport.requireInt;
 import static dev.anvil.mod.tools.ToolSupport.round2;
 import static dev.anvil.mod.tools.ToolSupport.shortId;
@@ -85,6 +89,18 @@ final class PerceptionTools {
 
 	private static final int MAX_REGION_VOLUME = 4_096;
 	private static final int MAX_RENDER_VOLUME = 24_576;
+	private static final int MAX_GROUND_FOOTPRINT = 4_096;
+	private static final int MAX_GROUND_HEIGHTMAP_AREA = 256;
+	private static final int DEFAULT_GROUND_Y_RANGE = 24;
+	private static final int MAX_SKIRT = 6;
+
+	private static final int MIN_CAMERA_DIM = 320;
+	private static final int MAX_CAMERA_DIM = 1_280;
+	private static final int DEFAULT_CAMERA_WIDTH = 800;
+	private static final int DEFAULT_CAMERA_HEIGHT = 600;
+	private static final double MIN_CAMERA_FOV = 25.0;
+	private static final double MAX_CAMERA_FOV = 100.0;
+	private static final double DEFAULT_CAMERA_FOV = 55.0;
 
 	private static final int MIN_SCREENSHOT_WIDTH = 320;
 	private static final int MAX_SCREENSHOT_WIDTH = 1_920;
@@ -101,6 +117,8 @@ final class PerceptionTools {
 
 	static void registerAll(ToolRegistry registry) {
 		registry
+				.register(findGroundTool())
+				.register(renderCameraTool())
 				.register(renderRegionTool())
 				.register(checkBuildTool())
 				.register(captureScreenshotTool())
@@ -111,6 +129,260 @@ final class PerceptionTools {
 				.register(scanNearbyBlocksTool())
 				.register(scanNearbyEntitiesTool())
 				.register(getInventoryTool());
+	}
+
+	private static Tool findGroundTool() {
+		return new Tool() {
+			@Override
+			public String name() {
+				return "find_ground";
+			}
+
+			@Override
+			public String description() {
+				return "Scan the surface across an inclusive XZ footprint [x1..x2, z1..z2] (max area 4096) "
+						+ "to find the real solid ground (skipping air, fluids, leaves, grass, flowers, and snow layers). "
+						+ "Returns min/max/median/mode surface Y, slope, isFlat, sampleCount, and a compact "
+						+ "heightmap grid when area <= 256. Use modeSurfaceY as floorY for flush grounding.";
+			}
+
+			@Override
+			public JsonObject parametersSchema() {
+				JsonObject props = new JsonObject();
+				props.add("x1", property("integer", "First corner X."));
+				props.add("z1", property("integer", "First corner Z."));
+				props.add("x2", property("integer", "Opposite corner X."));
+				props.add("z2", property("integer", "Opposite corner Z."));
+				props.add("minY", property("integer", "Optional lower Y search bound (default player Y - 24)."));
+				props.add("maxY", property("integer", "Optional upper Y search bound (default player Y + 24)."));
+				return objectSchema(props, "x1", "z1", "x2", "z2");
+			}
+
+			@Override
+			public PermissionKind permissionKind() {
+				return PermissionKind.READ;
+			}
+
+			@Override
+			public ToolResult execute(JsonObject arguments, ToolContext context) {
+				int minX = Math.min(requireInt(arguments, "x1"), requireInt(arguments, "x2"));
+				int maxX = Math.max(requireInt(arguments, "x1"), requireInt(arguments, "x2"));
+				int minZ = Math.min(requireInt(arguments, "z1"), requireInt(arguments, "z2"));
+				int maxZ = Math.max(requireInt(arguments, "z1"), requireInt(arguments, "z2"));
+				long sizeX = (long) maxX - minX + 1;
+				long sizeZ = (long) maxZ - minZ + 1;
+				long area = sizeX * sizeZ;
+				if (sizeX > MAX_GROUND_FOOTPRINT || sizeZ > MAX_GROUND_FOOTPRINT || area > MAX_GROUND_FOOTPRINT) {
+					return ToolResult.error(
+							"Footprint area " + area + " exceeds max " + MAX_GROUND_FOOTPRINT + "."
+					);
+				}
+
+				Integer requestedMinY = optionalNullableInt(arguments, "minY");
+				Integer requestedMaxY = optionalNullableInt(arguments, "maxY");
+
+				return GameThreadBridge.call(client -> {
+					LocalPlayer p = client.player;
+					Level level = client.level;
+					if (p == null || level == null) {
+						return ToolResult.error("Player is not currently in a world.");
+					}
+					requireLoadedChunks(level, minX, minZ, maxX, maxZ);
+
+					int worldMinY = level.getMinY();
+					int worldMaxY = level.getMaxY() - 1;
+					int playerY = p.getBlockY();
+					int rawMinY = requestedMinY != null ? requestedMinY : playerY - DEFAULT_GROUND_Y_RANGE;
+					int rawMaxY = requestedMaxY != null ? requestedMaxY : playerY + DEFAULT_GROUND_Y_RANGE;
+					int searchMinY = Math.max(worldMinY, Math.min(worldMaxY, Math.min(rawMinY, rawMaxY)));
+					int searchMaxY = Math.max(worldMinY, Math.min(worldMaxY, Math.max(rawMinY, rawMaxY)));
+
+					boolean includeHeightmap = area <= MAX_GROUND_HEIGHTMAP_AREA;
+					JsonArray heightmap = includeHeightmap ? new JsonArray() : null;
+					int[] samples = new int[(int) area];
+					int sampleCount = 0;
+					BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
+
+					for (int z = minZ; z <= maxZ; z++) {
+						if (context.isCancelled()) {
+							return ToolResult.error("Ground scan cancelled.");
+						}
+						JsonArray row = includeHeightmap ? new JsonArray() : null;
+						for (int x = minX; x <= maxX; x++) {
+							Integer foundY = null;
+							for (int y = searchMaxY; y >= searchMinY; y--) {
+								cursor.set(x, y, z);
+								BlockState state = level.getBlockState(cursor);
+								if (state.isAir()
+										|| !state.getFluidState().isEmpty()
+										|| state.getCollisionShape(level, cursor).isEmpty()
+										|| GroundStats.isNonGroundBlock(blockId(state))) {
+									continue;
+								}
+								foundY = y;
+								break;
+							}
+							if (foundY != null) {
+								samples[sampleCount++] = foundY;
+							}
+							if (row != null) {
+								if (foundY != null) {
+									row.add(foundY);
+								} else {
+									row.add(JsonNull.INSTANCE);
+								}
+							}
+						}
+						if (heightmap != null) {
+							heightmap.add(row);
+						}
+					}
+
+					int[] valid = java.util.Arrays.copyOf(samples, sampleCount);
+					GroundStats.Summary summary = GroundStats.compute(valid);
+
+					JsonObject out = new JsonObject();
+					out.addProperty("minX", minX);
+					out.addProperty("minZ", minZ);
+					out.addProperty("maxX", maxX);
+					out.addProperty("maxZ", maxZ);
+					out.addProperty("area", area);
+					out.addProperty("searchMinY", searchMinY);
+					out.addProperty("searchMaxY", searchMaxY);
+					out.addProperty("sampleCount", sampleCount);
+					if (summary != null) {
+						out.addProperty("minSurfaceY", summary.minSurfaceY());
+						out.addProperty("maxSurfaceY", summary.maxSurfaceY());
+						out.addProperty("medianSurfaceY", summary.medianSurfaceY());
+						out.addProperty("modeSurfaceY", summary.modeSurfaceY());
+						out.addProperty("slope", summary.slope());
+						out.addProperty("isFlat", summary.isFlat());
+					}
+					if (heightmap != null) {
+						out.add("heightmap", heightmap);
+					}
+					return ToolResult.ok(out.toString());
+				});
+			}
+		};
+	}
+
+	private static Tool renderCameraTool() {
+		return new Tool() {
+			@Override
+			public String name() {
+				return "render_camera";
+			}
+
+			@Override
+			public String description() {
+				return "Render a perspective free-camera JPEG view of ANY loaded region [x1..x2, y1..y2, z1..z2] "
+						+ "(max 24576 blocks) from an arbitrary camera position (camX, camY, camZ) looking at "
+						+ "(lookX, lookY, lookZ). Supports optional 'fov' (25..100, default 55), 'width'/'height' "
+						+ "(320..1280, default 800x600), 'cutY', 'hide' globs, and 'highlight' boxes.";
+			}
+
+			@Override
+			public JsonObject parametersSchema() {
+				JsonObject props = new JsonObject();
+				props.add("x1", property("integer", "First region corner X."));
+				props.add("y1", property("integer", "First region corner Y."));
+				props.add("z1", property("integer", "First region corner Z."));
+				props.add("x2", property("integer", "Opposite region corner X."));
+				props.add("y2", property("integer", "Opposite region corner Y."));
+				props.add("z2", property("integer", "Opposite region corner Z."));
+				props.add("camX", property("number", "Camera world X coordinate."));
+				props.add("camY", property("number", "Camera world Y coordinate."));
+				props.add("camZ", property("number", "Camera world Z coordinate."));
+				props.add("lookX", property("number", "Look-at target world X coordinate."));
+				props.add("lookY", property("number", "Look-at target world Y coordinate."));
+				props.add("lookZ", property("number", "Look-at target world Z coordinate."));
+				props.add("fov", property("number", "Vertical field of view in degrees (25..100, default 55)."));
+				props.add("width", property("integer", "Image width in pixels (320..1280, default 800)."));
+				props.add("height", property("integer", "Image height in pixels (320..1280, default 600)."));
+				props.add("cutY", property("integer", "Optional max Y cutaway height to inspect interiors."));
+				JsonObject hideArr = new JsonObject();
+				hideArr.addProperty("type", "array");
+				hideArr.add("items", property("string", "Block glob to hide (e.g. '*_leaves')."));
+				props.add("hide", hideArr);
+				props.add("highlight", highlightArraySchema());
+				return objectSchema(
+						props,
+						"x1", "y1", "z1", "x2", "y2", "z2",
+						"camX", "camY", "camZ", "lookX", "lookY", "lookZ"
+				);
+			}
+
+			@Override
+			public PermissionKind permissionKind() {
+				return PermissionKind.READ;
+			}
+
+			@Override
+			public ToolResult execute(JsonObject arguments, ToolContext context) {
+				int minX = Math.min(requireInt(arguments, "x1"), requireInt(arguments, "x2"));
+				int maxX = Math.max(requireInt(arguments, "x1"), requireInt(arguments, "x2"));
+				int minY = Math.min(requireInt(arguments, "y1"), requireInt(arguments, "y2"));
+				int maxY = Math.max(requireInt(arguments, "y1"), requireInt(arguments, "y2"));
+				int minZ = Math.min(requireInt(arguments, "z1"), requireInt(arguments, "z2"));
+				int maxZ = Math.max(requireInt(arguments, "z1"), requireInt(arguments, "z2"));
+				long volume = checkedBoxVolume(minX, minY, minZ, maxX, maxY, maxZ, MAX_RENDER_VOLUME);
+
+				double camX = requireFiniteDouble(arguments, "camX");
+				double camY = requireFiniteDouble(arguments, "camY");
+				double camZ = requireFiniteDouble(arguments, "camZ");
+				double lookX = requireFiniteDouble(arguments, "lookX");
+				double lookY = requireFiniteDouble(arguments, "lookY");
+				double lookZ = requireFiniteDouble(arguments, "lookZ");
+				double fov = optionalDouble(arguments, "fov", DEFAULT_CAMERA_FOV, MIN_CAMERA_FOV, MAX_CAMERA_FOV);
+				int width = optionalInt(arguments, "width", DEFAULT_CAMERA_WIDTH, MIN_CAMERA_DIM, MAX_CAMERA_DIM);
+				int height = optionalInt(arguments, "height", DEFAULT_CAMERA_HEIGHT, MIN_CAMERA_DIM, MAX_CAMERA_DIM);
+				Integer cutY = optionalNullableInt(arguments, "cutY");
+
+				RegionRenderer.RegionData data = readRegionData(minX, minY, minZ, maxX, maxY, maxZ, volume, context);
+				if (data == null) {
+					return ToolResult.error("Player is not currently in a world.");
+				}
+
+				List<String> hideGlobs = parseHideGlobs(arguments);
+				List<RegionRenderer.HighlightBox> highlights = parseHighlights(arguments);
+				try {
+					RegionRenderer.CameraOptions camOpts = new RegionRenderer.CameraOptions(
+							camX, camY, camZ,
+							lookX, lookY, lookZ,
+							fov, width, height,
+							cutY, hideGlobs, highlights
+					);
+					RegionRenderer.RenderedImage rendered = RegionRenderer.renderCameraView(data, camOpts);
+					JsonObject meta = new JsonObject();
+					JsonArray camPos = new JsonArray();
+					camPos.add(round2(camX));
+					camPos.add(round2(camY));
+					camPos.add(round2(camZ));
+					meta.add("camPos", camPos);
+					JsonArray lookAt = new JsonArray();
+					lookAt.add(round2(lookX));
+					lookAt.add(round2(lookY));
+					lookAt.add(round2(lookZ));
+					meta.add("lookAt", lookAt);
+					meta.addProperty("fov", round2(camOpts.fovDeg()));
+					meta.addProperty("width", rendered.width());
+					meta.addProperty("height", rendered.height());
+					JsonObject bounds = new JsonObject();
+					bounds.addProperty("min", minX + "," + minY + "," + minZ);
+					bounds.addProperty("max", maxX + "," + maxY + "," + maxZ);
+					meta.add("bounds", bounds);
+					meta.addProperty("nonAirBlocks", rendered.nonAirBlocks());
+					meta.addProperty("bytes", rendered.rawByteCount());
+					return ToolResult.okWithImages(
+							"Rendered camera view: " + meta,
+							List.of(new ContentBlock.Image("image/jpeg", rendered.base64()))
+					);
+				} catch (IOException e) {
+					return ToolResult.error("Failed to render camera view: " + e.getMessage());
+				}
+			}
+		};
 	}
 
 	private static Tool renderRegionTool() {
@@ -126,8 +398,8 @@ final class PerceptionTools {
 						+ "(max 24576 blocks), independent of where the player is looking. "
 						+ "Presets: 'overview' (default: SE iso, NW iso, Top Plan, South Elevation), "
 						+ "'elevations' (N/E/S/W straight-on ortho with Y-rulers), 'corners' (4 iso angles). "
-						+ "Supports optional 'cutY', 'hide' glob array (e.g. ['*_leaves','water']), and "
-						+ "'highlight' boxes ([{x1,y1,z1,x2,y2,z2}]).";
+						+ "Supports optional 'cutY', 'skirt' (0..6 surrounding terrain pad), 'hide' glob array "
+						+ "(e.g. ['*_leaves','water']), and 'highlight' boxes ([{x1,y1,z1,x2,y2,z2}]).";
 			}
 
 			@Override
@@ -140,22 +412,13 @@ final class PerceptionTools {
 				props.add("y2", property("integer", "Opposite corner Y."));
 				props.add("z2", property("integer", "Opposite corner Z."));
 				props.add("cutY", property("integer", "Optional max Y cutaway height to inspect interiors."));
+				props.add("skirt", property("integer", "Optional terrain skirt padding around X/Z (0..6, default 0) and down by min(2, skirt)."));
 				props.add("preset", property("string", "View preset: 'overview' (default), 'elevations', or 'corners'."));
 				JsonObject hideArr = new JsonObject();
 				hideArr.addProperty("type", "array");
 				hideArr.add("items", property("string", "Block glob to hide (e.g. '*_leaves')."));
 				props.add("hide", hideArr);
-				JsonObject boxProps = new JsonObject();
-				boxProps.add("x1", property("integer", "Min X"));
-				boxProps.add("y1", property("integer", "Min Y"));
-				boxProps.add("z1", property("integer", "Min Z"));
-				boxProps.add("x2", property("integer", "Max X"));
-				boxProps.add("y2", property("integer", "Max Y"));
-				boxProps.add("z2", property("integer", "Max Z"));
-				JsonObject hlArr = new JsonObject();
-				hlArr.addProperty("type", "array");
-				hlArr.add("items", objectSchema(boxProps, "x1", "y1", "z1", "x2", "y2", "z2"));
-				props.add("highlight", hlArr);
+				props.add("highlight", highlightArraySchema());
 				return objectSchema(props, "x1", "y1", "z1", "x2", "y2", "z2");
 			}
 
@@ -166,65 +429,67 @@ final class PerceptionTools {
 
 			@Override
 			public ToolResult execute(JsonObject arguments, ToolContext context) {
-				int ax = requireInt(arguments, "x1");
-				int ay = requireInt(arguments, "y1");
-				int az = requireInt(arguments, "z1");
-				int bx = requireInt(arguments, "x2");
-				int by = requireInt(arguments, "y2");
-				int bz = requireInt(arguments, "z2");
-				Integer cutY = (arguments != null && arguments.has("cutY") && !arguments.get("cutY").isJsonNull())
-						? requireInt(arguments, "cutY")
-						: null;
+				int minX = Math.min(requireInt(arguments, "x1"), requireInt(arguments, "x2"));
+				int maxX = Math.max(requireInt(arguments, "x1"), requireInt(arguments, "x2"));
+				int minY = Math.min(requireInt(arguments, "y1"), requireInt(arguments, "y2"));
+				int maxY = Math.max(requireInt(arguments, "y1"), requireInt(arguments, "y2"));
+				int minZ = Math.min(requireInt(arguments, "z1"), requireInt(arguments, "z2"));
+				int maxZ = Math.max(requireInt(arguments, "z1"), requireInt(arguments, "z2"));
+				Integer cutY = optionalNullableInt(arguments, "cutY");
+				int requestedSkirt = optionalInt(arguments, "skirt", 0, 0, MAX_SKIRT);
 
-				int minX = Math.min(ax, bx);
-				int maxX = Math.max(ax, bx);
-				int minY = Math.min(ay, by);
-				int maxY = Math.max(ay, by);
-				int minZ = Math.min(az, bz);
-				int maxZ = Math.max(az, bz);
-				long volume = checkedBoxVolume(minX, minY, minZ, maxX, maxY, maxZ, MAX_RENDER_VOLUME);
+				// Validate base box first.
+				checkedBoxVolume(minX, minY, minZ, maxX, maxY, maxZ, MAX_RENDER_VOLUME);
 
 				RegionRenderer.RegionData data = GameThreadBridge.call(client -> {
 					Level level = client.level;
 					if (level == null) {
 						return null;
 					}
-					for (int cx = minX >> 4; cx <= (maxX >> 4); cx++) {
-						for (int cz = minZ >> 4; cz <= (maxZ >> 4); cz++) {
-							if (!level.hasChunk(cx, cz)) {
-								throw new IllegalArgumentException(
-										"Chunk (" + cx + ", " + cz + ") is not loaded; move closer or render a smaller box."
-								);
-							}
+					int worldMinY = level.getMinY();
+					int worldMaxY = level.getMaxY() - 1;
+					int effMinX = minX;
+					int effMaxX = maxX;
+					int effMinY = Math.max(worldMinY, Math.min(worldMaxY, minY));
+					int effMaxY = Math.max(worldMinY, Math.min(worldMaxY, maxY));
+					int effMinZ = minZ;
+					int effMaxZ = maxZ;
+
+					// Fit the largest skirt <= requestedSkirt within volume cap, level bounds, and loaded chunks.
+					for (int s = requestedSkirt; s >= 0; s--) {
+						long candMinXL = (long) minX - s;
+						long candMaxXL = (long) maxX + s;
+						long candMinZL = (long) minZ - s;
+						long candMaxZL = (long) maxZ + s;
+						if (candMinXL < Integer.MIN_VALUE || candMaxXL > Integer.MAX_VALUE
+								|| candMinZL < Integer.MIN_VALUE || candMaxZL > Integer.MAX_VALUE) {
+							continue;
+						}
+						int candMinX = (int) candMinXL;
+						int candMaxX = (int) candMaxXL;
+						int candMinZ = (int) candMinZL;
+						int candMaxZ = (int) candMaxZL;
+						int candMinY = Math.max(worldMinY, minY - Math.min(2, s));
+						int candMaxY = Math.max(worldMinY, Math.min(worldMaxY, maxY));
+						long sx = (long) candMaxX - candMinX + 1;
+						long sy = (long) candMaxY - candMinY + 1;
+						long sz = (long) candMaxZ - candMinZ + 1;
+						if (sx > 0 && sy > 0 && sz > 0 && sx * sy <= MAX_RENDER_VOLUME && sx * sy * sz <= MAX_RENDER_VOLUME
+								&& (s == 0 || hasLoadedChunks(level, candMinX, candMinZ, candMaxX, candMaxZ))) {
+							effMinX = candMinX;
+							effMaxX = candMaxX;
+							effMinY = candMinY;
+							effMaxY = candMaxY;
+							effMinZ = candMinZ;
+							effMaxZ = candMaxZ;
+							break;
 						}
 					}
 
-					Map<String, Integer> paletteMap = new LinkedHashMap<>();
-					List<String> palette = new ArrayList<>();
-					int[] voxels = new int[(int) volume];
-					BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
-					int idx = 0;
-					for (int y = minY; y <= maxY; y++) {
-						if (context.isCancelled()) {
-							throw new IllegalArgumentException("Render cancelled.");
-						}
-						for (int z = minZ; z <= maxZ; z++) {
-							for (int x = minX; x <= maxX; x++) {
-								cursor.set(x, y, z);
-								String sig = exactStateSignature(level.getBlockState(cursor));
-								Integer pIdx = paletteMap.get(sig);
-								if (pIdx == null) {
-									pIdx = palette.size();
-									paletteMap.put(sig, pIdx);
-									palette.add(sig);
-								}
-								voxels[idx++] = pIdx;
-							}
-						}
-					}
-					return new RegionRenderer.RegionData(
-							minX, minY, minZ, maxX, maxY, maxZ, palette.toArray(String[]::new), voxels
-					);
+					long volume = (long) (effMaxX - effMinX + 1)
+							* (effMaxY - effMinY + 1)
+							* (effMaxZ - effMinZ + 1);
+					return readRegionDataFromLevel(level, effMinX, effMinY, effMinZ, effMaxX, effMaxY, effMaxZ, volume, context);
 				});
 
 				if (data == null) {
@@ -232,30 +497,8 @@ final class PerceptionTools {
 				}
 
 				String preset = optionalString(arguments, "preset", "overview");
-				List<String> hideGlobs = new ArrayList<>();
-				if (arguments != null && arguments.has("hide") && arguments.get("hide").isJsonArray()) {
-					for (com.google.gson.JsonElement e : arguments.getAsJsonArray("hide")) {
-						if (e.isJsonPrimitive()) {
-							hideGlobs.add(e.getAsString());
-						}
-					}
-				}
-				List<RegionRenderer.HighlightBox> highlights = new ArrayList<>();
-				if (arguments != null && arguments.has("highlight") && arguments.get("highlight").isJsonArray()) {
-					for (com.google.gson.JsonElement e : arguments.getAsJsonArray("highlight")) {
-						if (e.isJsonObject()) {
-							JsonObject b = e.getAsJsonObject();
-							highlights.add(new RegionRenderer.HighlightBox(
-									Math.min(requireInt(b, "x1"), requireInt(b, "x2")),
-									Math.min(requireInt(b, "y1"), requireInt(b, "y2")),
-									Math.min(requireInt(b, "z1"), requireInt(b, "z2")),
-									Math.max(requireInt(b, "x1"), requireInt(b, "x2")),
-									Math.max(requireInt(b, "y1"), requireInt(b, "y2")),
-									Math.max(requireInt(b, "z1"), requireInt(b, "z2"))
-							));
-						}
-					}
-				}
+				List<String> hideGlobs = parseHideGlobs(arguments);
+				List<RegionRenderer.HighlightBox> highlights = parseHighlights(arguments);
 
 				try {
 					RegionRenderer.RenderOptions opts = new RegionRenderer.RenderOptions(cutY, preset, hideGlobs, highlights);
@@ -1189,6 +1432,155 @@ final class PerceptionTools {
 
 	private static String entityTypeId(Entity entity) {
 		return shortId(BuiltInRegistries.ENTITY_TYPE.getKey(entity.getType()).toString());
+	}
+
+	private static boolean hasLoadedChunks(Level level, int minX, int minZ, int maxX, int maxZ) {
+		for (int cx = minX >> 4; cx <= (maxX >> 4); cx++) {
+			for (int cz = minZ >> 4; cz <= (maxZ >> 4); cz++) {
+				if (!level.hasChunk(cx, cz)) {
+					return false;
+				}
+			}
+		}
+		return true;
+	}
+
+	private static void requireLoadedChunks(Level level, int minX, int minZ, int maxX, int maxZ) {
+		for (int cx = minX >> 4; cx <= (maxX >> 4); cx++) {
+			for (int cz = minZ >> 4; cz <= (maxZ >> 4); cz++) {
+				if (!level.hasChunk(cx, cz)) {
+					throw new IllegalArgumentException(
+							"Chunk (" + cx + ", " + cz + ") is not loaded; move closer or use a smaller box."
+					);
+				}
+			}
+		}
+	}
+
+	private static RegionRenderer.RegionData readRegionData(
+			int minX,
+			int minY,
+			int minZ,
+			int maxX,
+			int maxY,
+			int maxZ,
+			long volume,
+			ToolContext context
+	) {
+		return GameThreadBridge.call(client -> {
+			Level level = client.level;
+			if (level == null) {
+				return null;
+			}
+			return readRegionDataFromLevel(level, minX, minY, minZ, maxX, maxY, maxZ, volume, context);
+		});
+	}
+
+	private static RegionRenderer.RegionData readRegionDataFromLevel(
+			Level level,
+			int minX,
+			int minY,
+			int minZ,
+			int maxX,
+			int maxY,
+			int maxZ,
+			long volume,
+			ToolContext context
+	) {
+		requireLoadedChunks(level, minX, minZ, maxX, maxZ);
+
+		Map<String, Integer> paletteMap = new LinkedHashMap<>();
+		List<String> palette = new ArrayList<>();
+		int[] voxels = new int[(int) volume];
+		BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
+		int idx = 0;
+		for (int y = minY; y <= maxY; y++) {
+			if (context.isCancelled()) {
+				throw new IllegalArgumentException("Render cancelled.");
+			}
+			for (int z = minZ; z <= maxZ; z++) {
+				for (int x = minX; x <= maxX; x++) {
+					cursor.set(x, y, z);
+					String sig = exactStateSignature(level.getBlockState(cursor));
+					Integer pIdx = paletteMap.get(sig);
+					if (pIdx == null) {
+						pIdx = palette.size();
+						paletteMap.put(sig, pIdx);
+						palette.add(sig);
+					}
+					voxels[idx++] = pIdx;
+				}
+			}
+		}
+		return new RegionRenderer.RegionData(
+				minX, minY, minZ, maxX, maxY, maxZ, palette.toArray(String[]::new), voxels
+		);
+	}
+
+	private static JsonObject highlightArraySchema() {
+		JsonObject boxProps = new JsonObject();
+		boxProps.add("x1", property("integer", "Min X"));
+		boxProps.add("y1", property("integer", "Min Y"));
+		boxProps.add("z1", property("integer", "Min Z"));
+		boxProps.add("x2", property("integer", "Max X"));
+		boxProps.add("y2", property("integer", "Max Y"));
+		boxProps.add("z2", property("integer", "Max Z"));
+		JsonObject hlArr = new JsonObject();
+		hlArr.addProperty("type", "array");
+		hlArr.add("items", objectSchema(boxProps, "x1", "y1", "z1", "x2", "y2", "z2"));
+		return hlArr;
+	}
+
+	private static List<String> parseHideGlobs(JsonObject arguments) {
+		List<String> hideGlobs = new ArrayList<>();
+		if (arguments != null && arguments.has("hide") && arguments.get("hide").isJsonArray()) {
+			for (JsonElement e : arguments.getAsJsonArray("hide")) {
+				if (e.isJsonPrimitive()) {
+					hideGlobs.add(e.getAsString());
+				}
+			}
+		}
+		return hideGlobs;
+	}
+
+	private static List<RegionRenderer.HighlightBox> parseHighlights(JsonObject arguments) {
+		List<RegionRenderer.HighlightBox> highlights = new ArrayList<>();
+		if (arguments != null && arguments.has("highlight") && arguments.get("highlight").isJsonArray()) {
+			for (JsonElement e : arguments.getAsJsonArray("highlight")) {
+				if (e.isJsonObject()) {
+					JsonObject b = e.getAsJsonObject();
+					highlights.add(new RegionRenderer.HighlightBox(
+							Math.min(requireInt(b, "x1"), requireInt(b, "x2")),
+							Math.min(requireInt(b, "y1"), requireInt(b, "y2")),
+							Math.min(requireInt(b, "z1"), requireInt(b, "z2")),
+							Math.max(requireInt(b, "x1"), requireInt(b, "x2")),
+							Math.max(requireInt(b, "y1"), requireInt(b, "y2")),
+							Math.max(requireInt(b, "z1"), requireInt(b, "z2"))
+					));
+				}
+			}
+		}
+		return highlights;
+	}
+
+	private static Integer optionalNullableInt(JsonObject arguments, String field) {
+		return (arguments != null && arguments.has(field) && !arguments.get(field).isJsonNull())
+				? requireInt(arguments, field)
+				: null;
+	}
+
+	private static double optionalDouble(
+			JsonObject arguments,
+			String field,
+			double defaultValue,
+			double min,
+			double max
+	) {
+		if (arguments == null || !arguments.has(field) || arguments.get(field).isJsonNull()) {
+			return defaultValue;
+		}
+		double value = requireFiniteDouble(arguments, field);
+		return Math.max(min, Math.min(max, value));
 	}
 
 	private record EncodedScreenshot(int width, int height, int rawByteCount, String base64) {}
