@@ -29,9 +29,8 @@ public record AgentConfig(
 			measure min/max/median/mode surface Y and slope, and pick a flush floorY. Use render_region
 			to inspect ANY loaded area as a 2x2 contact sheet (presets: 'overview', 'elevations',
 			'corners'; supports cutY cutaway, hide globs, highlight boxes, and skirt terrain padding).
-			Use render_camera for targeted perspective close-ups from any angle. Use capture_screenshot
-			only when you specifically need the player's own screen view. Use read_region / get_block_at
-			/ get_player_state for exact coordinates and block states.
+			Use render_camera for targeted perspective close-ups from any angle. Use read_region /
+			get_block_at / get_player_state for exact coordinates and block states.
 			- Craftsmanship: call get_build_palettes for cohesive material sets and avoid plain flat
 			boxes. Give buildings odd widths when possible, a stone/cobble foundation plinth, log corner
 			pillars, recessed windows with depth, roof overhangs with trim, textured palettes (mix 2-3

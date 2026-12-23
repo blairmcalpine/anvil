@@ -24,13 +24,13 @@ class SessionSnapshotStoreTest {
 	void roundTripsHistoryPreservingThoughtSignatureAndStrippingImages() throws IOException {
 		JsonObject args = new JsonObject();
 		args.addProperty("radius", 4);
-		ContentBlock.ToolCall call = new ContentBlock.ToolCall("c1", "capture_screenshot", args, "sig_persist_99");
+		ContentBlock.ToolCall call = new ContentBlock.ToolCall("c1", "render_region", args, "sig_persist_99");
 		ContentBlock.Image shot = new ContentBlock.Image("image/jpeg", "YWJjZGVm");
 
 		List<Message> original = List.of(
 				Message.user("Check my cabin"),
 				Message.assistant(List.of(call)),
-				Message.toolResult("c1", "capture_screenshot", "ok", false, List.of(shot))
+				Message.toolResult("c1", "render_region", "ok", false, List.of(shot))
 		);
 
 		Path file = tempDir.resolve("sessions/latest-session.json");

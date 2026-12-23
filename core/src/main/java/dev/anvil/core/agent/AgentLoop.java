@@ -41,7 +41,7 @@ import java.util.function.Supplier;
  */
 public final class AgentLoop {
 
-	private static final Set<String> POLLING_TOOLS = Set.of("get_recent_chat", "capture_screenshot");
+	private static final Set<String> POLLING_TOOLS = Set.of("get_recent_chat");
 
 	private final LlmProvider provider;
 	private final ToolRegistry tools;

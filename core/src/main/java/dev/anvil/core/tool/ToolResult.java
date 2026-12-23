@@ -7,7 +7,7 @@ import java.util.List;
 /**
  * Structured output returned by a tool.
  * Includes deterministic truncation so large world scans never blow up the LLM context window,
- * and optional multimodal {@link ContentBlock.Image} attachments (e.g. screenshots).
+ * and optional multimodal {@link ContentBlock.Image} attachments (e.g. renders).
  */
 public record ToolResult(String text, boolean isError, boolean truncated, List<ContentBlock.Image> images) {
 

@@ -230,13 +230,13 @@ class ResilientSessionTest {
 		ContentBlock.Image img1 = new ContentBlock.Image("image/jpeg", "img1");
 		ContentBlock.Image img2 = new ContentBlock.Image("image/jpeg", "img2");
 		ContentBlock.Image img3 = new ContentBlock.Image("image/jpeg", "img3");
-		ContentBlock.ToolCall call = new ContentBlock.ToolCall("c1", "capture_screenshot", new JsonObject(), "sig_xyz");
+		ContentBlock.ToolCall call = new ContentBlock.ToolCall("c1", "render_region", new JsonObject(), "sig_xyz");
 
 		List<Message> history = List.of(
 				Message.assistant(List.of(call)),
-				Message.toolResult("c1", "capture_screenshot", "s1", false, List.of(img1)),
-				Message.toolResult("c2", "capture_screenshot", "s2", false, List.of(img2)),
-				Message.toolResult("c3", "capture_screenshot", "s3", false, List.of(img3))
+				Message.toolResult("c1", "render_region", "s1", false, List.of(img1)),
+				Message.toolResult("c2", "render_region", "s2", false, List.of(img2)),
+				Message.toolResult("c3", "render_region", "s3", false, List.of(img3))
 		);
 
 		List<Message> pruned = ContextManager.pruneImages(history, 2);

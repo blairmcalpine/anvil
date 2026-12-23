@@ -20,7 +20,7 @@ import static dev.anvil.mod.tools.ToolSupport.stripLeadingSlash;
  * Default Minecraft toolset operating alongside the player (never hijacking camera,
  * hotbar, or movement):
  * <ul>
- *   <li>{@link PerceptionTools} — live screenshots, lossless {@code read_region}, and state inspection</li>
+ *   <li>{@link PerceptionTools} — off-screen renders, lossless {@code read_region}, and state inspection</li>
  *   <li>{@link WorldEditTools} — {@code get_recent_chat}, batched {@code run_commands}, and bulk {@code write_region}</li>
  *   <li>Single {@code send_chat} and {@code run_command} utilities</li>
  * </ul>

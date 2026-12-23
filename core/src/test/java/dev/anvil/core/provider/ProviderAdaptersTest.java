@@ -112,8 +112,8 @@ class ProviderAdaptersTest {
 		ContentBlock.Image shot = new ContentBlock.Image("image/jpeg", "YWJj");
 		List<Message> messages = List.of(
 				Message.user("What do you see?"),
-				Message.assistant(List.of(new ContentBlock.ToolCall("c1", "capture_screenshot", new JsonObject()))),
-				Message.toolResult("c1", "capture_screenshot", "Captured 1024x576", false, List.of(shot))
+				Message.assistant(List.of(new ContentBlock.ToolCall("c1", "render_region", new JsonObject()))),
+				Message.toolResult("c1", "render_region", "Rendered 1024x576", false, List.of(shot))
 		);
 		LlmRequest req = new LlmRequest("Be helpful", messages, List.of(), 512);
 
@@ -147,7 +147,7 @@ class ProviderAdaptersTest {
 					"finishReason": "STOP",
 					"content": {
 					"parts": [{
-						"functionCall": { "name": "capture_screenshot", "args": {} },
+						"functionCall": { "name": "render_region", "args": {} },
 						"thoughtSignature": "sig_abc123"
 					}]
 					}
@@ -180,10 +180,10 @@ class ProviderAdaptersTest {
 		List<Message> parallelWithImage = List.of(
 				Message.user("Look and check"),
 				Message.assistant(List.of(
-						new ContentBlock.ToolCall("c1", "capture_screenshot", new JsonObject()),
+						new ContentBlock.ToolCall("c1", "render_region", new JsonObject()),
 						new ContentBlock.ToolCall("c2", "get_player_state", new JsonObject())
 				)),
-				Message.toolResult("c1", "capture_screenshot", "ok", false, List.of(shot)),
+				Message.toolResult("c1", "render_region", "ok", false, List.of(shot)),
 				Message.toolResult("c2", "get_player_state", "hp=20", false)
 		);
 		JsonObject emptySchema = new JsonObject();
