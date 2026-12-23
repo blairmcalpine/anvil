@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.2](https://github.com/blairmcalpine/anvil/compare/v0.5.1...v0.5.2) (2026-12-23)
+
+
+### Bug Fixes
+
+* use AtlasIds.BLOCKS in RenderPearl renderer and remove software fallback ([#33](https://github.com/blairmcalpine/anvil/issues/33)) ([15f1530](https://github.com/blairmcalpine/anvil/commit/15f1530bc74132557b43d3dfb439f51278950afc))
+
 ## [0.5.1](https://github.com/blairmcalpine/anvil/compare/v0.5.0...v0.5.1) (2026-12-23)
 
 
