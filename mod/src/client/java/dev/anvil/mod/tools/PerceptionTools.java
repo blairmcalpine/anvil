@@ -455,18 +455,27 @@ final class PerceptionTools {
 					int effMinZ = minZ;
 					int effMaxZ = maxZ;
 
-					// Fit the largest skirt <= requestedSkirt within the volume cap and level bounds.
+					// Fit the largest skirt <= requestedSkirt within volume cap, level bounds, and loaded chunks.
 					for (int s = requestedSkirt; s >= 0; s--) {
-						int candMinX = minX - s;
-						int candMaxX = maxX + s;
-						int candMinZ = minZ - s;
-						int candMaxZ = maxZ + s;
+						long candMinXL = (long) minX - s;
+						long candMaxXL = (long) maxX + s;
+						long candMinZL = (long) minZ - s;
+						long candMaxZL = (long) maxZ + s;
+						if (candMinXL < Integer.MIN_VALUE || candMaxXL > Integer.MAX_VALUE
+								|| candMinZL < Integer.MIN_VALUE || candMaxZL > Integer.MAX_VALUE) {
+							continue;
+						}
+						int candMinX = (int) candMinXL;
+						int candMaxX = (int) candMaxXL;
+						int candMinZ = (int) candMinZL;
+						int candMaxZ = (int) candMaxZL;
 						int candMinY = Math.max(worldMinY, minY - Math.min(2, s));
 						int candMaxY = Math.max(worldMinY, Math.min(worldMaxY, maxY));
 						long sx = (long) candMaxX - candMinX + 1;
 						long sy = (long) candMaxY - candMinY + 1;
 						long sz = (long) candMaxZ - candMinZ + 1;
-						if (sx > 0 && sy > 0 && sz > 0 && sx * sy <= MAX_RENDER_VOLUME && sx * sy * sz <= MAX_RENDER_VOLUME) {
+						if (sx > 0 && sy > 0 && sz > 0 && sx * sy <= MAX_RENDER_VOLUME && sx * sy * sz <= MAX_RENDER_VOLUME
+								&& (s == 0 || hasLoadedChunks(level, candMinX, candMinZ, candMaxX, candMaxZ))) {
 							effMinX = candMinX;
 							effMaxX = candMaxX;
 							effMinY = candMinY;
@@ -1423,6 +1432,17 @@ final class PerceptionTools {
 
 	private static String entityTypeId(Entity entity) {
 		return shortId(BuiltInRegistries.ENTITY_TYPE.getKey(entity.getType()).toString());
+	}
+
+	private static boolean hasLoadedChunks(Level level, int minX, int minZ, int maxX, int maxZ) {
+		for (int cx = minX >> 4; cx <= (maxX >> 4); cx++) {
+			for (int cz = minZ >> 4; cz <= (maxZ >> 4); cz++) {
+				if (!level.hasChunk(cx, cz)) {
+					return false;
+				}
+			}
+		}
+		return true;
 	}
 
 	private static void requireLoadedChunks(Level level, int minX, int minZ, int maxX, int maxZ) {

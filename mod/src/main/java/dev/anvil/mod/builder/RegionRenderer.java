@@ -974,13 +974,25 @@ public final class RegionRenderer {
 				double[] p2 = pts[edge[1]];
 				double zA = (p1[0] - b.cx) * b.fx + (p1[1] - b.cy) * b.fy + (p1[2] - b.cz) * b.fz;
 				double zB = (p2[0] - b.cx) * b.fx + (p2[1] - b.cy) * b.fy + (p2[2] - b.cz) * b.fz;
-				if (zA <= NEAR_PLANE || zB <= NEAR_PLANE) {
+				if (zA <= NEAR_PLANE && zB <= NEAR_PLANE) {
 					continue;
 				}
 				double xA = (p1[0] - b.cx) * b.rx + (p1[1] - b.cy) * b.ry + (p1[2] - b.cz) * b.rz;
 				double yA = (p1[0] - b.cx) * b.ux + (p1[1] - b.cy) * b.uy + (p1[2] - b.cz) * b.uz;
 				double xB = (p2[0] - b.cx) * b.rx + (p2[1] - b.cy) * b.ry + (p2[2] - b.cz) * b.rz;
 				double yB = (p2[0] - b.cx) * b.ux + (p2[1] - b.cy) * b.uy + (p2[2] - b.cz) * b.uz;
+				// Clip edge against the camera near plane so close-up highlights don't vanish.
+				if (zA <= NEAR_PLANE) {
+					double t = (NEAR_PLANE - zA) / (zB - zA);
+					xA += t * (xB - xA);
+					yA += t * (yB - yA);
+					zA = NEAR_PLANE;
+				} else if (zB <= NEAR_PLANE) {
+					double t = (NEAR_PLANE - zB) / (zA - zB);
+					xB += t * (xA - xB);
+					yB += t * (yA - yB);
+					zB = NEAR_PLANE;
+				}
 				g.drawLine(
 						r(b.halfW + (xA / zA) * b.focal),
 						r(b.halfH - (yA / zA) * b.focal),
