@@ -24,6 +24,7 @@ import net.minecraft.client.renderer.RenderPassLayouts;
 import net.minecraft.client.renderer.pipeline.RenderPipelines;
 import net.minecraft.client.renderer.pipeline.variant.BlockRenderPipelineVariant;
 import net.minecraft.client.renderer.texture.TextureAtlas;
+import net.minecraft.data.AtlasIds;
 
 import org.joml.Matrix4f;
 import org.joml.Vector3f;
@@ -394,7 +395,7 @@ public final class RegionGpuRenderer {
 
 		uploadZeroFog(encoder, fogUbo);
 
-		TextureAtlas blockAtlas = client.getAtlasManager().getAtlasOrThrow(TextureAtlas.LOCATION_BLOCKS);
+		TextureAtlas blockAtlas = client.getAtlasManager().getAtlasOrThrow(AtlasIds.BLOCKS);
 		GpuTextureView atlasView = blockAtlas.getTexture().textureView();
 		GpuSampler atlasSampler = blockAtlas.getTexture().sampler();
 		GpuTextureView lightmapView = mesh.inspectionLighting() ? whiteLightmapView : client.gameRenderer.lightmap();

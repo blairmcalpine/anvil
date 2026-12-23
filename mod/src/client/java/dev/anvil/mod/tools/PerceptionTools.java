@@ -55,11 +55,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.Set;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
-import java.util.logging.Logger;
 
 import javax.imageio.IIOImage;
 import javax.imageio.ImageIO;
@@ -87,9 +84,6 @@ import static dev.anvil.mod.tools.ToolSupport.shortId;
  * </ul>
  */
 final class PerceptionTools {
-
-	private static final Logger LOG = Logger.getLogger(PerceptionTools.class.getName());
-	private static final Set<String> WARNED_GPU_FALLBACKS = ConcurrentHashMap.newKeySet();
 
 	private static final int MIN_SCAN_RADIUS = 1;
 	private static final int MAX_SCAN_RADIUS = 6;
@@ -357,62 +351,54 @@ final class PerceptionTools {
 
 				List<String> hideGlobs = parseHideGlobs(arguments);
 				List<RegionRenderer.HighlightBox> highlights = parseHighlights(arguments);
-				try {
-					RegionRenderer.CameraOptions camOpts = new RegionRenderer.CameraOptions(
-							camX, camY, camZ,
-							lookX, lookY, lookZ,
-							fov, width, height,
-							cutY, hideGlobs, highlights
-					);
-					RegionRenderer.RenderedImage rendered = null;
-					String rendererKind = "software";
-					if (captured.snapshot != null) {
-						try {
-							rendered = RegionGpuRenderer.renderCameraView(
-									Minecraft.getInstance(),
-									captured.snapshot,
-									camOpts,
-									lighting
-							);
-							rendererKind = "gpu";
-						} catch (InterruptedException e) {
-							Thread.currentThread().interrupt();
-							return ToolResult.error("Render interrupted.");
-						} catch (Throwable t) {
-							logGpuFallback(t);
-						}
-					}
-					if (rendered == null) {
-						rendered = RegionRenderer.renderCameraView(captured.requireData(), camOpts);
-					}
-					JsonObject meta = new JsonObject();
-					meta.addProperty("renderer", rendererKind);
-					JsonArray camPos = new JsonArray();
-					camPos.add(round2(camX));
-					camPos.add(round2(camY));
-					camPos.add(round2(camZ));
-					meta.add("camPos", camPos);
-					JsonArray lookAt = new JsonArray();
-					lookAt.add(round2(lookX));
-					lookAt.add(round2(lookY));
-					lookAt.add(round2(lookZ));
-					meta.add("lookAt", lookAt);
-					meta.addProperty("fov", round2(camOpts.fovDeg()));
-					meta.addProperty("width", rendered.width());
-					meta.addProperty("height", rendered.height());
-					JsonObject bounds = new JsonObject();
-					bounds.addProperty("min", minX + "," + minY + "," + minZ);
-					bounds.addProperty("max", maxX + "," + maxY + "," + maxZ);
-					meta.add("bounds", bounds);
-					meta.addProperty("nonAirBlocks", rendered.nonAirBlocks());
-					meta.addProperty("bytes", rendered.rawByteCount());
-					return ToolResult.okWithImages(
-							"Rendered camera view: " + meta,
-							List.of(new ContentBlock.Image("image/jpeg", rendered.base64()))
-					);
-				} catch (IOException e) {
-					return ToolResult.error("Failed to render camera view: " + e.getMessage());
+				RegionRenderer.CameraOptions camOpts = new RegionRenderer.CameraOptions(
+						camX, camY, camZ,
+						lookX, lookY, lookZ,
+						fov, width, height,
+						cutY, hideGlobs, highlights
+				);
+				if (captured.snapshot == null) {
+					return ToolResult.error("RenderPearl GPU renderer requires a client level snapshot.");
 				}
+				RegionRenderer.RenderedImage rendered;
+				try {
+					rendered = RegionGpuRenderer.renderCameraView(
+							Minecraft.getInstance(),
+							captured.snapshot,
+							camOpts,
+							lighting
+					);
+				} catch (InterruptedException e) {
+					Thread.currentThread().interrupt();
+					return ToolResult.error("Render interrupted.");
+				} catch (Throwable t) {
+					return ToolResult.error("RenderPearl GPU renderer failed: " + t.getMessage());
+				}
+				JsonObject meta = new JsonObject();
+				meta.addProperty("renderer", "gpu");
+				JsonArray camPos = new JsonArray();
+				camPos.add(round2(camX));
+				camPos.add(round2(camY));
+				camPos.add(round2(camZ));
+				meta.add("camPos", camPos);
+				JsonArray lookAt = new JsonArray();
+				lookAt.add(round2(lookX));
+				lookAt.add(round2(lookY));
+				lookAt.add(round2(lookZ));
+				meta.add("lookAt", lookAt);
+				meta.addProperty("fov", round2(camOpts.fovDeg()));
+				meta.addProperty("width", rendered.width());
+				meta.addProperty("height", rendered.height());
+				JsonObject bounds = new JsonObject();
+				bounds.addProperty("min", minX + "," + minY + "," + minZ);
+				bounds.addProperty("max", maxX + "," + maxY + "," + maxZ);
+				meta.add("bounds", bounds);
+				meta.addProperty("nonAirBlocks", rendered.nonAirBlocks());
+				meta.addProperty("bytes", rendered.rawByteCount());
+				return ToolResult.okWithImages(
+						"Rendered camera view: " + meta,
+						List.of(new ContentBlock.Image("image/jpeg", rendered.base64()))
+				);
 			}
 		};
 	}
@@ -547,47 +533,39 @@ final class PerceptionTools {
 				List<String> hideGlobs = parseHideGlobs(arguments);
 				List<RegionRenderer.HighlightBox> highlights = parseHighlights(arguments);
 
-				try {
-					RegionRenderer.RenderOptions opts = new RegionRenderer.RenderOptions(cutY, preset, hideGlobs, highlights);
-					RegionRenderer.RenderedSheet sheet = null;
-					String rendererKind = "software";
-					if (captured.snapshot != null) {
-						try {
-							sheet = RegionGpuRenderer.renderContactSheet(
-									Minecraft.getInstance(),
-									captured.snapshot,
-									opts,
-									lighting
-							);
-							rendererKind = "gpu";
-						} catch (InterruptedException e) {
-							Thread.currentThread().interrupt();
-							return ToolResult.error("Render interrupted.");
-						} catch (Throwable t) {
-							logGpuFallback(t);
-						}
-					}
-					if (sheet == null) {
-						sheet = RegionRenderer.renderContactSheet(captured.requireData(), opts);
-					}
-					JsonObject meta = new JsonObject();
-					meta.addProperty("renderer", rendererKind);
-					meta.addProperty("dimensions", sheet.sizeX() + "x" + sheet.sizeY() + "x" + sheet.sizeZ());
-					meta.addProperty("preset", preset);
-					meta.addProperty("nonAirBlocks", sheet.nonAirBlocks());
-					meta.addProperty("bytes", sheet.rawByteCount());
-					JsonObject top = new JsonObject();
-					for (Map.Entry<String, Integer> entry : sheet.topMaterials()) {
-						top.addProperty(entry.getKey(), entry.getValue());
-					}
-					meta.add("topMaterials", top);
-					return ToolResult.okWithImages(
-							"Rendered 2x2 contact sheet (" + preset + "): " + meta,
-							List.of(new ContentBlock.Image("image/jpeg", sheet.base64()))
-					);
-				} catch (IOException e) {
-					return ToolResult.error("Failed to render region: " + e.getMessage());
+				RegionRenderer.RenderOptions opts = new RegionRenderer.RenderOptions(cutY, preset, hideGlobs, highlights);
+				if (captured.snapshot == null) {
+					return ToolResult.error("RenderPearl GPU renderer requires a client level snapshot.");
 				}
+				RegionRenderer.RenderedSheet sheet;
+				try {
+					sheet = RegionGpuRenderer.renderContactSheet(
+							Minecraft.getInstance(),
+							captured.snapshot,
+							opts,
+							lighting
+					);
+				} catch (InterruptedException e) {
+					Thread.currentThread().interrupt();
+					return ToolResult.error("Render interrupted.");
+				} catch (Throwable t) {
+					return ToolResult.error("RenderPearl GPU renderer failed: " + t.getMessage());
+				}
+				JsonObject meta = new JsonObject();
+				meta.addProperty("renderer", "gpu");
+				meta.addProperty("dimensions", sheet.sizeX() + "x" + sheet.sizeY() + "x" + sheet.sizeZ());
+				meta.addProperty("preset", preset);
+				meta.addProperty("nonAirBlocks", sheet.nonAirBlocks());
+				meta.addProperty("bytes", sheet.rawByteCount());
+				JsonObject top = new JsonObject();
+				for (Map.Entry<String, Integer> entry : sheet.topMaterials()) {
+					top.addProperty(entry.getKey(), entry.getValue());
+				}
+				meta.add("topMaterials", top);
+				return ToolResult.okWithImages(
+						"Rendered 2x2 contact sheet (" + preset + "): " + meta,
+						List.of(new ContentBlock.Image("image/jpeg", sheet.base64()))
+				);
 			}
 		};
 	}
@@ -1555,16 +1533,6 @@ final class PerceptionTools {
 					null
 			);
 		});
-	}
-
-	private static void logGpuFallback(Throwable t) {
-		if (WARNED_GPU_FALLBACKS.add(t.getClass().getName())) {
-			LOG.log(
-					java.util.logging.Level.WARNING,
-					"RenderPearl offscreen renderer unavailable; falling back to software RegionRenderer: " + t.getMessage(),
-					t
-			);
-		}
 	}
 
 	private static RegionRenderer.RegionData readRegionDataFromLevel(
