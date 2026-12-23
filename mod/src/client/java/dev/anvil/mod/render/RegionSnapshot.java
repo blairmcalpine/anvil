@@ -1,13 +1,21 @@
 package dev.anvil.mod.render;
 
+import dev.anvil.mod.builder.RegionRenderer;
+
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.renderer.BiomeColors;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.world.level.CardinalLighting;
 import net.minecraft.world.level.ColorResolver;
 import net.minecraft.world.level.LightLayer;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
+
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
 
 /**
  * Immutable game-thread snapshot of a world region plus a 1-block border so neighbor culling,
@@ -268,6 +276,50 @@ public final class RegionSnapshot {
 			return waterTints[col];
 		}
 		return 0xFFFFFF;
+	}
+
+	/**
+	 * Converts the core {@code [minX..maxX, minY..maxY, minZ..maxZ]} region into a paletted
+	 * {@link RegionRenderer.RegionData} for lazy software-renderer fallback.
+	 */
+	public RegionRenderer.RegionData toRegionData() {
+		Map<String, Integer> paletteMap = new LinkedHashMap<>();
+		List<String> palette = new ArrayList<>();
+		int[] voxels = new int[sizeX() * sizeY() * sizeZ()];
+		int idx = 0;
+		for (int y = minY; y <= maxY; y++) {
+			for (int z = minZ; z <= maxZ; z++) {
+				for (int x = minX; x <= maxX; x++) {
+					String sig = exactStateSignature(rawBlockState(x, y, z));
+					Integer pIdx = paletteMap.get(sig);
+					if (pIdx == null) {
+						pIdx = palette.size();
+						paletteMap.put(sig, pIdx);
+						palette.add(sig);
+					}
+					voxels[idx++] = pIdx;
+				}
+			}
+		}
+		return new RegionRenderer.RegionData(
+				minX, minY, minZ, maxX, maxY, maxZ, palette.toArray(String[]::new), voxels
+		);
+	}
+
+	private static String exactStateSignature(BlockState state) {
+		String fullId = BuiltInRegistries.BLOCK.getKey(state.getBlock()).toString();
+		String id = fullId.startsWith("minecraft:") ? fullId.substring("minecraft:".length()) : fullId;
+		StringBuilder sb = new StringBuilder(id);
+		boolean[] first = {true};
+		state.getValues().forEach(entry -> {
+			sb.append(first[0] ? '[' : ',');
+			first[0] = false;
+			sb.append(entry.property().getName()).append('=').append(entry.valueName());
+		});
+		if (!first[0]) {
+			sb.append(']');
+		}
+		return sb.toString();
 	}
 
 	private int voxelIndex(int wx, int wy, int wz) {

@@ -657,7 +657,11 @@ public final class RegionGpuRenderer {
 		Stroke prev = g.getStroke();
 		g.setStroke(new BasicStroke(2.0f));
 		g.setColor(HIGHLIGHT_COLOR);
-		Vector4f p = new Vector4f();
+		final float nearW = 1e-4f;
+		Vector4f[] clip = new Vector4f[8];
+		for (int i = 0; i < 8; i++) {
+			clip[i] = new Vector4f();
+		}
 		for (RegionRenderer.HighlightBox hb : highlights) {
 			float x0 = hb.minX() - originX;
 			float y0 = hb.minY() - originY;
@@ -669,24 +673,39 @@ public final class RegionGpuRenderer {
 				{x0, y0, z0}, {x1, y0, z0}, {x1, y0, z1}, {x0, y0, z1},
 				{x0, y1, z0}, {x1, y1, z0}, {x1, y1, z1}, {x0, y1, z1}
 			};
-			int[] sx = new int[8];
-			int[] sy = new int[8];
-			boolean[] ok = new boolean[8];
 			for (int i = 0; i < 8; i++) {
-				mvp.transform(p.set(pts[i][0], pts[i][1], pts[i][2], 1.0f));
-				if (p.w <= 1e-4f) {
-					continue;
-				}
-				float ndcX = p.x / p.w;
-				float ndcY = p.y / p.w;
-				sx[i] = Math.round((ndcX * 0.5f + 0.5f) * width);
-				sy[i] = Math.round((1.0f - (ndcY * 0.5f + 0.5f)) * height);
-				ok[i] = true;
+				mvp.transform(clip[i].set(pts[i][0], pts[i][1], pts[i][2], 1.0f));
 			}
 			for (int[] edge : BOX_EDGES) {
-				if (ok[edge[0]] && ok[edge[1]]) {
-					g.drawLine(sx[edge[0]], sy[edge[0]], sx[edge[1]], sy[edge[1]]);
+				Vector4f a = clip[edge[0]];
+				Vector4f b = clip[edge[1]];
+				boolean aBehind = a.w <= nearW;
+				boolean bBehind = b.w <= nearW;
+				if (aBehind && bBehind) {
+					continue;
 				}
+				float ax = a.x;
+				float ay = a.y;
+				float aw = a.w;
+				float bx = b.x;
+				float by = b.y;
+				float bw = b.w;
+				if (aBehind) {
+					float t = (nearW - aw) / (bw - aw);
+					ax += t * (bx - ax);
+					ay += t * (by - ay);
+					aw = nearW;
+				} else if (bBehind) {
+					float t = (nearW - bw) / (aw - bw);
+					bx += t * (ax - bx);
+					by += t * (ay - by);
+					bw = nearW;
+				}
+				int xA = Math.round(((ax / aw) * 0.5f + 0.5f) * width);
+				int yA = Math.round((1.0f - ((ay / aw) * 0.5f + 0.5f)) * height);
+				int xB = Math.round(((bx / bw) * 0.5f + 0.5f) * width);
+				int yB = Math.round((1.0f - ((by / bw) * 0.5f + 0.5f)) * height);
+				g.drawLine(xA, yA, xB, yB);
 			}
 		}
 		g.setStroke(prev);

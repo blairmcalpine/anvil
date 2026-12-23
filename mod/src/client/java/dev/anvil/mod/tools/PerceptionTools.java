@@ -383,7 +383,7 @@ final class PerceptionTools {
 						}
 					}
 					if (rendered == null) {
-						rendered = RegionRenderer.renderCameraView(captured.data, camOpts);
+						rendered = RegionRenderer.renderCameraView(captured.requireData(), camOpts);
 					}
 					JsonObject meta = new JsonObject();
 					meta.addProperty("renderer", rendererKind);
@@ -522,11 +522,20 @@ final class PerceptionTools {
 					long volume = (long) (effMaxX - effMinX + 1)
 							* (effMaxY - effMinY + 1)
 							* (effMaxZ - effMinZ + 1);
-					RegionRenderer.RegionData data = readRegionDataFromLevel(level, effMinX, effMinY, effMinZ, effMaxX, effMaxY, effMaxZ, volume, context);
-					RegionSnapshot snapshot = (level instanceof ClientLevel clientLevel)
-							? RegionSnapshot.capture(clientLevel, effMinX, effMinY, effMinZ, effMaxX, effMaxY, effMaxZ)
-							: null;
-					return new CapturedRegion(data, snapshot);
+					requireLoadedChunks(level, effMinX, effMinZ, effMaxX, effMaxZ);
+					if (context.isCancelled()) {
+						throw new IllegalArgumentException("Render cancelled.");
+					}
+					if (level instanceof ClientLevel clientLevel) {
+						return new CapturedRegion(
+								null,
+								RegionSnapshot.capture(clientLevel, effMinX, effMinY, effMinZ, effMaxX, effMaxY, effMaxZ)
+						);
+					}
+					return new CapturedRegion(
+							readRegionDataFromLevel(level, effMinX, effMinY, effMinZ, effMaxX, effMaxY, effMaxZ, volume, context),
+							null
+					);
 				});
 
 				if (captured == null) {
@@ -559,7 +568,7 @@ final class PerceptionTools {
 						}
 					}
 					if (sheet == null) {
-						sheet = RegionRenderer.renderContactSheet(captured.data, opts);
+						sheet = RegionRenderer.renderContactSheet(captured.requireData(), opts);
 					}
 					JsonObject meta = new JsonObject();
 					meta.addProperty("renderer", rendererKind);
@@ -1531,11 +1540,20 @@ final class PerceptionTools {
 			if (level == null) {
 				return null;
 			}
-			RegionRenderer.RegionData data = readRegionDataFromLevel(level, minX, minY, minZ, maxX, maxY, maxZ, volume, context);
-			RegionSnapshot snapshot = (level instanceof ClientLevel clientLevel)
-					? RegionSnapshot.capture(clientLevel, minX, minY, minZ, maxX, maxY, maxZ)
-					: null;
-			return new CapturedRegion(data, snapshot);
+			requireLoadedChunks(level, minX, minZ, maxX, maxZ);
+			if (context.isCancelled()) {
+				throw new IllegalArgumentException("Render cancelled.");
+			}
+			if (level instanceof ClientLevel clientLevel) {
+				return new CapturedRegion(
+						null,
+						RegionSnapshot.capture(clientLevel, minX, minY, minZ, maxX, maxY, maxZ)
+				);
+			}
+			return new CapturedRegion(
+					readRegionDataFromLevel(level, minX, minY, minZ, maxX, maxY, maxZ, volume, context),
+					null
+			);
 		});
 	}
 
@@ -1656,7 +1674,11 @@ final class PerceptionTools {
 		return Math.max(min, Math.min(max, value));
 	}
 
-	private record CapturedRegion(RegionRenderer.RegionData data, RegionSnapshot snapshot) {}
+	private record CapturedRegion(RegionRenderer.RegionData data, RegionSnapshot snapshot) {
+		RegionRenderer.RegionData requireData() {
+			return data != null ? data : snapshot.toRegionData();
+		}
+	}
 
 	private record EncodedScreenshot(int width, int height, int rawByteCount, String base64) {}
 
