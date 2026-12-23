@@ -27,7 +27,7 @@ class RegionRendererTest {
 		}
 
 		RegionRenderer.RegionData data = new RegionRenderer.RegionData(0, 64, 0, 3, 66, 3, palette, voxels);
-		RegionRenderer.RenderedSheet full = RegionRenderer.renderContactSheet(data, null);
+		RegionRenderer.RenderedSheet full = RegionRenderer.renderContactSheet(data, (Integer) null);
 		assertEquals(960, full.width());
 		assertEquals(720, full.height());
 		assertEquals(44, full.nonAirBlocks());
@@ -46,11 +46,11 @@ class RegionRendererTest {
 	void rendersDistinctSilhouettesForDifferentStairFacings() throws IOException {
 		RegionRenderer.RenderedSheet north = RegionRenderer.renderContactSheet(
 				new RegionRenderer.RegionData(0, 64, 0, 0, 64, 0, new String[]{"oak_stairs[facing=north,half=bottom]"}, new int[]{0}),
-				null
+				(Integer) null
 		);
 		RegionRenderer.RenderedSheet south = RegionRenderer.renderContactSheet(
 				new RegionRenderer.RegionData(0, 64, 0, 0, 64, 0, new String[]{"oak_stairs[facing=south,half=bottom]"}, new int[]{0}),
-				null
+				(Integer) null
 		);
 		assertNotEquals(north.base64(), south.base64());
 	}
