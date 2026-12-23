@@ -1,13 +1,16 @@
 package dev.anvil.mod.builder;
 
+import java.awt.BasicStroke;
 import java.awt.Color;
 import java.awt.Font;
 import java.awt.Graphics2D;
 import java.awt.Polygon;
 import java.awt.RenderingHints;
+import java.awt.Stroke;
 import java.awt.image.BufferedImage;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
@@ -121,6 +124,172 @@ public final class RegionRenderer {
 				jpegBytes.length,
 				Base64.getEncoder().encodeToString(jpegBytes),
 				topMaterials
+		);
+	}
+
+	/**
+	 * Renders a perspective free-camera view of the region from {@code camera.cx/cy/cz} looking at
+	 * {@code camera.tx/ty/tz}. Exposed faces are shaded, back-face culled, and depth-sorted
+	 * back-to-front with optional cutaway {@code cutY}, {@code hideGlobs}, and wireframe highlights.
+	 */
+	public static RenderedImage renderCameraView(RegionData data, CameraOptions camera) throws IOException {
+		CameraOptions cam = camera != null
+				? camera
+				: new CameraOptions(
+						data.maxX() + 10,
+						data.maxY() + 8,
+						data.maxZ() + 10,
+						(data.minX() + data.maxX() + 1) * 0.5,
+						(data.minY() + data.maxY() + 1) * 0.5,
+						(data.minZ() + data.maxZ() + 1) * 0.5,
+						55.0,
+						800,
+						600,
+						null,
+						List.of(),
+						List.of()
+				);
+
+		int width = cam.width();
+		int height = cam.height();
+		int maxY = cam.cutY() == null ? data.maxY() : Math.min(data.maxY(), Math.max(data.minY(), cam.cutY()));
+		int sizeX = data.maxX() - data.minX() + 1;
+		int sizeY = maxY - data.minY() + 1;
+		int sizeZ = data.maxZ() - data.minZ() + 1;
+
+		// Build orthonormal camera basis (right-handed: +X East, +Y Up, +Z South).
+		double fx = cam.tx() - cam.cx();
+		double fy = cam.ty() - cam.cy();
+		double fz = cam.tz() - cam.cz();
+		double fLen = Math.sqrt(fx * fx + fy * fy + fz * fz);
+		if (fLen < 1e-6) {
+			fx = 0.0;
+			fy = 0.0;
+			fz = -1.0;
+		} else {
+			fx /= fLen;
+			fy /= fLen;
+			fz /= fLen;
+		}
+
+		// World up; switch reference vector when looking nearly straight up or down.
+		double wux = 0.0;
+		double wuy = 1.0;
+		double wuz = 0.0;
+		if (Math.abs(fx * wux + fy * wuy + fz * wuz) > 0.99) {
+			wuy = 0.0;
+			wuz = 1.0;
+		}
+
+		// right = normalize(forward x worldUp)
+		double rx = fy * wuz - fz * wuy;
+		double ry = fz * wux - fx * wuz;
+		double rz = fx * wuy - fy * wux;
+		double rLen = Math.sqrt(rx * rx + ry * ry + rz * rz);
+		rx /= rLen;
+		ry /= rLen;
+		rz /= rLen;
+
+		// up = right x forward (unit length)
+		double ux = ry * fz - rz * fy;
+		double uy = rz * fx - rx * fz;
+		double uz = rx * fy - ry * fx;
+
+		double focal = (height * 0.5) / Math.tan(Math.toRadians(cam.fovDeg()) * 0.5);
+		double halfW = width * 0.5;
+		double halfH = height * 0.5;
+		CameraBasis basis = new CameraBasis(
+				cam.cx(), cam.cy(), cam.cz(),
+				fx, fy, fz,
+				rx, ry, rz,
+				ux, uy, uz,
+				focal, halfW, halfH
+		);
+
+		int nonAirBlocks = 0;
+		List<ProjectedFace> faces = new ArrayList<>();
+		for (int dy = 0; dy < sizeY; dy++) {
+			int wy = data.minY() + dy;
+			for (int dz = 0; dz < sizeZ; dz++) {
+				int wz = data.minZ() + dz;
+				for (int dx = 0; dx < sizeX; dx++) {
+					int wx = data.minX() + dx;
+					String base = BlockStateBuilder.stripProperties(data.palette()[data.voxelAt(dx, dy, dz)]);
+					if (isAir(base) || GlobMatcher.matchesAny(base, cam.hideGlobs())) {
+						continue;
+					}
+					nonAirBlocks++;
+					Color baseColor = blockColor(base);
+					boolean translucent = isTranslucent(base);
+					int alpha = translucent ? 140 : 255;
+
+					for (CubeFace face : CUBE_FACES) {
+						if (!isExposedForCamera(data, maxY, dx + face.nx, dy + face.ny, dz + face.nz, translucent, cam.hideGlobs())) {
+							continue;
+						}
+						double fcx = wx + face.centerX;
+						double fcy = wy + face.centerY;
+						double fcz = wz + face.centerZ;
+						double vx = fcx - basis.cx;
+						double vy = fcy - basis.cy;
+						double vz = fcz - basis.cz;
+						// Back-face cull: keep only faces oriented toward the camera.
+						if (vx * face.nx + vy * face.ny + vz * face.nz >= 0.0) {
+							continue;
+						}
+						Polygon poly = projectQuad(basis, wx, wy, wz, face.corners);
+						if (poly == null) {
+							continue;
+						}
+						double distSq = vx * vx + vy * vy + vz * vz;
+						faces.add(new ProjectedFace(poly, shade(baseColor, face.shade, alpha), distSq));
+					}
+				}
+			}
+		}
+
+		faces.sort((a, b) -> Double.compare(b.distSq, a.distSq));
+
+		BufferedImage image = new BufferedImage(width, height, BufferedImage.TYPE_INT_RGB);
+		Graphics2D g = image.createGraphics();
+		try {
+			g.setColor(BG_COLOR);
+			g.fillRect(0, 0, width, height);
+			g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+
+			Color edgeColor = new Color(0, 0, 0, 32);
+			for (ProjectedFace pf : faces) {
+				g.setColor(pf.color);
+				g.fillPolygon(pf.polygon);
+				g.setColor(edgeColor);
+				g.drawPolygon(pf.polygon);
+			}
+
+			drawHighlightWireframes(g, basis, cam.highlights());
+			drawAxisLegend(g, 14, height - 14);
+
+			String meta = String.format(
+					Locale.ROOT,
+					"cam(%.1f,%.1f,%.1f) -> (%.1f,%.1f,%.1f) fov=%.0f [%d..%d, %d..%d, %d..%d]",
+					cam.cx(), cam.cy(), cam.cz(),
+					cam.tx(), cam.ty(), cam.tz(),
+					cam.fovDeg(),
+					data.minX(), data.maxX(),
+					data.minY(), maxY,
+					data.minZ(), data.maxZ()
+			);
+			drawLabelPill(g, 0, 0, meta);
+		} finally {
+			g.dispose();
+		}
+
+		byte[] jpegBytes = encodeJpeg(image);
+		return new RenderedImage(
+				width,
+				height,
+				nonAirBlocks,
+				jpegBytes.length,
+				Base64.getEncoder().encodeToString(jpegBytes)
 		);
 	}
 
@@ -711,6 +880,149 @@ public final class RegionRenderer {
 		return out.toByteArray();
 	}
 
+	private static final double NEAR_PLANE = 0.1;
+	private static final Color HIGHLIGHT_COLOR = new Color(0xFF33CC);
+
+	private static final CubeFace[] CUBE_FACES = {
+		// +Y top
+		new CubeFace(0, 1, 0, 0.5, 1.0, 0.5, 1.0,
+				new double[][]{{0, 1, 0}, {1, 1, 0}, {1, 1, 1}, {0, 1, 1}}),
+		// -Y bottom
+		new CubeFace(0, -1, 0, 0.5, 0.0, 0.5, 0.48,
+				new double[][]{{0, 0, 1}, {1, 0, 1}, {1, 0, 0}, {0, 0, 0}}),
+		// +X east
+		new CubeFace(1, 0, 0, 1.0, 0.5, 0.5, 0.70,
+				new double[][]{{1, 0, 0}, {1, 0, 1}, {1, 1, 1}, {1, 1, 0}}),
+		// -X west
+		new CubeFace(-1, 0, 0, 0.0, 0.5, 0.5, 0.62,
+				new double[][]{{0, 0, 1}, {0, 0, 0}, {0, 1, 0}, {0, 1, 1}}),
+		// +Z south
+		new CubeFace(0, 0, 1, 0.5, 0.5, 1.0, 0.84,
+				new double[][]{{0, 0, 1}, {1, 0, 1}, {1, 1, 1}, {0, 1, 1}}),
+		// -Z north
+		new CubeFace(0, 0, -1, 0.5, 0.5, 0.0, 0.76,
+				new double[][]{{1, 0, 0}, {0, 0, 0}, {0, 1, 0}, {1, 1, 0}})
+	};
+
+	private static final int[][] BOX_EDGES = {
+		{0, 1}, {1, 2}, {2, 3}, {3, 0},
+		{4, 5}, {5, 6}, {6, 7}, {7, 4},
+		{0, 4}, {1, 5}, {2, 6}, {3, 7}
+	};
+
+	private static boolean isExposedForCamera(
+			RegionData data,
+			int maxY,
+			int dx,
+			int dy,
+			int dz,
+			boolean selfTranslucent,
+			List<String> hideGlobs
+	) {
+		int sizeX = data.maxX() - data.minX() + 1;
+		int sizeY = maxY - data.minY() + 1;
+		int sizeZ = data.maxZ() - data.minZ() + 1;
+		if (dx < 0 || dx >= sizeX || dy < 0 || dy >= sizeY || dz < 0 || dz >= sizeZ) {
+			return true;
+		}
+		String neighbor = BlockStateBuilder.stripProperties(data.palette()[data.voxelAt(dx, dy, dz)]);
+		if (isAir(neighbor) || GlobMatcher.matchesAny(neighbor, hideGlobs)) {
+			return true;
+		}
+		return !selfTranslucent && isTranslucent(neighbor);
+	}
+
+	private static Polygon projectQuad(CameraBasis b, int wx, int wy, int wz, double[][] corners) {
+		int[] xs = new int[4];
+		int[] ys = new int[4];
+		for (int i = 0; i < 4; i++) {
+			double dx = (wx + corners[i][0]) - b.cx;
+			double dy = (wy + corners[i][1]) - b.cy;
+			double dz = (wz + corners[i][2]) - b.cz;
+			double vz = dx * b.fx + dy * b.fy + dz * b.fz;
+			if (vz <= NEAR_PLANE) {
+				return null;
+			}
+			double vx = dx * b.rx + dy * b.ry + dz * b.rz;
+			double vy = dx * b.ux + dy * b.uy + dz * b.uz;
+			xs[i] = r(b.halfW + (vx / vz) * b.focal);
+			ys[i] = r(b.halfH - (vy / vz) * b.focal);
+		}
+		return new Polygon(xs, ys, 4);
+	}
+
+	private static void drawHighlightWireframes(Graphics2D g, CameraBasis b, List<HighlightBox> highlights) {
+		if (highlights == null || highlights.isEmpty()) {
+			return;
+		}
+		Stroke prev = g.getStroke();
+		g.setStroke(new BasicStroke(2.0f));
+		g.setColor(HIGHLIGHT_COLOR);
+		for (HighlightBox hb : highlights) {
+			double x0 = hb.minX();
+			double y0 = hb.minY();
+			double z0 = hb.minZ();
+			double x1 = hb.maxX() + 1.0;
+			double y1 = hb.maxY() + 1.0;
+			double z1 = hb.maxZ() + 1.0;
+			double[][] pts = {
+				{x0, y0, z0}, {x1, y0, z0}, {x1, y0, z1}, {x0, y0, z1},
+				{x0, y1, z0}, {x1, y1, z0}, {x1, y1, z1}, {x0, y1, z1}
+			};
+			for (int[] edge : BOX_EDGES) {
+				double[] p1 = pts[edge[0]];
+				double[] p2 = pts[edge[1]];
+				double zA = (p1[0] - b.cx) * b.fx + (p1[1] - b.cy) * b.fy + (p1[2] - b.cz) * b.fz;
+				double zB = (p2[0] - b.cx) * b.fx + (p2[1] - b.cy) * b.fy + (p2[2] - b.cz) * b.fz;
+				if (zA <= NEAR_PLANE || zB <= NEAR_PLANE) {
+					continue;
+				}
+				double xA = (p1[0] - b.cx) * b.rx + (p1[1] - b.cy) * b.ry + (p1[2] - b.cz) * b.rz;
+				double yA = (p1[0] - b.cx) * b.ux + (p1[1] - b.cy) * b.uy + (p1[2] - b.cz) * b.uz;
+				double xB = (p2[0] - b.cx) * b.rx + (p2[1] - b.cy) * b.ry + (p2[2] - b.cz) * b.rz;
+				double yB = (p2[0] - b.cx) * b.ux + (p2[1] - b.cy) * b.uy + (p2[2] - b.cz) * b.uz;
+				g.drawLine(
+						r(b.halfW + (xA / zA) * b.focal),
+						r(b.halfH - (yA / zA) * b.focal),
+						r(b.halfW + (xB / zB) * b.focal),
+						r(b.halfH - (yB / zB) * b.focal)
+				);
+			}
+		}
+		g.setStroke(prev);
+	}
+
+	private record CubeFace(
+			int nx,
+			int ny,
+			int nz,
+			double centerX,
+			double centerY,
+			double centerZ,
+			double shade,
+			double[][] corners
+	) {}
+
+	private record CameraBasis(
+			double cx,
+			double cy,
+			double cz,
+			double fx,
+			double fy,
+			double fz,
+			double rx,
+			double ry,
+			double rz,
+			double ux,
+			double uy,
+			double uz,
+			double focal,
+			double halfW,
+			double halfH
+	) {}
+
+	private record ProjectedFace(Polygon polygon, Color color, double distSq) {}
+
 	public record RegionData(
 			int minX,
 			int minY,
@@ -741,6 +1053,37 @@ public final class RegionRenderer {
 			highlights = highlights == null ? List.of() : List.copyOf(highlights);
 		}
 	}
+
+	public record CameraOptions(
+			double cx,
+			double cy,
+			double cz,
+			double tx,
+			double ty,
+			double tz,
+			double fovDeg,
+			int width,
+			int height,
+			Integer cutY,
+			List<String> hideGlobs,
+			List<HighlightBox> highlights
+	) {
+		public CameraOptions {
+			fovDeg = Double.isFinite(fovDeg) ? Math.max(25.0, Math.min(100.0, fovDeg)) : 55.0;
+			width = Math.max(320, Math.min(1280, width));
+			height = Math.max(320, Math.min(1280, height));
+			hideGlobs = hideGlobs == null ? List.of() : List.copyOf(hideGlobs);
+			highlights = highlights == null ? List.of() : List.copyOf(highlights);
+		}
+	}
+
+	public record RenderedImage(
+			int width,
+			int height,
+			int nonAirBlocks,
+			int rawByteCount,
+			String base64
+	) {}
 
 	public record RenderedSheet(
 			int width,
