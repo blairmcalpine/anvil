@@ -7,6 +7,7 @@ import dev.anvil.core.tool.Tool;
 import dev.anvil.core.tool.ToolContext;
 import dev.anvil.core.tool.ToolRegistry;
 import dev.anvil.core.tool.ToolResult;
+import dev.anvil.core.tool.WebFetchTool;
 import dev.anvil.mod.bridge.GameThreadBridge;
 
 import static dev.anvil.mod.tools.ToolSupport.objectSchema;
@@ -34,6 +35,7 @@ public final class MinecraftTools {
 		WorldEditTools.registerAll(registry);
 		BuilderTools.registerAll(registry);
 		return registry
+				.register(new WebFetchTool())
 				.register(sendChatTool())
 				.register(runCommandTool());
 	}

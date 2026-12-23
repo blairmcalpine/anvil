@@ -6,7 +6,8 @@ Plug in an API key from **Google Gemini**, **OpenAI**, **Anthropic**, or any **O
 ## Key features
 
 - **Dedicated in-game UI (`G` or `/anvil`)**: live non-pausing overlay with streaming responses, tool status/duration badges, **Stop / Resume / Steer / Undo / Clear**, inline **Allow / Always / Deny** permission prompts, and an in-game **Settings** screen (zero vanilla chat spam).
-- **Multi-angle visualization (`render_region`)**: pure-Java2D software isometric renderer producing a labeled **2×2 contact sheet** (`NW`, `NE`, `SE`, `SW` views, optional `cutY` cutaway) with L-shaped stair, slab, door, and fence silhouettes—independent of the player's camera.
+- **Multi-angle visualization (`render_region`, `render_camera`, `check_build`, `find_ground`)**: pure-Java2D software isometric renderer producing a labeled **2×2 contact sheet** (`NW`, `NE`, `SE`, `SW` views, optional `cutY` cutaway) with L-shaped stair, slab, door, and fence silhouettes, camera-independent `render_camera` views, grounding checks (`find_ground`), and build verification (`check_build`).
+- **SSRF-safe web fetching (`web_fetch`)**: read-only HTTP/HTTPS GET tool with DNS/IP validation (blocking localhost, loopback, link-local, and private ranges), bounded body reads, and HTML-to-text extraction for looking up references and recipes.
 - **Deterministic building engine**: `build_box_room`, `build_gable_roof`, `build_blueprint`, and curated `get_build_palettes` backed by a tick-throttled `CommandDispatcher` and paletted `UndoHistory`.
 - **Resilient session core**: modeled after `pi-mono` and `opencode` with typed error classification (`429`, `5xx`, Anthropic `529`, Gemini `RetryInfo`, hard-quota separation), exponential backoff + jitter, outbound screenshot pruning, overflow recovery, canonicalized doom-loop guard, `resume()`, `steer()`, SSE streaming, and cross-restart session persistence.
 
