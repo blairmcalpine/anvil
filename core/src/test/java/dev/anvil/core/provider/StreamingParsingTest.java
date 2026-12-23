@@ -68,4 +68,29 @@ class StreamingParsingTest {
 		assertEquals("build_box_room", call.name());
 		assertEquals("sig_stream", call.thoughtSignature());
 	}
+
+	@Test
+	void capturesGeminiUsageMetadataAndFinishReason() {
+		GeminiProvider.GeminiStreamAccumulator acc = new GeminiProvider.GeminiStreamAccumulator(null);
+		acc.accept("{\"candidates\":[{\"content\":{\"parts\":[{\"thought\":true,\"text\":\"thinking...\"}]}}]}");
+		acc.accept("{\"candidates\":[{\"finishReason\":\"MAX_TOKENS\"}],\"usageMetadata\":{\"promptTokenCount\":150,\"candidatesTokenCount\":12,\"thoughtsTokenCount\":4084}}");
+
+		LlmResponse res = acc.build();
+		assertEquals(150, res.usage().inputTokens());
+		assertEquals(12, res.usage().outputTokens());
+		assertEquals(4084, acc.thoughtTokens());
+		assertEquals(11, acc.thoughtChars());
+		assertEquals("MAX_TOKENS (thoughtChars=11, thoughtTokens=4084)", res.stopReason());
+	}
+
+	@Test
+	void preservesGeminiPromptFeedbackBlockReasonWhenNoCandidates() {
+		GeminiProvider.GeminiStreamAccumulator acc = new GeminiProvider.GeminiStreamAccumulator(null);
+		acc.accept("{\"promptFeedback\":{\"blockReason\":\"SAFETY\"},\"usageMetadata\":{\"promptTokenCount\":42,\"candidatesTokenCount\":0}}");
+
+		LlmResponse res = acc.build();
+		assertEquals("BLOCKED:SAFETY", res.stopReason());
+		assertEquals(42, res.usage().inputTokens());
+		assertEquals(0, res.usage().outputTokens());
+	}
 }

@@ -99,13 +99,39 @@ public final class GeminiProvider implements LlmProvider {
 		private final StringBuilder text = new StringBuilder();
 		private final List<ContentBlock.ToolCall> toolCalls = new ArrayList<>();
 		private String stopReason = "STOP";
+		private boolean sawCandidate;
+		private int inputTokens;
+		private int outputTokens;
+		private int thoughtTokens;
+		private int thoughtChars;
 
 		GeminiStreamAccumulator(Consumer<String> onTextDelta) {
 			this.onTextDelta = onTextDelta != null ? onTextDelta : s -> {};
 		}
 
+		int thoughtChars() {
+			return thoughtChars;
+		}
+
+		int thoughtTokens() {
+			return thoughtTokens;
+		}
+
 		void accept(String jsonLine) {
 			JsonObject chunk = ProviderHttpHelper.parseJsonObject(jsonLine, "Gemini stream");
+			if (chunk.has("usageMetadata") && chunk.get("usageMetadata").isJsonObject()) {
+				JsonObject u = chunk.getAsJsonObject("usageMetadata");
+				inputTokens = ProviderHttpHelper.optionalInt(u, "promptTokenCount", inputTokens);
+				outputTokens = ProviderHttpHelper.optionalInt(u, "candidatesTokenCount", outputTokens);
+				thoughtTokens = ProviderHttpHelper.optionalInt(u, "thoughtsTokenCount", thoughtTokens);
+			}
+			if (chunk.has("promptFeedback") && chunk.get("promptFeedback").isJsonObject()) {
+				String blockReason = ProviderHttpHelper.optionalString(
+						chunk.getAsJsonObject("promptFeedback"), "blockReason", "");
+				if (!blockReason.isEmpty()) {
+					stopReason = "BLOCKED:" + blockReason;
+				}
+			}
 			if (!chunk.has("candidates") || !chunk.get("candidates").isJsonArray()) {
 				return;
 			}
@@ -113,6 +139,7 @@ public final class GeminiProvider implements LlmProvider {
 			if (candidates.isEmpty() || !candidates.get(0).isJsonObject()) {
 				return;
 			}
+			sawCandidate = true;
 			JsonObject candidate = candidates.get(0).getAsJsonObject();
 			String finish = ProviderHttpHelper.optionalString(candidate, "finishReason", "");
 			if (!finish.isEmpty()) {
@@ -134,7 +161,9 @@ public final class GeminiProvider implements LlmProvider {
 							&& part.get("thought").isJsonPrimitive()
 							&& part.get("thought").getAsBoolean();
 					String t = part.get("text").getAsString();
-					if (!isThought && !t.isEmpty()) {
+					if (isThought) {
+						thoughtChars += t.length();
+					} else if (!t.isEmpty()) {
 						text.append(t);
 						onTextDelta.accept(t);
 					}
@@ -159,7 +188,14 @@ public final class GeminiProvider implements LlmProvider {
 				blocks.add(new ContentBlock.Text(text.toString()));
 			}
 			blocks.addAll(toolCalls);
-			return new LlmResponse(blocks, stopReason, LlmResponse.Usage.EMPTY);
+			String finalStopReason = stopReason;
+			if (!sawCandidate && "STOP".equals(finalStopReason)) {
+				finalStopReason = "NO_CANDIDATES";
+			}
+			if (blocks.isEmpty() && (thoughtChars > 0 || thoughtTokens > 0)) {
+				finalStopReason += " (thoughtChars=" + thoughtChars + ", thoughtTokens=" + thoughtTokens + ")";
+			}
+			return new LlmResponse(blocks, finalStopReason, new LlmResponse.Usage(inputTokens, outputTokens));
 		}
 	}
 
@@ -312,6 +348,13 @@ public final class GeminiProvider implements LlmProvider {
 				? root.getAsJsonArray("candidates")
 				: null;
 		if (candidates == null || candidates.isEmpty()) {
+			if (root.has("promptFeedback") && root.get("promptFeedback").isJsonObject()) {
+				String blockReason = ProviderHttpHelper.optionalString(
+						root.getAsJsonObject("promptFeedback"), "blockReason", "");
+				if (!blockReason.isEmpty()) {
+					return new LlmResponse(List.of(), "BLOCKED:" + blockReason, parseUsage(root));
+				}
+			}
 			throw new IllegalStateException("Gemini response contained no candidates: " + ProviderHttpHelper.truncateBody(rawJson));
 		}
 
@@ -355,14 +398,16 @@ public final class GeminiProvider implements LlmProvider {
 		}
 
 		String stopReason = ProviderHttpHelper.optionalString(candidate, "finishReason", "STOP");
-		LlmResponse.Usage usage = LlmResponse.Usage.EMPTY;
+		return new LlmResponse(blocks, stopReason, parseUsage(root));
+	}
+
+	private static LlmResponse.Usage parseUsage(JsonObject root) {
 		if (root.has("usageMetadata") && root.get("usageMetadata").isJsonObject()) {
 			JsonObject u = root.getAsJsonObject("usageMetadata");
 			int in = ProviderHttpHelper.optionalInt(u, "promptTokenCount", 0);
 			int out = ProviderHttpHelper.optionalInt(u, "candidatesTokenCount", 0);
-			usage = new LlmResponse.Usage(in, out);
+			return new LlmResponse.Usage(in, out);
 		}
-
-		return new LlmResponse(blocks, stopReason, usage);
+		return LlmResponse.Usage.EMPTY;
 	}
 }

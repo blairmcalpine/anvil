@@ -2,7 +2,10 @@ package dev.anvil.mod.config;
 
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
 import com.google.gson.JsonParseException;
+import com.google.gson.JsonParser;
 
 import dev.anvil.core.permission.PermissionDecision;
 import dev.anvil.core.permission.PermissionKind;
@@ -97,8 +100,11 @@ public record AnvilConfig(
 		try {
 			if (Files.exists(path)) {
 				String json = Files.readString(path, StandardCharsets.UTF_8);
-				AnvilConfig loaded = GSON.fromJson(json, AnvilConfig.class);
-				return loaded != null ? loaded : defaults();
+				JsonElement parsed = JsonParser.parseString(json);
+				if (parsed == null || !parsed.isJsonObject()) {
+					return defaults();
+				}
+				return fromJsonObject(parsed.getAsJsonObject());
 			}
 			AnvilConfig fresh = defaults();
 			save(path, fresh);
@@ -106,6 +112,55 @@ public record AnvilConfig(
 		} catch (IOException | JsonParseException e) {
 			LOG.log(Level.WARNING, "Failed to load Anvil config from " + path + "; using defaults", e);
 			return defaults();
+		}
+	}
+
+	static AnvilConfig fromJsonObject(JsonObject obj) {
+		String provider = optionalString(obj, "provider", DEFAULT_PROVIDER);
+		String baseUrl = optionalString(obj, "baseUrl", "");
+		String apiKey = optionalString(obj, "apiKey", "");
+		String model = optionalString(obj, "model", DEFAULT_MODEL);
+		int maxSteps = optionalInt(obj, "maxSteps", DEFAULT_MAX_STEPS);
+		int contextTokenBudget = optionalInt(obj, "contextTokenBudget", DEFAULT_CONTEXT_TOKEN_BUDGET);
+		int maxRetries = optionalInt(obj, "maxRetries", DEFAULT_MAX_RETRIES);
+		int maxRetainedImages = optionalInt(obj, "maxRetainedImages", DEFAULT_MAX_RETAINED_IMAGES);
+		Map<String, String> permissions = null;
+		if (obj.has("permissions") && obj.get("permissions").isJsonObject()) {
+			permissions = new LinkedHashMap<>();
+			for (Map.Entry<String, JsonElement> entry : obj.getAsJsonObject("permissions").entrySet()) {
+				if (entry.getValue() != null && entry.getValue().isJsonPrimitive()) {
+					permissions.put(entry.getKey(), entry.getValue().getAsString());
+				}
+			}
+		}
+		return new AnvilConfig(
+				provider,
+				baseUrl,
+				apiKey,
+				model,
+				maxSteps,
+				contextTokenBudget,
+				maxRetries,
+				maxRetainedImages,
+				permissions
+		);
+	}
+
+	private static String optionalString(JsonObject obj, String key, String fallback) {
+		if (!obj.has(key) || obj.get(key).isJsonNull() || !obj.get(key).isJsonPrimitive()) {
+			return fallback;
+		}
+		return obj.get(key).getAsString();
+	}
+
+	private static int optionalInt(JsonObject obj, String key, int fallback) {
+		if (!obj.has(key) || obj.get(key).isJsonNull() || !obj.get(key).isJsonPrimitive()) {
+			return fallback;
+		}
+		try {
+			return obj.get(key).getAsInt();
+		} catch (NumberFormatException e) {
+			return fallback;
 		}
 	}
 
