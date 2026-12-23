@@ -27,7 +27,9 @@ class WebFetchToolTest {
 			"http://172.16.0.1/private",
 			"http://192.168.1.1/router",
 			"http://0.0.0.0/",
-			"http://[::1]/"
+				"http://[::1]/",
+				"http://[::ffff:127.0.0.1]/",
+				"http://100.64.0.1/"
 	})
 	void validateUrlRejectsDisallowedTargets(String url) {
 		assertThrows(IllegalArgumentException.class, () -> WebFetchTool.validateUrl(url));

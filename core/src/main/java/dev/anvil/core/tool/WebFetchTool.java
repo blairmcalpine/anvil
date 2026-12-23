@@ -35,11 +35,11 @@ public final class WebFetchTool implements Tool {
 	private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(15);
 
 	private static final Pattern SCRIPT_PATTERN = Pattern.compile(
-			"<script\\b[^>]*>.*?</script>",
+			"<script\\b[^>]*>.*?(?:</script>|$)",
 			Pattern.CASE_INSENSITIVE | Pattern.DOTALL
 	);
 	private static final Pattern STYLE_PATTERN = Pattern.compile(
-			"<style\\b[^>]*>.*?</style>",
+			"<style\\b[^>]*>.*?(?:</style>|$)",
 			Pattern.CASE_INSENSITIVE | Pattern.DOTALL
 	);
 	private static final Pattern COMMENT_PATTERN = Pattern.compile(
@@ -120,8 +120,9 @@ public final class WebFetchTool implements Tool {
 		if (ctx.isCancelled()) {
 			return ToolResult.error("Cancelled.");
 		}
-		if (arguments == null || !arguments.has("url") || arguments.get("url").isJsonNull()) {
-			return ToolResult.error("Missing required argument 'url'.");
+		if (arguments == null || !arguments.has("url") || !arguments.get("url").isJsonPrimitive()
+				|| !arguments.getAsJsonPrimitive("url").isString()) {
+			return ToolResult.error("Missing required string argument 'url'.");
 		}
 		String rawUrl = arguments.get("url").getAsString();
 		int maxChars = parseMaxChars(arguments);
@@ -151,7 +152,9 @@ public final class WebFetchTool implements Tool {
 				);
 				int status = response.statusCode();
 				if (isRedirect(status)) {
-					response.body().close();
+					try (InputStream redirectBody = response.body()) {
+						redirectBody.readNBytes(256);
+					}
 					Optional<String> location = response.headers().firstValue("location");
 					if (location.isEmpty()) {
 						return ToolResult.error("Redirect response (" + status + ") missing Location header.");
@@ -159,8 +162,11 @@ public final class WebFetchTool implements Tool {
 					if (redirects == MAX_REDIRECTS) {
 						return ToolResult.error("Too many redirects (max " + MAX_REDIRECTS + ").");
 					}
-					URI nextUri = currentUri.resolve(location.get().trim());
-					currentUri = validateUrl(nextUri.toString());
+					URI nextUri = validateUrl(currentUri.resolve(location.get().trim()).toString());
+					if ("https".equalsIgnoreCase(currentUri.getScheme()) && "http".equalsIgnoreCase(nextUri.getScheme())) {
+						return ToolResult.error("Refusing https-to-http redirect downgrade.");
+					}
+					currentUri = nextUri;
 					continue;
 				}
 
@@ -268,32 +274,53 @@ public final class WebFetchTool implements Tool {
 		}
 		byte[] bytes = address.getAddress();
 		if (bytes.length == 4) {
-			int b0 = bytes[0] & 0xFF;
-			int b1 = bytes[1] & 0xFF;
-			// 0.0.0.0/8, 10.0.0.0/8, 127.0.0.0/8
-			if (b0 == 0 || b0 == 10 || b0 == 127) {
-				return true;
-			}
-			// 169.254.0.0/16 (link-local)
-			if (b0 == 169 && b1 == 254) {
-				return true;
-			}
-			// 172.16.0.0/12 (RFC1918)
-			if (b0 == 172 && b1 >= 16 && b1 <= 31) {
-				return true;
-			}
-			// 192.168.0.0/16 (RFC1918)
-			if (b0 == 192 && b1 == 168) {
-				return true;
-			}
+			return isBlockedIpv4(bytes[0] & 0xFF, bytes[1] & 0xFF);
 		} else if (bytes.length == 16) {
 			int b0 = bytes[0] & 0xFF;
+			int b1 = bytes[1] & 0xFF;
 			// fc00::/7 (IPv6 unique local addresses)
 			if ((b0 & 0xFE) == 0xFC) {
 				return true;
 			}
+			// 64:ff9b::/96 (NAT64) and 2002::/16 (6to4)
+			if ((b0 == 0x00 && b1 == 0x64 && (bytes[2] & 0xFF) == 0xFF && (bytes[3] & 0xFF) == 0x9B)
+					|| (b0 == 0x20 && b1 == 0x02)) {
+				return true;
+			}
+			// Unwrap IPv4-mapped IPv6 addresses (::ffff:0:0/96) and re-check as IPv4.
+			boolean isV4Mapped = true;
+			for (int i = 0; i < 10; i++) {
+				if (bytes[i] != 0) {
+					isV4Mapped = false;
+					break;
+				}
+			}
+			if (isV4Mapped && (bytes[10] & 0xFF) == 0xFF && (bytes[11] & 0xFF) == 0xFF) {
+				return isBlockedIpv4(bytes[12] & 0xFF, bytes[13] & 0xFF);
+			}
 		}
 		return false;
+	}
+
+	private static boolean isBlockedIpv4(int b0, int b1) {
+		// 0.0.0.0/8, 10.0.0.0/8, 127.0.0.0/8, 240.0.0.0/4 (incl. 255.255.255.255)
+		if (b0 == 0 || b0 == 10 || b0 == 127 || b0 >= 240) {
+			return true;
+		}
+		// 100.64.0.0/10 (CGNAT)
+		if (b0 == 100 && b1 >= 64 && b1 <= 127) {
+			return true;
+		}
+		// 169.254.0.0/16 (link-local)
+		if (b0 == 169 && b1 == 254) {
+			return true;
+		}
+		// 172.16.0.0/12 (RFC1918)
+		if (b0 == 172 && b1 >= 16 && b1 <= 31) {
+			return true;
+		}
+		// 192.168.0.0/16 (RFC1918)
+		return b0 == 192 && b1 == 168;
 	}
 
 	/**
