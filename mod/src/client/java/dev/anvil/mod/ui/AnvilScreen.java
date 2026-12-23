@@ -29,7 +29,6 @@ public final class AnvilScreen extends Screen {
 	private static final int PADDING = 10;
 	private static final int HEADER_HEIGHT = 24;
 	private static final int FOOTER_HEIGHT = 56;
-	private static final int LINE_HEIGHT = 11;
 	private static final int MAX_IMAGE_WIDTH = 260;
 	private static final int MAX_IMAGE_HEIGHT = 195;
 	private static final int IMAGE_PADDING_Y = 4;
@@ -44,8 +43,10 @@ public final class AnvilScreen extends Screen {
 	private static final int COLOR_BORDER = 0xFF3A414D;
 	private static final int COLOR_HEADER_TEXT = 0xFFFFFFFF;
 	private static final int COLOR_MUTED = 0xFF9AA5B4;
-	private static final int COLOR_USER = 0xFF7DD3FC;
-	private static final int COLOR_ASSISTANT = 0xFF86EFAC;
+	private static final int COLOR_USER_TEXT = 0xFFF1F5F9;
+	private static final int COLOR_USER_BUBBLE = 0xFF1E3A4F;
+	private static final int COLOR_USER_BUBBLE_BORDER = 0xFF3B6E8F;
+	private static final int COLOR_ASSISTANT = 0xFFE2E8F0;
 	private static final int COLOR_TOOL = 0xFF94A3B8;
 	private static final int COLOR_TOOL_ARGS = 0xFF64748B;
 	private static final int COLOR_TOOL_HOVER = 0x33FFFFFF;
@@ -189,13 +190,14 @@ public final class AnvilScreen extends Screen {
 		}
 
 		int transcriptBottom = this.height - FOOTER_HEIGHT;
+		int contentLeft = panelX + 8;
 		int transcriptWidth = panelW - 16;
 
 		// Build wrapped rows (text + inline images) from transcript entries.
 		List<TranscriptStore.Entry> entries = store.snapshotEntries();
 		Set<Long> expanded = store.snapshotExpanded();
 
-		List<RenderRow> rows = buildRows(this.font, entries, expanded, transcriptWidth);
+		List<RenderRow> rows = buildRows(this.font, entries, expanded, contentLeft, transcriptWidth);
 		int totalHeight = 0;
 		for (RenderRow row : rows) {
 			totalHeight += row.height();
@@ -237,10 +239,13 @@ public final class AnvilScreen extends Screen {
 								graphics.fill(lastTranscriptLeft, y, lastTranscriptRight, rowBottom, COLOR_TOOL_HOVER);
 							}
 						}
-						graphics.text(this.font, textRow.text(), panelX + 8 + textRow.indent(), y, textRow.color(), false);
+						graphics.text(this.font, textRow.text(), contentLeft + textRow.indent(), y, textRow.color(), false);
+					}
+					case BubbleRow bubbleRow -> drawBubble(graphics, bubbleRow, y);
+					case GapRow gap -> {
 					}
 					case ImageRow imgRow -> {
-						int imgX = panelX + 8 + IMAGE_INDENT;
+						int imgX = contentLeft + IMAGE_INDENT;
 						int imgY = y + 2;
 						graphics.fill(
 								imgX - 1,
@@ -275,6 +280,25 @@ public final class AnvilScreen extends Screen {
 		this.sendButton.setMessage(Component.literal(running ? "Steer" : "Send"));
 
 		super.extractRenderState(graphics);
+	}
+
+	private void drawBubble(GuiGraphicsExtractor graphics, BubbleRow row, int top) {
+		TranscriptLayout.Bubble bubble = row.bubble();
+		int left = bubble.x();
+		int right = left + bubble.width();
+		int bottom = top + bubble.height();
+		// Edges stop one pixel short of each corner to round the bubble off.
+		graphics.fill(left + 1, top, right - 1, top + 1, COLOR_USER_BUBBLE_BORDER);
+		graphics.fill(left + 1, bottom - 1, right - 1, bottom, COLOR_USER_BUBBLE_BORDER);
+		graphics.fill(left, top + 1, left + 1, bottom - 1, COLOR_USER_BUBBLE_BORDER);
+		graphics.fill(right - 1, top + 1, right, bottom - 1, COLOR_USER_BUBBLE_BORDER);
+		graphics.fill(left + 1, top + 1, right - 1, bottom - 1, COLOR_USER_BUBBLE);
+
+		int textY = top + bubble.textY();
+		for (FormattedCharSequence line : row.lines()) {
+			graphics.text(this.font, line, bubble.textX(), textY, COLOR_USER_TEXT, false);
+			textY += TranscriptLayout.LINE_HEIGHT;
+		}
 	}
 
 	@Override
@@ -336,7 +360,7 @@ public final class AnvilScreen extends Screen {
 	@Override
 	public boolean mouseScrolled(double mouseX, double mouseY, double scrollX, double scrollY) {
 		toggledEntryId = NO_ENTRY;
-		scrollOffsetPx += (int) Math.round(scrollY * LINE_HEIGHT * 2.0);
+		scrollOffsetPx += (int) Math.round(scrollY * TranscriptLayout.LINE_HEIGHT * 2.0);
 		if (scrollOffsetPx < 0) {
 			scrollOffsetPx = 0;
 		}
@@ -375,6 +399,7 @@ public final class AnvilScreen extends Screen {
 			Font font,
 			List<TranscriptStore.Entry> entries,
 			Set<Long> expanded,
+			int contentLeft,
 			int maxWidth
 	) {
 		List<RenderRow> result = new ArrayList<>();
@@ -382,35 +407,55 @@ public final class AnvilScreen extends Screen {
 		int detailWidth = Math.max(40, safeWidth - DETAIL_INDENT);
 		int maxImgWidth = Math.min(MAX_IMAGE_WIDTH, Math.max(40, safeWidth - IMAGE_INDENT - 8));
 
+		TranscriptStore.EntryKind previous = null;
 		for (TranscriptStore.Entry entry : entries) {
+			int gap = TranscriptLayout.gapBetween(previous, entry.kind());
+			previous = entry.kind();
+			if (gap > 0) {
+				result.add(new GapRow(gap));
+			}
+			if (entry.kind() == TranscriptStore.EntryKind.USER) {
+				result.add(bubbleRow(font, entry, contentLeft, safeWidth));
+				continue;
+			}
 			if (entry.kind() == TranscriptStore.EntryKind.TOOL) {
 				appendToolRows(result, font, entry, expanded.contains(entry.id()), safeWidth, detailWidth, maxImgWidth);
 				continue;
 			}
 
+			// USER and TOOL entries never reach these switches; they only share a branch to stay exhaustive.
 			String prefix = switch (entry.kind()) {
-				case USER -> "You: ";
-				case ASSISTANT -> "Anvil: ";
-				case TOOL -> "";
+				case USER, ASSISTANT, TOOL -> "";
 				case RETRY -> "  ↻ ";
 				case ERROR -> "Error: ";
 				case SYSTEM -> "• ";
 			};
 			int color = switch (entry.kind()) {
-				case USER -> COLOR_USER;
-				case ASSISTANT -> COLOR_ASSISTANT;
-				case TOOL -> COLOR_TOOL;
+				case USER, ASSISTANT, TOOL -> COLOR_ASSISTANT;
 				case RETRY -> COLOR_RETRY;
 				case ERROR -> COLOR_ERROR;
 				case SYSTEM -> COLOR_SYSTEM;
 			};
 
-			for (FormattedCharSequence seq : font.split(Component.literal(prefix + entry.text()), safeWidth)) {
+			// A streamed reply can open with blank lines, which would stack on top of the entry gap.
+			String body = entry.kind() == TranscriptStore.EntryKind.ASSISTANT ? entry.text().stripLeading() : entry.text();
+			for (FormattedCharSequence seq : font.split(Component.literal(prefix + body), safeWidth)) {
 				result.add(new TextRow(entry.id(), false, seq, color, 0));
 			}
 			appendImageRows(result, font, entry, maxImgWidth);
 		}
 		return result;
+	}
+
+	private static BubbleRow bubbleRow(Font font, TranscriptStore.Entry entry, int contentLeft, int contentWidth) {
+		List<FormattedCharSequence> lines =
+				font.split(Component.literal(entry.text()), TranscriptLayout.bubbleWrapWidth(contentWidth));
+		int longest = 0;
+		for (FormattedCharSequence line : lines) {
+			longest = Math.max(longest, font.width(line));
+		}
+		return new BubbleRow(
+				entry.id(), lines, TranscriptLayout.userBubble(contentLeft, contentWidth, longest, lines.size()));
 	}
 
 	private static void appendToolRows(
@@ -489,7 +534,7 @@ public final class AnvilScreen extends Screen {
 		}
 	}
 
-	private sealed interface RenderRow permits TextRow, ImageRow {
+	private sealed interface RenderRow permits TextRow, BubbleRow, ImageRow, GapRow {
 		long entryId();
 
 		int height();
@@ -499,7 +544,23 @@ public final class AnvilScreen extends Screen {
 			implements RenderRow {
 		@Override
 		public int height() {
-			return LINE_HEIGHT;
+			return TranscriptLayout.LINE_HEIGHT;
+		}
+	}
+
+	private record BubbleRow(long entryId, List<FormattedCharSequence> lines, TranscriptLayout.Bubble bubble)
+			implements RenderRow {
+		@Override
+		public int height() {
+			return bubble.height();
+		}
+	}
+
+	/** Spacing between entries. It belongs to no entry, so scroll-on-toggle lands on the header itself. */
+	private record GapRow(int height) implements RenderRow {
+		@Override
+		public long entryId() {
+			return NO_ENTRY;
 		}
 	}
 
