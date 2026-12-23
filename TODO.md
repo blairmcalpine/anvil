@@ -5,7 +5,7 @@
 - [x] **Remove `capture_screenshot`** (rely on `render_region` / `render_camera` instead of photographing the player's own screen)
 - [x] **Proper collapsible tool call dropdowns** (hide tool result text/images until the user clicks the tool dropdown to expand it)
 - [x] **Chat bubble UI layout** (right-align player messages in distinct text bubbles, left-align assistant messages—similar to Grok Build)
-- [ ] **Multi-session tabs** (create, switch between, and navigate sessions via tabs in `AnvilScreen`)
+- [x] **Multi-session tabs** (create, switch between, and navigate sessions via tabs in `AnvilScreen`)
 - [x] **Give internet access** (`web_fetch` SSRF-safe read-only HTTP GET tool for looking up building tutorials, recipes, block IDs, and references)
 - [x] **Fix visualization tools** (improved `render_region` accuracy/readability, added `render_camera` and `check_build` for off-camera inspection)
 - [x] **Build on the floor** (`find_ground` surface scanning and grounding checks so builds sit flush on terrain instead of floating or sinking)

@@ -48,7 +48,7 @@ public final class AnvilClientMod implements ClientModInitializer {
 		ClientTickEvents.END_CLIENT_TICK.register(client -> {
 			while (openUiKey.consumeClick()) {
 				if (client.gui.screen() == null) {
-					client.gui.setScreen(new AnvilScreen(runtime, runtime.transcript()));
+					client.gui.setScreen(new AnvilScreen(runtime));
 				}
 			}
 		});
@@ -70,7 +70,7 @@ public final class AnvilClientMod implements ClientModInitializer {
 				dispatcher.register(ClientCommands.literal("anvil")
 						.executes(ctx -> {
 							Minecraft client = ctx.getSource().getClient();
-							client.execute(() -> client.gui.setScreen(new AnvilScreen(runtime, runtime.transcript())));
+							client.execute(() -> client.gui.setScreen(new AnvilScreen(runtime)));
 							return 1;
 						})
 				)

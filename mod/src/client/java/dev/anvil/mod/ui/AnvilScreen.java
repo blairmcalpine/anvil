@@ -2,6 +2,7 @@ package dev.anvil.mod.ui;
 
 import dev.anvil.core.message.ContentBlock;
 import dev.anvil.mod.bridge.AnvilRuntime;
+import dev.anvil.mod.bridge.SessionTab;
 import dev.anvil.mod.bridge.UndoHistory;
 
 import net.minecraft.client.Minecraft;
@@ -17,7 +18,9 @@ import net.minecraft.network.chat.Component;
 import net.minecraft.util.FormattedCharSequence;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -28,6 +31,8 @@ public final class AnvilScreen extends Screen {
 
 	private static final int PADDING = 10;
 	private static final int HEADER_HEIGHT = 24;
+	private static final int TAB_BAR_HEIGHT = 16;
+	private static final int BANNER_TOP = PADDING + HEADER_HEIGHT + TAB_BAR_HEIGHT + 4;
 	private static final int FOOTER_HEIGHT = 56;
 	private static final int MAX_IMAGE_WIDTH = 260;
 	private static final int MAX_IMAGE_HEIGHT = 195;
@@ -35,6 +40,7 @@ public final class AnvilScreen extends Screen {
 	private static final int IMAGE_INDENT = 18;
 	private static final int DETAIL_INDENT = 18;
 	private static final int NO_ENTRY = -1;
+	private static final int NO_TAB = 0;
 	private static final int ENTER_KEY = 257;
 	private static final int KP_ENTER_KEY = 335;
 
@@ -54,9 +60,15 @@ public final class AnvilScreen extends Screen {
 	private static final int COLOR_RETRY = 0xFFFDE047;
 	private static final int COLOR_ERROR = 0xFFF87171;
 	private static final int COLOR_SYSTEM = 0xFFC4B5FD;
+	private static final int COLOR_TAB = 0xFF252B34;
+	private static final int COLOR_TAB_ACTIVE = 0xFF1E3A4F;
+	private static final int COLOR_TAB_ACCENT = 0xFF60A5FA;
 
 	private final AnvilRuntime runtime;
-	private final TranscriptStore store;
+	private final Map<Integer, TabView> tabViews = new HashMap<>();
+	private int shownTabId = NO_TAB;
+	private int firstVisibleTab = 0;
+	private TranscriptStore.PendingApproval shownApproval;
 	private EditBox inputBox;
 	private Button sendButton;
 	private Button stopButton;
@@ -64,8 +76,6 @@ public final class AnvilScreen extends Screen {
 	private Button allowButton;
 	private Button alwaysAllowButton;
 	private Button denyButton;
-	private int scrollOffsetPx = 0;
-	private int lastScrollTopPx = 0;
 	private long toggledEntryId = NO_ENTRY;
 	private double mouseX = -1;
 	private double mouseY = -1;
@@ -75,10 +85,9 @@ public final class AnvilScreen extends Screen {
 	private int lastTranscriptRight = 0;
 	private final List<ToolHitBox> toolHitBoxes = new ArrayList<>();
 
-	public AnvilScreen(AnvilRuntime runtime, TranscriptStore store) {
+	public AnvilScreen(AnvilRuntime runtime) {
 		super(Minecraft.getInstance(), Minecraft.getInstance().font, Component.literal("Anvil"));
 		this.runtime = runtime;
-		this.store = store;
 	}
 
 	@Override
@@ -93,10 +102,13 @@ public final class AnvilScreen extends Screen {
 		int inputY = this.height - FOOTER_HEIGHT + 6;
 		int btnY = inputY + 24;
 
+		saveDraft();
 		this.inputBox = new EditBox(this.font, panelX + 6, inputY, panelW - 12, 18, Component.literal("Prompt"));
 		this.inputBox.setMaxLength(1_000);
 		this.inputBox.setHint(Component.literal("Ask Anvil (or type a follow-up while running)..."));
 		addRenderableWidget(this.inputBox);
+		this.shownTabId = NO_TAB;
+		syncActiveTab();
 		setInitialFocus(this.inputBox);
 
 		int x = panelX + 6;
@@ -123,19 +135,18 @@ public final class AnvilScreen extends Screen {
 				.bounds(x, btnY, 58, 18).build());
 
 		this.allowButton = addRenderableWidget(Button.builder(Component.literal("Allow"),
-				b -> store.resolvePendingApproval(true))
-				.bounds(panelX + panelW - 176, HEADER_HEIGHT + PADDING + 4, 52, 18).build());
+				b -> resolveShownApproval(true))
+				.bounds(panelX + panelW - 176, BANNER_TOP + 4, 52, 18).build());
 		this.alwaysAllowButton = addRenderableWidget(Button.builder(Component.literal("Always"),
 				b -> {
-					TranscriptStore.PendingApproval pending = store.pendingApproval();
-					if (pending != null) {
-						runtime.allowCategoryPermanently(pending.kind());
+					if (shownApproval != null) {
+						runtime.allowCategoryPermanently(shownApproval);
 					}
 				})
-				.bounds(panelX + panelW - 120, HEADER_HEIGHT + PADDING + 4, 56, 18).build());
+				.bounds(panelX + panelW - 120, BANNER_TOP + 4, 56, 18).build());
 		this.denyButton = addRenderableWidget(Button.builder(Component.literal("Deny"),
-				b -> store.resolvePendingApproval(false))
-				.bounds(panelX + panelW - 60, HEADER_HEIGHT + PADDING + 4, 54, 18).build());
+				b -> resolveShownApproval(false))
+				.bounds(panelX + panelW - 60, BANNER_TOP + 4, 54, 18).build());
 		this.allowButton.setVisible(false);
 		this.allowButton.active = false;
 		this.alwaysAllowButton.setVisible(false);
@@ -150,6 +161,9 @@ public final class AnvilScreen extends Screen {
 		int panelY = PADDING;
 		int panelW = this.width - PADDING * 2;
 		int panelH = this.height - PADDING * 2;
+		syncActiveTab();
+		TranscriptStore store = runtime.activeTab().content().transcript();
+		TabView view = tabViews.get(shownTabId);
 
 		graphics.fill(panelX, panelY, panelX + panelW, panelY + panelH, COLOR_BG);
 		graphics.fill(panelX, panelY, panelX + panelW, panelY + HEADER_HEIGHT, COLOR_PANEL);
@@ -169,7 +183,10 @@ public final class AnvilScreen extends Screen {
 				false
 		);
 
+		drawTabBar(graphics);
+
 		TranscriptStore.PendingApproval approval = store.pendingApproval();
+		this.shownApproval = approval;
 		boolean hasApproval = approval != null;
 		this.allowButton.setVisible(hasApproval);
 		this.allowButton.active = hasApproval;
@@ -178,7 +195,7 @@ public final class AnvilScreen extends Screen {
 		this.denyButton.setVisible(hasApproval);
 		this.denyButton.active = hasApproval;
 
-		int transcriptTop = panelY + HEADER_HEIGHT + 4;
+		int transcriptTop = BANNER_TOP;
 		if (hasApproval) {
 			int bannerH = 26;
 			graphics.fill(panelX + 4, transcriptTop, panelX + panelW - 4, transcriptTop + bannerH, 0xE63B2F12);
@@ -205,11 +222,11 @@ public final class AnvilScreen extends Screen {
 		int viewHeight = Math.max(1, transcriptBottom - transcriptTop - 4);
 		int maxScrollPx = Math.max(0, totalHeight - viewHeight);
 		if (toggledEntryId != NO_ENTRY) {
-			scrollOffsetPx = offsetAfterToggle(rows, toggledEntryId, viewHeight, maxScrollPx);
+			view.scrollOffsetPx = offsetAfterToggle(view, rows, toggledEntryId, viewHeight, maxScrollPx);
 			toggledEntryId = NO_ENTRY;
 		}
-		scrollOffsetPx = Math.max(0, Math.min(scrollOffsetPx, maxScrollPx));
-		lastScrollTopPx = maxScrollPx - scrollOffsetPx;
+		view.scrollOffsetPx = Math.max(0, Math.min(view.scrollOffsetPx, maxScrollPx));
+		view.lastScrollTopPx = maxScrollPx - view.scrollOffsetPx;
 
 		lastTranscriptLeft = panelX + 6;
 		lastTranscriptRight = panelX + panelW - 6;
@@ -218,7 +235,7 @@ public final class AnvilScreen extends Screen {
 		toolHitBoxes.clear();
 
 		int y = totalHeight > viewHeight
-				? transcriptTop + 2 - (maxScrollPx - scrollOffsetPx)
+				? transcriptTop + 2 - (maxScrollPx - view.scrollOffsetPx)
 				: transcriptTop + 2;
 
 		graphics.enableScissor(lastTranscriptLeft, transcriptTop, lastTranscriptRight, transcriptBottom);
@@ -282,6 +299,133 @@ public final class AnvilScreen extends Screen {
 		super.extractRenderState(graphics);
 	}
 
+	private TabBarLayout tabBarLayout(int tabCount) {
+		TabBarLayout layout = TabBarLayout.of(
+				PADDING + 4, this.width - PADDING * 2 - 8, tabCount, runtime.activeTabIndex(), firstVisibleTab);
+		this.firstVisibleTab = layout.firstVisible();
+		return layout;
+	}
+
+	private void drawTabBar(GuiGraphicsExtractor graphics) {
+		List<SessionTabs.Tab<SessionTab>> tabs = runtime.tabs();
+		TabBarLayout layout = tabBarLayout(tabs.size());
+		int top = PADDING + HEADER_HEIGHT;
+		int bottom = top + TAB_BAR_HEIGHT;
+		boolean hovered = mouseY >= top && mouseY < bottom;
+		graphics.fill(PADDING, top, this.width - PADDING, bottom, COLOR_PANEL);
+		graphics.fill(PADDING, bottom - 1, this.width - PADDING, bottom, COLOR_BORDER);
+
+		for (TabBarLayout.Slot slot : layout.tabs()) {
+			SessionTabs.Tab<SessionTab> tab = tabs.get(slot.index());
+			TabBarLayout.Box box = slot.bounds();
+			boolean active = tab.id() == shownTabId;
+			graphics.fill(box.x(), top + 2, box.right(), bottom - 1, active ? COLOR_TAB_ACTIVE : COLOR_TAB);
+			if (active) {
+				graphics.fill(box.x(), bottom - 2, box.right(), bottom, COLOR_TAB_ACCENT);
+			}
+
+			boolean waiting = tab.content().transcript().pendingApproval() != null;
+			String marker = waiting ? "! " : tab.content().isRunning() ? "• " : "";
+			String label = marker + tab.title();
+			int labelWidth = box.width() - slot.close().width() - 6;
+			if (this.font.width(label) > labelWidth) {
+				label = this.font.plainSubstrByWidth(label, Math.max(0, labelWidth - this.font.width("..."))) + "...";
+			}
+			int color = waiting ? COLOR_RETRY : active ? COLOR_HEADER_TEXT : COLOR_MUTED;
+			graphics.text(this.font, label, box.x() + 4, top + 5, color, false);
+
+			boolean overClose = hovered && slot.close().contains(mouseX);
+			graphics.text(this.font, "×", slot.close().x() + 2, top + 5, overClose ? COLOR_ERROR : COLOR_MUTED, false);
+		}
+
+		if (layout.previous() != null) {
+			int last = layout.tabs().getLast().index();
+			drawTabButton(graphics, layout.previous(), "<",
+					needsApproval(tabs.subList(0, layout.firstVisible())), hovered);
+			drawTabButton(graphics, layout.next(), ">",
+					needsApproval(tabs.subList(last + 1, tabs.size())), hovered);
+		}
+		drawTabButton(graphics, layout.add(), "+", false, hovered);
+	}
+
+	private void drawTabButton(
+			GuiGraphicsExtractor graphics, TabBarLayout.Box box, String label, boolean alert, boolean barHovered) {
+		int top = PADDING + HEADER_HEIGHT;
+		boolean over = barHovered && box.contains(mouseX);
+		graphics.fill(box.x(), top + 2, box.right(), top + TAB_BAR_HEIGHT - 1, over ? COLOR_BORDER : COLOR_TAB);
+		int textX = box.x() + (box.width() - this.font.width(label)) / 2;
+		graphics.text(this.font, label, textX, top + 5, alert ? COLOR_RETRY : COLOR_HEADER_TEXT, false);
+	}
+
+	private static boolean needsApproval(List<SessionTabs.Tab<SessionTab>> tabs) {
+		return tabs.stream().anyMatch(tab -> tab.content().transcript().pendingApproval() != null);
+	}
+
+	private boolean clickTabBar(double x, double y) {
+		int top = PADDING + HEADER_HEIGHT;
+		if (y < top || y >= top + TAB_BAR_HEIGHT) {
+			return false;
+		}
+		List<SessionTabs.Tab<SessionTab>> tabs = runtime.tabs();
+		TabBarLayout.Hit hit = tabBarLayout(tabs.size()).hit(x);
+		int activeIndex = runtime.activeTabIndex();
+		switch (hit.target()) {
+			case SELECT -> runtime.switchTab(tabs.get(hit.index()).id());
+			case CLOSE -> {
+				int closedId = tabs.get(hit.index()).id();
+				runtime.closeTab(closedId);
+				tabViews.remove(closedId);
+			}
+			case PREVIOUS -> runtime.switchTab(tabs.get(Math.max(0, activeIndex - 1)).id());
+			case NEXT -> runtime.switchTab(tabs.get(Math.min(tabs.size() - 1, activeIndex + 1)).id());
+			case ADD -> runtime.newTab();
+			case NONE -> {
+				return false;
+			}
+		}
+		syncActiveTab();
+		setFocused(this.inputBox);
+		return true;
+	}
+
+	/** Swaps in the active tab's draft and forgets click targets that belong to the previous tab. */
+	private void syncActiveTab() {
+		int activeId = runtime.activeTab().id();
+		if (activeId == shownTabId) {
+			return;
+		}
+		saveDraft();
+		shownTabId = activeId;
+		this.inputBox.setValue(tabViews.computeIfAbsent(activeId, id -> new TabView()).draft);
+		toggledEntryId = NO_ENTRY;
+		toolHitBoxes.clear();
+		shownApproval = null;
+		this.allowButton = hide(this.allowButton);
+		this.alwaysAllowButton = hide(this.alwaysAllowButton);
+		this.denyButton = hide(this.denyButton);
+	}
+
+	private void saveDraft() {
+		TabView view = tabViews.get(shownTabId);
+		if (view != null && this.inputBox != null) {
+			view.draft = this.inputBox.getValue();
+		}
+	}
+
+	private static Button hide(Button button) {
+		if (button != null) {
+			button.setVisible(false);
+			button.active = false;
+		}
+		return button;
+	}
+
+	private void resolveShownApproval(boolean allowed) {
+		if (shownApproval != null) {
+			shownApproval.resolve(allowed);
+		}
+	}
+
 	private void drawBubble(GuiGraphicsExtractor graphics, BubbleRow row, int top) {
 		TranscriptLayout.Bubble bubble = row.bubble();
 		int left = bubble.x();
@@ -303,11 +447,14 @@ public final class AnvilScreen extends Screen {
 
 	@Override
 	public boolean mouseClicked(MouseButtonEvent event, boolean doubleClick) {
+		if (event.isLeftMouse() && clickTabBar(event.x(), event.y())) {
+			return true;
+		}
 		if (event.isLeftMouse() && isOverTranscript(event.x(), event.y())) {
 			for (int i = toolHitBoxes.size() - 1; i >= 0; i--) {
 				ToolHitBox hit = toolHitBoxes.get(i);
 				if (hit.contains(event.y())) {
-					store.toggleExpanded(hit.entryId());
+					runtime.activeTab().content().transcript().toggleExpanded(hit.entryId());
 					toggledEntryId = hit.entryId();
 					return true;
 				}
@@ -330,7 +477,7 @@ public final class AnvilScreen extends Screen {
 				&& y <= lastTranscriptBottom;
 	}
 
-	private int offsetAfterToggle(List<RenderRow> rows, long entryId, int viewHeight, int maxScrollPx) {
+	private static int offsetAfterToggle(TabView view, List<RenderRow> rows, long entryId, int viewHeight, int maxScrollPx) {
 		int headerTop = -1;
 		int entryBottom = 0;
 		int y = 0;
@@ -342,10 +489,10 @@ public final class AnvilScreen extends Screen {
 			y += row.height();
 		}
 		if (headerTop < 0) {
-			return scrollOffsetPx;
+			return view.scrollOffsetPx;
 		}
 		return TranscriptLayout.offsetAfterToggle(
-				scrollOffsetPx == 0, lastScrollTopPx, headerTop, entryBottom, viewHeight, maxScrollPx);
+				view.scrollOffsetPx == 0, view.lastScrollTopPx, headerTop, entryBottom, viewHeight, maxScrollPx);
 	}
 
 	@Override
@@ -360,9 +507,10 @@ public final class AnvilScreen extends Screen {
 	@Override
 	public boolean mouseScrolled(double mouseX, double mouseY, double scrollX, double scrollY) {
 		toggledEntryId = NO_ENTRY;
-		scrollOffsetPx += (int) Math.round(scrollY * TranscriptLayout.LINE_HEIGHT * 2.0);
-		if (scrollOffsetPx < 0) {
-			scrollOffsetPx = 0;
+		TabView view = tabViews.get(shownTabId);
+		view.scrollOffsetPx += (int) Math.round(scrollY * TranscriptLayout.LINE_HEIGHT * 2.0);
+		if (view.scrollOffsetPx < 0) {
+			view.scrollOffsetPx = 0;
 		}
 		return true;
 	}
@@ -382,11 +530,12 @@ public final class AnvilScreen extends Screen {
 	}
 
 	private void followTail() {
-		scrollOffsetPx = 0;
+		tabViews.get(shownTabId).scrollOffsetPx = 0;
 		toggledEntryId = NO_ENTRY;
 	}
 
 	private void triggerUndo() {
+		TranscriptStore store = runtime.activeTab().content().transcript();
 		Thread t = new Thread(() -> {
 			UndoHistory.UndoOutcome outcome = UndoHistory.undoLatest(dev.anvil.core.tool.ToolContext.noop());
 			store.add(TranscriptStore.EntryKind.SYSTEM, outcome.message());
@@ -570,6 +719,13 @@ public final class AnvilScreen extends Screen {
 		public int height() {
 			return drawHeight + IMAGE_PADDING_Y;
 		}
+	}
+
+	/** What the screen remembers per tab while it is open. */
+	private static final class TabView {
+		int scrollOffsetPx;
+		int lastScrollTopPx;
+		String draft = "";
 	}
 
 	private record ToolHitBox(long entryId, int top, int bottom) {

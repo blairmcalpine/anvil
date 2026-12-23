@@ -17,6 +17,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 
 /**
  * Thread-safe UI transcript and pending-approval state backing {@link AnvilScreen}.
@@ -86,8 +87,10 @@ public final class TranscriptStore {
 	private static final int MAX_ARGS_PREVIEW = 180;
 	private static final long APPROVAL_TIMEOUT_SECONDS = 120;
 
+	/** Shared by all stores so entry ids, which key cached textures, stay unique across session tabs. */
+	private static final AtomicLong NEXT_ID = new AtomicLong(1);
+
 	private final Object lock = new Object();
-	private final AtomicLong nextId = new AtomicLong(1);
 	private final List<Entry> entries = new ArrayList<>();
 	private final Set<Long> expandedEntries = new HashSet<>();
 	private boolean streamingAssistant = false;
@@ -108,7 +111,7 @@ public final class TranscriptStore {
 		synchronized (lock) {
 			streamingAssistant = false;
 			evictIfFull();
-			entries.add(new Entry(nextId.getAndIncrement(), kind, text));
+			entries.add(new Entry(NEXT_ID.getAndIncrement(), kind, text));
 		}
 	}
 
@@ -129,7 +132,7 @@ public final class TranscriptStore {
 				return;
 			}
 			evictIfFull();
-			entries.add(new Entry(nextId.getAndIncrement(), EntryKind.ASSISTANT, delta));
+			entries.add(new Entry(NEXT_ID.getAndIncrement(), EntryKind.ASSISTANT, delta));
 			streamingAssistant = true;
 		}
 	}
@@ -151,7 +154,7 @@ public final class TranscriptStore {
 		synchronized (lock) {
 			streamingAssistant = false;
 			evictIfFull();
-			entries.add(new Entry(nextId.getAndIncrement(), EntryKind.TOOL, toolName, "", List.of(), call));
+			entries.add(new Entry(NEXT_ID.getAndIncrement(), EntryKind.TOOL, toolName, "", List.of(), call));
 		}
 	}
 
@@ -182,7 +185,7 @@ public final class TranscriptStore {
 			}
 			evictIfFull();
 			ToolCall call = new ToolCall(callId, "", finished, durationMs);
-			entries.add(new Entry(nextId.getAndIncrement(), EntryKind.TOOL, toolName, detail, images, call));
+			entries.add(new Entry(NEXT_ID.getAndIncrement(), EntryKind.TOOL, toolName, detail, images, call));
 			pruneOldImages();
 		}
 	}
@@ -315,14 +318,23 @@ public final class TranscriptStore {
 	/**
 	 * Blocks the background agent thread until the player clicks Allow/Deny in {@link AnvilScreen},
 	 * or until cancelled/stopped/disconnected/timed out.
+	 *
+	 * @param cancelled whether the run has been stopped. A stop sets this before calling
+	 *     {@link #cancelPendingApproval}, so one that ran before the request was published is seen here.
 	 */
-	public boolean awaitApproval(PermissionKind kind, String toolName, JsonObject args) {
+	public boolean awaitApproval(PermissionKind kind, String toolName, JsonObject args, BooleanSupplier cancelled) {
 		String rawArgs = args == null ? "{}" : args.toString();
 		String preview = rawArgs.length() > MAX_ARGS_PREVIEW
 				? rawArgs.substring(0, MAX_ARGS_PREVIEW) + "..."
 				: rawArgs;
 		PendingApproval req = new PendingApproval(toolName, kind, preview, new CompletableFuture<>());
 		this.pendingApproval.set(req);
+		// Check only after publishing: checking first would let a stop slip in between and orphan the request.
+		if (cancelled.getAsBoolean()) {
+			req.resolve(false);
+			this.pendingApproval.compareAndSet(req, null);
+			return false;
+		}
 		this.status = "Waiting for approval: " + toolName;
 		add(EntryKind.SYSTEM, "Approval requested: " + toolName + " (" + kind + ") " + preview);
 
@@ -338,13 +350,6 @@ public final class TranscriptStore {
 			return false;
 		} finally {
 			this.pendingApproval.compareAndSet(req, null);
-		}
-	}
-
-	public void resolvePendingApproval(boolean allowed) {
-		PendingApproval current = this.pendingApproval.get();
-		if (current != null) {
-			current.resolve(allowed);
 		}
 	}
 

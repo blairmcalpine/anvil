@@ -33,7 +33,8 @@ Anvil collaborates alongside the player rather than hijacking the player's camer
 
 ## Thread safety & lifecycle
 
-- **Background thread (`anvil-agent-loop`):** runs `AgentLoop` and all LLM HTTP calls so the game never freezes.
+- **Background threads (`anvil-agent-loop-N`):** run `AgentLoop` and all LLM HTTP calls so the game never freezes.
+- **Session tabs (`SessionWorkspace`):** each tab owns its `AgentSession`, `TranscriptStore`, permission prompts, and JSONL log, so tabs can run concurrently. They share one world, undo stack, and command queue. `latest-session.json` holds one conversation and follows the active tab.
 - **Game thread (`GameThreadBridge.call`):** every Minecraft world/player read or write runs on `Minecraft.getInstance().execute(...)` with a timeout, preserving interrupt status and unwrapping execution exceptions.
 - **Clean shutdown:** `AnvilRuntime` implements `AutoCloseable` and is closed via `ClientLifecycleEvents.CLIENT_STOPPING`.
 
