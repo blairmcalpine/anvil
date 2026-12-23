@@ -16,11 +16,14 @@ import dev.anvil.mod.bridge.GameThreadBridge;
 import dev.anvil.mod.builder.BuildQa;
 import dev.anvil.mod.builder.GroundStats;
 import dev.anvil.mod.builder.RegionRenderer;
+import dev.anvil.mod.render.RegionGpuRenderer;
+import dev.anvil.mod.render.RegionSnapshot;
 import dev.anvil.mod.ui.AnvilScreen;
 
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.Screenshot;
 import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.BuiltInRegistries;
@@ -54,6 +57,8 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.logging.Logger;
 
 import javax.imageio.IIOImage;
 import javax.imageio.ImageIO;
@@ -81,6 +86,9 @@ import static dev.anvil.mod.tools.ToolSupport.shortId;
  * </ul>
  */
 final class PerceptionTools {
+
+	private static final Logger LOG = Logger.getLogger(PerceptionTools.class.getName());
+	private static final AtomicBoolean WARNED_GPU_FALLBACK = new AtomicBoolean(false);
 
 	private static final int MIN_SCAN_RADIUS = 1;
 	private static final int MAX_SCAN_RADIUS = 6;
@@ -301,6 +309,7 @@ final class PerceptionTools {
 				props.add("width", property("integer", "Image width in pixels (320..1280, default 800)."));
 				props.add("height", property("integer", "Image height in pixels (320..1280, default 600)."));
 				props.add("cutY", property("integer", "Optional max Y cutaway height to inspect interiors."));
+				props.add("lighting", property("string", "Lighting mode: 'inspection' (default, bright neutral) or 'world' (captured block/sky light)."));
 				JsonObject hideArr = new JsonObject();
 				hideArr.addProperty("type", "array");
 				hideArr.add("items", property("string", "Block glob to hide (e.g. '*_leaves')."));
@@ -338,9 +347,10 @@ final class PerceptionTools {
 				int width = optionalInt(arguments, "width", DEFAULT_CAMERA_WIDTH, MIN_CAMERA_DIM, MAX_CAMERA_DIM);
 				int height = optionalInt(arguments, "height", DEFAULT_CAMERA_HEIGHT, MIN_CAMERA_DIM, MAX_CAMERA_DIM);
 				Integer cutY = optionalNullableInt(arguments, "cutY");
+				String lighting = optionalString(arguments, "lighting", "inspection");
 
-				RegionRenderer.RegionData data = readRegionData(minX, minY, minZ, maxX, maxY, maxZ, volume, context);
-				if (data == null) {
+				CapturedRegion captured = captureRegion(minX, minY, minZ, maxX, maxY, maxZ, volume, context);
+				if (captured == null) {
 					return ToolResult.error("Player is not currently in a world.");
 				}
 
@@ -353,8 +363,26 @@ final class PerceptionTools {
 							fov, width, height,
 							cutY, hideGlobs, highlights
 					);
-					RegionRenderer.RenderedImage rendered = RegionRenderer.renderCameraView(data, camOpts);
+					RegionRenderer.RenderedImage rendered = null;
+					String rendererKind = "software";
+					if (captured.snapshot != null) {
+						try {
+							rendered = RegionGpuRenderer.renderCameraView(
+									Minecraft.getInstance(),
+									captured.snapshot,
+									camOpts,
+									lighting
+							);
+							rendererKind = "gpu";
+						} catch (Throwable t) {
+							logGpuFallback(t);
+						}
+					}
+					if (rendered == null) {
+						rendered = RegionRenderer.renderCameraView(captured.data, camOpts);
+					}
 					JsonObject meta = new JsonObject();
+					meta.addProperty("renderer", rendererKind);
 					JsonArray camPos = new JsonArray();
 					camPos.add(round2(camX));
 					camPos.add(round2(camY));
@@ -414,6 +442,7 @@ final class PerceptionTools {
 				props.add("cutY", property("integer", "Optional max Y cutaway height to inspect interiors."));
 				props.add("skirt", property("integer", "Optional terrain skirt padding around X/Z (0..6, default 0) and down by min(2, skirt)."));
 				props.add("preset", property("string", "View preset: 'overview' (default), 'elevations', or 'corners'."));
+				props.add("lighting", property("string", "Lighting mode: 'inspection' (default, bright neutral) or 'world' (captured block/sky light)."));
 				JsonObject hideArr = new JsonObject();
 				hideArr.addProperty("type", "array");
 				hideArr.add("items", property("string", "Block glob to hide (e.g. '*_leaves')."));
@@ -441,7 +470,7 @@ final class PerceptionTools {
 				// Validate base box first.
 				checkedBoxVolume(minX, minY, minZ, maxX, maxY, maxZ, MAX_RENDER_VOLUME);
 
-				RegionRenderer.RegionData data = GameThreadBridge.call(client -> {
+				CapturedRegion captured = GameThreadBridge.call(client -> {
 					Level level = client.level;
 					if (level == null) {
 						return null;
@@ -489,21 +518,44 @@ final class PerceptionTools {
 					long volume = (long) (effMaxX - effMinX + 1)
 							* (effMaxY - effMinY + 1)
 							* (effMaxZ - effMinZ + 1);
-					return readRegionDataFromLevel(level, effMinX, effMinY, effMinZ, effMaxX, effMaxY, effMaxZ, volume, context);
+					RegionRenderer.RegionData data = readRegionDataFromLevel(level, effMinX, effMinY, effMinZ, effMaxX, effMaxY, effMaxZ, volume, context);
+					RegionSnapshot snapshot = (level instanceof ClientLevel clientLevel)
+							? RegionSnapshot.capture(clientLevel, effMinX, effMinY, effMinZ, effMaxX, effMaxY, effMaxZ)
+							: null;
+					return new CapturedRegion(data, snapshot);
 				});
 
-				if (data == null) {
+				if (captured == null) {
 					return ToolResult.error("Player is not currently in a world.");
 				}
 
 				String preset = optionalString(arguments, "preset", "overview");
+				String lighting = optionalString(arguments, "lighting", "inspection");
 				List<String> hideGlobs = parseHideGlobs(arguments);
 				List<RegionRenderer.HighlightBox> highlights = parseHighlights(arguments);
 
 				try {
 					RegionRenderer.RenderOptions opts = new RegionRenderer.RenderOptions(cutY, preset, hideGlobs, highlights);
-					RegionRenderer.RenderedSheet sheet = RegionRenderer.renderContactSheet(data, opts);
+					RegionRenderer.RenderedSheet sheet = null;
+					String rendererKind = "software";
+					if (captured.snapshot != null) {
+						try {
+							sheet = RegionGpuRenderer.renderContactSheet(
+									Minecraft.getInstance(),
+									captured.snapshot,
+									opts,
+									lighting
+							);
+							rendererKind = "gpu";
+						} catch (Throwable t) {
+							logGpuFallback(t);
+						}
+					}
+					if (sheet == null) {
+						sheet = RegionRenderer.renderContactSheet(captured.data, opts);
+					}
 					JsonObject meta = new JsonObject();
+					meta.addProperty("renderer", rendererKind);
 					meta.addProperty("dimensions", sheet.sizeX() + "x" + sheet.sizeY() + "x" + sheet.sizeZ());
 					meta.addProperty("preset", preset);
 					meta.addProperty("nonAirBlocks", sheet.nonAirBlocks());
@@ -1457,7 +1509,7 @@ final class PerceptionTools {
 		}
 	}
 
-	private static RegionRenderer.RegionData readRegionData(
+	private static CapturedRegion captureRegion(
 			int minX,
 			int minY,
 			int minZ,
@@ -1472,8 +1524,22 @@ final class PerceptionTools {
 			if (level == null) {
 				return null;
 			}
-			return readRegionDataFromLevel(level, minX, minY, minZ, maxX, maxY, maxZ, volume, context);
+			RegionRenderer.RegionData data = readRegionDataFromLevel(level, minX, minY, minZ, maxX, maxY, maxZ, volume, context);
+			RegionSnapshot snapshot = (level instanceof ClientLevel clientLevel)
+					? RegionSnapshot.capture(clientLevel, minX, minY, minZ, maxX, maxY, maxZ)
+					: null;
+			return new CapturedRegion(data, snapshot);
 		});
+	}
+
+	private static void logGpuFallback(Throwable t) {
+		if (WARNED_GPU_FALLBACK.compareAndSet(false, true)) {
+			LOG.log(
+					java.util.logging.Level.WARNING,
+					"RenderPearl offscreen renderer unavailable; falling back to software RegionRenderer: " + t.getMessage(),
+					t
+			);
+		}
 	}
 
 	private static RegionRenderer.RegionData readRegionDataFromLevel(
@@ -1582,6 +1648,8 @@ final class PerceptionTools {
 		double value = requireFiniteDouble(arguments, field);
 		return Math.max(min, Math.min(max, value));
 	}
+
+	private record CapturedRegion(RegionRenderer.RegionData data, RegionSnapshot snapshot) {}
 
 	private record EncodedScreenshot(int width, int height, int rawByteCount, String base64) {}
 
