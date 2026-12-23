@@ -2,10 +2,14 @@ package dev.anvil.mod.ui;
 
 import com.google.gson.JsonObject;
 
+import dev.anvil.core.message.ContentBlock;
 import dev.anvil.core.permission.PermissionKind;
+import dev.anvil.core.tool.ToolResult;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -27,7 +31,23 @@ public final class TranscriptStore {
 		SYSTEM
 	}
 
-	public record Entry(long id, EntryKind kind, String text) {}
+	public record Entry(
+			long id,
+			EntryKind kind,
+			String text,
+			String detail,
+			List<ContentBlock.Image> images
+	) {
+		public Entry {
+			text = text == null ? "" : text;
+			detail = detail == null ? "" : detail;
+			images = images == null ? List.of() : List.copyOf(images);
+		}
+
+		public Entry(long id, EntryKind kind, String text) {
+			this(id, kind, text, "", List.of());
+		}
+	}
 
 	public record PendingApproval(
 			String toolName,
@@ -40,6 +60,9 @@ public final class TranscriptStore {
 		}
 	}
 
+	public static final int MAX_DETAIL_CHARS = 2_000;
+	public static final int MAX_RETAINED_IMAGES = 12;
+	private static final int MAX_PREVIEW_CHARS = 120;
 	private static final int MAX_ENTRIES = 300;
 	private static final int MAX_ARGS_PREVIEW = 180;
 	private static final long APPROVAL_TIMEOUT_SECONDS = 120;
@@ -47,6 +70,7 @@ public final class TranscriptStore {
 	private final Object lock = new Object();
 	private final AtomicLong nextId = new AtomicLong(1);
 	private final List<Entry> entries = new ArrayList<>();
+	private final Set<Long> expandedEntries = new HashSet<>();
 	private boolean streamingAssistant = false;
 	private volatile String status = "Idle";
 	private volatile int estimatedTokens = 0;
@@ -58,9 +82,7 @@ public final class TranscriptStore {
 		}
 		synchronized (lock) {
 			streamingAssistant = false;
-			if (entries.size() >= MAX_ENTRIES) {
-				entries.removeFirst();
-			}
+			evictIfFull();
 			entries.add(new Entry(nextId.getAndIncrement(), kind, text));
 		}
 	}
@@ -81,9 +103,7 @@ public final class TranscriptStore {
 			if (delta.isBlank()) {
 				return;
 			}
-			if (entries.size() >= MAX_ENTRIES) {
-				entries.removeFirst();
-			}
+			evictIfFull();
 			entries.add(new Entry(nextId.getAndIncrement(), EntryKind.ASSISTANT, delta));
 			streamingAssistant = true;
 		}
@@ -99,21 +119,127 @@ public final class TranscriptStore {
 	 * Updates the most recent matching tool entry with its completion status and duration.
 	 */
 	public void finishTool(String toolName, boolean isError, long durationMs) {
+		finishTool(toolName, new ToolResult("", isError, false, List.of()), durationMs);
+	}
+
+	/**
+	 * Updates the most recent matching tool entry with its completion status, duration,
+	 * bounded text detail, and image attachments.
+	 */
+	public void finishTool(String toolName, ToolResult result, long durationMs) {
 		if (toolName == null || toolName.isBlank()) {
 			return;
 		}
-		String updatedText = toolName + " (" + durationMs + "ms) " + (isError ? "✗" : "✓");
+		ToolResult safeResult = result == null ? ToolResult.ok("") : result;
+		String detail = boundDetail(safeResult.text());
+		List<ContentBlock.Image> images = boundImages(safeResult.images());
+		String imgBadge = images.isEmpty()
+				? ""
+				: " [" + images.size() + " img]";
+		String updatedText = toolName + " (" + durationMs + "ms) " + (safeResult.isError() ? "✗" : "✓") + imgBadge;
 		synchronized (lock) {
-			for (int i = 0; i < entries.size(); i++) {
+			for (int i = entries.size() - 1; i >= 0; i--) {
 				Entry e = entries.get(i);
 				if (e.kind() == EntryKind.TOOL && e.text().equals(toolName)) {
-					entries.set(i, new Entry(e.id(), EntryKind.TOOL, updatedText));
+					entries.set(i, new Entry(e.id(), EntryKind.TOOL, updatedText, detail, images));
+					pruneOldImages();
 					return;
 				}
 			}
-			entries.add(new Entry(nextId.getAndIncrement(), EntryKind.TOOL, updatedText));
+			evictIfFull();
+			entries.add(new Entry(nextId.getAndIncrement(), EntryKind.TOOL, updatedText, detail, images));
+			pruneOldImages();
 		}
 	}
+
+	public boolean isExpanded(long entryId) {
+		synchronized (lock) {
+			return expandedEntries.contains(entryId);
+		}
+	}
+
+	public boolean toggleExpanded(long entryId) {
+		synchronized (lock) {
+			if (expandedEntries.contains(entryId)) {
+				expandedEntries.remove(entryId);
+				return false;
+			}
+			expandedEntries.add(entryId);
+			return true;
+		}
+	}
+
+	public Set<Long> snapshotExpanded() {
+		synchronized (lock) {
+			return Set.copyOf(expandedEntries);
+		}
+	}
+
+	public static String previewText(String detail) {
+		if (detail == null || detail.isBlank()) {
+			return "";
+		}
+		String singleLine = detail.replaceAll("\\s+", " ").trim();
+		if (singleLine.length() <= MAX_PREVIEW_CHARS) {
+			return singleLine;
+		}
+		return singleLine.substring(0, MAX_PREVIEW_CHARS) + "...";
+	}
+
+	private static String boundDetail(String raw) {
+		if (raw == null || raw.isBlank()) {
+			return "";
+		}
+		String trimmed = raw.trim();
+		if (trimmed.length() <= MAX_DETAIL_CHARS) {
+			return trimmed;
+		}
+		return trimmed.substring(0, MAX_DETAIL_CHARS) + "\n... [truncated]";
+	}
+
+	private static List<ContentBlock.Image> boundImages(List<ContentBlock.Image> raw) {
+		if (raw == null || raw.isEmpty()) {
+			return List.of();
+		}
+		if (raw.size() <= MAX_RETAINED_IMAGES) {
+			return List.copyOf(raw);
+		}
+		return List.copyOf(raw.subList(raw.size() - MAX_RETAINED_IMAGES, raw.size()));
+	}
+
+	private void evictIfFull() {
+		if (entries.size() >= MAX_ENTRIES) {
+			Entry removed = entries.removeFirst();
+			expandedEntries.remove(removed.id());
+		}
+	}
+
+	private void pruneOldImages() {
+		int total = 0;
+		for (Entry entry : entries) {
+			total += entry.images().size();
+		}
+		int toDrop = total - MAX_RETAINED_IMAGES;
+		if (toDrop <= 0) {
+			return;
+		}
+		for (int i = 0; i < entries.size() && toDrop > 0; i++) {
+			Entry entry = entries.get(i);
+			List<ContentBlock.Image> imgs = entry.images();
+			if (imgs.isEmpty()) {
+				continue;
+			}
+			if (imgs.size() <= toDrop) {
+				toDrop -= imgs.size();
+				entries.set(i, new Entry(entry.id(), entry.kind(), entry.text(), entry.detail(), List.of()));
+			} else {
+				List<ContentBlock.Image> kept = imgs.subList(toDrop, imgs.size());
+				toDrop = 0;
+				entries.set(i, new Entry(entry.id(), entry.kind(), entry.text(), entry.detail(), kept));
+			}
+		}
+	}
+
 	public List<Entry> snapshotEntries() {
 		synchronized (lock) {
 			return List.copyOf(entries);
@@ -125,6 +251,7 @@ public final class TranscriptStore {
 		synchronized (lock) {
 			streamingAssistant = false;
 			entries.clear();
+			expandedEntries.clear();
 		}
 		status = "Idle";
 		estimatedTokens = 0;

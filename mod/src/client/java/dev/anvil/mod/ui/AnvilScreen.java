@@ -1,20 +1,24 @@
 package dev.anvil.mod.ui;
 
+import dev.anvil.core.message.ContentBlock;
 import dev.anvil.mod.bridge.AnvilRuntime;
 import dev.anvil.mod.bridge.UndoHistory;
 
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
+import net.minecraft.client.gui.GuiPipeline;
 import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.components.EditBox;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.input.KeyEvent;
+import net.minecraft.client.input.MouseButtonEvent;
 import net.minecraft.network.chat.Component;
 import net.minecraft.util.FormattedCharSequence;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 
 /**
  * Dedicated in-game chat and control screen for Anvil.
@@ -26,6 +30,10 @@ public final class AnvilScreen extends Screen {
 	private static final int HEADER_HEIGHT = 24;
 	private static final int FOOTER_HEIGHT = 56;
 	private static final int LINE_HEIGHT = 11;
+	private static final int MAX_IMAGE_WIDTH = 260;
+	private static final int MAX_IMAGE_HEIGHT = 195;
+	private static final int IMAGE_PADDING_Y = 4;
+	private static final int IMAGE_INDENT = 18;
 	private static final int ENTER_KEY = 257;
 	private static final int KP_ENTER_KEY = 335;
 
@@ -37,6 +45,8 @@ public final class AnvilScreen extends Screen {
 	private static final int COLOR_USER = 0xFF7DD3FC;
 	private static final int COLOR_ASSISTANT = 0xFF86EFAC;
 	private static final int COLOR_TOOL = 0xFF94A3B8;
+	private static final int COLOR_TOOL_PREVIEW = 0xFF64748B;
+	private static final int COLOR_TOOL_DETAIL = 0xFFCBD5E1;
 	private static final int COLOR_RETRY = 0xFFFDE047;
 	private static final int COLOR_ERROR = 0xFFF87171;
 	private static final int COLOR_SYSTEM = 0xFFC4B5FD;
@@ -50,8 +60,13 @@ public final class AnvilScreen extends Screen {
 	private Button allowButton;
 	private Button alwaysAllowButton;
 	private Button denyButton;
-	private int scrollOffsetLines = 0;
+	private int scrollOffsetPx = 0;
 	private long lastEntryId = 0;
+	private int lastTranscriptTop = 0;
+	private int lastTranscriptBottom = 0;
+	private int lastTranscriptLeft = 0;
+	private int lastTranscriptRight = 0;
+	private final List<ToolHitBox> toolHitBoxes = new ArrayList<>();
 
 	public AnvilScreen(AnvilRuntime runtime, TranscriptStore store) {
 		super(Minecraft.getInstance(), Minecraft.getInstance().font, Component.literal("Anvil"));
@@ -91,8 +106,9 @@ public final class AnvilScreen extends Screen {
 				.bounds(x, btnY, 48, 18).build());
 		x += 52;
 		addRenderableWidget(Button.builder(Component.literal("Clear"), b -> {
+			TranscriptImageCache.clear();
 			runtime.clearHistory();
-			scrollOffsetLines = 0;
+			scrollOffsetPx = 0;
 		}).bounds(x, btnY, 48, 18).build());
 		x += 52;
 		addRenderableWidget(Button.builder(Component.literal("Settings"),
@@ -169,30 +185,79 @@ public final class AnvilScreen extends Screen {
 		int transcriptBottom = this.height - FOOTER_HEIGHT;
 		int transcriptWidth = panelW - 16;
 
-		// Build wrapped lines from transcript entries.
+		// Build wrapped rows (text + inline images) from transcript entries.
 		List<TranscriptStore.Entry> entries = store.snapshotEntries();
+		Set<Long> expanded = store.snapshotExpanded();
 		long latestId = entries.isEmpty() ? 0 : entries.getLast().id();
 		if (latestId != lastEntryId) {
 			lastEntryId = latestId;
 			// Only auto-follow if the user is already scrolled to the bottom.
-			if (scrollOffsetLines == 0) {
-				scrollOffsetLines = 0;
+			if (scrollOffsetPx == 0) {
+				scrollOffsetPx = 0;
 			}
 		}
 
-		List<RenderLine> lines = wrapEntries(this.font, entries, transcriptWidth);
-		int visibleLines = Math.max(1, (transcriptBottom - transcriptTop) / LINE_HEIGHT);
-		int maxScroll = Math.max(0, lines.size() - visibleLines);
-		scrollOffsetLines = Math.max(0, Math.min(scrollOffsetLines, maxScroll));
-		int startIdx = Math.max(0, lines.size() - visibleLines - scrollOffsetLines);
-		int endIdx = Math.min(lines.size(), startIdx + visibleLines);
+		List<RenderRow> rows = buildRows(this.font, entries, expanded, transcriptWidth);
+		int totalHeight = 0;
+		for (RenderRow row : rows) {
+			totalHeight += row.height();
+		}
+		int viewHeight = Math.max(1, transcriptBottom - transcriptTop - 4);
+		int maxScrollPx = Math.max(0, totalHeight - viewHeight);
+		scrollOffsetPx = Math.max(0, Math.min(scrollOffsetPx, maxScrollPx));
 
-		graphics.enableScissor(panelX + 6, transcriptTop, panelX + panelW - 6, transcriptBottom);
-		int y = transcriptTop + 2;
-		for (int i = startIdx; i < endIdx; i++) {
-			RenderLine line = lines.get(i);
-			graphics.text(this.font, line.text, panelX + 8, y, line.color, false);
-			y += LINE_HEIGHT;
+		lastTranscriptLeft = panelX + 6;
+		lastTranscriptRight = panelX + panelW - 6;
+		lastTranscriptTop = transcriptTop;
+		lastTranscriptBottom = transcriptBottom;
+		toolHitBoxes.clear();
+
+		int y = totalHeight > viewHeight
+				? transcriptTop + 2 - (maxScrollPx - scrollOffsetPx)
+				: transcriptTop + 2;
+
+		graphics.enableScissor(lastTranscriptLeft, transcriptTop, lastTranscriptRight, transcriptBottom);
+		for (RenderRow row : rows) {
+			int rowH = row.height();
+			int rowBottom = y + rowH;
+			if (rowBottom >= transcriptTop && y <= transcriptBottom) {
+				switch (row) {
+					case TextRow textRow -> {
+						graphics.text(this.font, textRow.text(), panelX + 8, y, textRow.color(), false);
+						if (textRow.clickable()) {
+							toolHitBoxes.add(new ToolHitBox(
+									textRow.entryId(),
+									Math.max(transcriptTop, y),
+									Math.min(transcriptBottom, rowBottom)
+							));
+						}
+					}
+					case ImageRow imgRow -> {
+						int imgX = panelX + 8 + IMAGE_INDENT;
+						int imgY = y + 2;
+						graphics.fill(
+								imgX - 1,
+								imgY - 1,
+								imgX + imgRow.drawWidth() + 1,
+								imgY + imgRow.drawHeight() + 1,
+								COLOR_BORDER
+						);
+						graphics.blit(
+								GuiPipeline.TEXTURED,
+								imgRow.texture().id(),
+								imgX,
+								imgY,
+								0f,
+								0f,
+								imgRow.drawWidth(),
+								imgRow.drawHeight(),
+								imgRow.drawWidth(),
+								imgRow.drawHeight()
+						);
+					}
+				}
+			}
+			y = rowBottom;
 		}
 		graphics.disableScissor();
 
@@ -206,6 +271,24 @@ public final class AnvilScreen extends Screen {
 	}
 
 	@Override
+	public boolean mouseClicked(MouseButtonEvent event, boolean doubleClick) {
+		if (event.isLeftMouse()
+				&& event.x() >= lastTranscriptLeft
+				&& event.x() <= lastTranscriptRight
+				&& event.y() >= lastTranscriptTop
+				&& event.y() <= lastTranscriptBottom) {
+			for (int i = toolHitBoxes.size() - 1; i >= 0; i--) {
+				ToolHitBox hit = toolHitBoxes.get(i);
+				if (event.y() >= hit.top() && event.y() < hit.bottom()) {
+					store.toggleExpanded(hit.entryId());
+					return true;
+				}
+			}
+		}
+		return super.mouseClicked(event, doubleClick);
+	}
+
+	@Override
 	public boolean keyPressed(KeyEvent event) {
 		if (event.key() == ENTER_KEY || event.key() == KP_ENTER_KEY) {
 			submitInput();
@@ -216,9 +299,9 @@ public final class AnvilScreen extends Screen {
 
 	@Override
 	public boolean mouseScrolled(double mouseX, double mouseY, double scrollX, double scrollY) {
-		scrollOffsetLines += (int) Math.round(scrollY * 2.0);
-		if (scrollOffsetLines < 0) {
-			scrollOffsetLines = 0;
+		scrollOffsetPx += (int) Math.round(scrollY * LINE_HEIGHT * 2.0);
+		if (scrollOffsetPx < 0) {
+			scrollOffsetPx = 0;
 		}
 		return true;
 	}
@@ -234,7 +317,7 @@ public final class AnvilScreen extends Screen {
 		} else {
 			runtime.ask(value);
 		}
-		scrollOffsetLines = 0;
+		scrollOffsetPx = 0;
 	}
 
 	private void triggerUndo() {
@@ -246,8 +329,17 @@ public final class AnvilScreen extends Screen {
 		t.start();
 	}
 
-	private static List<RenderLine> wrapEntries(Font font, List<TranscriptStore.Entry> entries, int maxWidth) {
-		List<RenderLine> result = new ArrayList<>();
+	private static List<RenderRow> buildRows(
+			Font font,
+			List<TranscriptStore.Entry> entries,
+			Set<Long> expanded,
+			int maxWidth
+	) {
+		List<RenderRow> result = new ArrayList<>();
+		int safeWidth = Math.max(40, maxWidth);
+		int detailWidth = Math.max(40, safeWidth - 20);
+		int maxImgWidth = Math.min(MAX_IMAGE_WIDTH, Math.max(40, safeWidth - IMAGE_INDENT - 8));
+
 		for (TranscriptStore.Entry entry : entries) {
 			String prefix = switch (entry.kind()) {
 				case USER -> "You: ";
@@ -265,12 +357,94 @@ public final class AnvilScreen extends Screen {
 				case ERROR -> COLOR_ERROR;
 				case SYSTEM -> COLOR_SYSTEM;
 			};
-			for (FormattedCharSequence seq : font.split(Component.literal(prefix + entry.text()), Math.max(40, maxWidth))) {
-				result.add(new RenderLine(seq, color));
+
+			if (entry.kind() == TranscriptStore.EntryKind.TOOL) {
+				boolean hasDetail = !entry.detail().isBlank();
+				boolean isExpanded = hasDetail && expanded.contains(entry.id());
+				String header = prefix + entry.text() + (hasDetail ? (isExpanded ? " ▾" : " ▸") : "");
+				for (FormattedCharSequence seq : font.split(Component.literal(header), safeWidth)) {
+					result.add(new TextRow(entry.id(), hasDetail, seq, color));
+				}
+				if (hasDetail) {
+					if (isExpanded) {
+						String[] lines = entry.detail().split("\\R", -1);
+						for (String rawLine : lines) {
+							String text = rawLine.isEmpty() ? " " : rawLine;
+							for (FormattedCharSequence seq : font.split(Component.literal("      " + text), detailWidth)) {
+								result.add(new TextRow(entry.id(), true, seq, COLOR_TOOL_DETAIL));
+							}
+						}
+					} else {
+						String preview = TranscriptStore.previewText(entry.detail());
+						if (!preview.isEmpty()) {
+							String clipped = font.plainSubstrByWidth(preview, detailWidth);
+							result.add(new TextRow(
+									entry.id(),
+									true,
+									Component.literal("      " + clipped).getVisualOrderText(),
+									COLOR_TOOL_PREVIEW
+							));
+						}
+					}
+				}
+				appendImageRows(result, font, entry, maxImgWidth);
+				continue;
 			}
+
+			for (FormattedCharSequence seq : font.split(Component.literal(prefix + entry.text()), safeWidth)) {
+				result.add(new TextRow(entry.id(), false, seq, color));
+			}
+			appendImageRows(result, font, entry, maxImgWidth);
 		}
 		return result;
 	}
 
-	private record RenderLine(FormattedCharSequence text, int color) {}
+	private static void appendImageRows(
+			List<RenderRow> out,
+			Font font,
+			TranscriptStore.Entry entry,
+			int maxImgWidth
+	) {
+		List<ContentBlock.Image> images = entry.images();
+		for (int i = 0; i < images.size(); i++) {
+			TranscriptImageCache.CachedTexture texture = TranscriptImageCache.getOrCreate(entry.id(), i, images.get(i));
+			if (texture == null) {
+				out.add(new TextRow(
+						entry.id(),
+						false,
+						Component.literal("      [image unavailable]").getVisualOrderText(),
+						COLOR_MUTED
+				));
+				continue;
+			}
+			double scaleW = (double) maxImgWidth / texture.width();
+			double scaleH = (double) MAX_IMAGE_HEIGHT / texture.height();
+			double scale = Math.min(1.0, Math.min(scaleW, scaleH));
+			int drawW = Math.max(1, (int) Math.round(texture.width() * scale));
+			int drawH = Math.max(1, (int) Math.round(texture.height() * scale));
+			out.add(new ImageRow(texture, drawW, drawH));
+		}
+	}
+
+	private sealed interface RenderRow permits TextRow, ImageRow {
+		int height();
+	}
+
+	private record TextRow(long entryId, boolean clickable, FormattedCharSequence text, int color)
+			implements RenderRow {
+		@Override
+		public int height() {
+			return LINE_HEIGHT;
+		}
+	}
+
+	private record ImageRow(TranscriptImageCache.CachedTexture texture, int drawWidth, int drawHeight)
+			implements RenderRow {
+		@Override
+		public int height() {
+			return drawHeight + IMAGE_PADDING_Y;
+		}
+	}
+
+	private record ToolHitBox(long entryId, int top, int bottom) {}
 }
