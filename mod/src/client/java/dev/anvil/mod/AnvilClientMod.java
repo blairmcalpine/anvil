@@ -8,6 +8,7 @@ import dev.anvil.mod.bridge.CommandDispatcher;
 import dev.anvil.mod.bridge.UndoHistory;
 import dev.anvil.mod.render.RegionGpuRenderer;
 import dev.anvil.mod.ui.AnvilScreen;
+import dev.anvil.mod.ui.TranscriptImageCache;
 
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
@@ -53,6 +54,7 @@ public final class AnvilClientMod implements ClientModInitializer {
 		});
 
 		ClientLifecycleEvents.CLIENT_STOPPING.register(client -> {
+			TranscriptImageCache.clear();
 			RegionGpuRenderer.close();
 			if (this.runtime != null) {
 				this.runtime.close();
