@@ -32,6 +32,11 @@ public final class ScrollPosition {
 		topPx = maxPx;
 	}
 
+	/** Distance from the top as of the last frame. */
+	public int top() {
+		return topPx;
+	}
+
 	public boolean isFollowing() {
 		return following;
 	}

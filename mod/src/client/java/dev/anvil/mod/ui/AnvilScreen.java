@@ -242,12 +242,15 @@ public final class AnvilScreen extends Screen {
 		int viewHeight = Math.max(1, transcriptBottom - transcriptTop - 4);
 		int maxScrollPx = Math.max(0, totalHeight - viewHeight);
 		ScrollPosition scroll = ui().scroll();
-		int scrollTopPx = scroll.resolve(maxScrollPx);
+		// Read before resolving, which moves a following view to the new tail.
+		boolean wasFollowing = scroll.isFollowing();
+		int wasTopPx = scroll.top();
+		scroll.resolve(maxScrollPx);
 		if (toggledEntryId != NO_ENTRY) {
-			revealToggled(scroll, rows, toggledEntryId, viewHeight, maxScrollPx);
-			scrollTopPx = scroll.resolve(maxScrollPx);
+			revealToggled(scroll, rows, toggledEntryId, wasFollowing, wasTopPx, viewHeight, maxScrollPx);
 			toggledEntryId = NO_ENTRY;
 		}
+		int scrollTopPx = scroll.top();
 
 		lastTranscriptLeft = panelX + 6;
 		lastTranscriptRight = panelX + panelW - 6;
@@ -581,7 +584,7 @@ public final class AnvilScreen extends Screen {
 		}
 		boolean handled = super.mouseClicked(event, doubleClick);
 		// A clicked button must not keep the keyboard, or the next thing typed goes nowhere.
-		if (handled && getFocused() instanceof Button) {
+		if (handled && getFocused() instanceof Button && Minecraft.getInstance().gui.screen() == this) {
 			setFocused(this.prompt.widget());
 		}
 		return handled;
@@ -617,7 +620,14 @@ public final class AnvilScreen extends Screen {
 	}
 
 	private static void revealToggled(
-			ScrollPosition scroll, List<RenderRow> rows, long entryId, int viewHeight, int maxScrollPx) {
+			ScrollPosition scroll,
+			List<RenderRow> rows,
+			long entryId,
+			boolean wasFollowing,
+			int wasTopPx,
+			int viewHeight,
+			int maxScrollPx
+	) {
 		int headerTop = -1;
 		int entryBottom = 0;
 		int y = 0;
@@ -632,7 +642,7 @@ public final class AnvilScreen extends Screen {
 			return;
 		}
 		scroll.setOffsetFromBottom(TranscriptLayout.offsetAfterToggle(
-				scroll.isFollowing(), scroll.resolve(maxScrollPx), headerTop, entryBottom, viewHeight, maxScrollPx));
+				wasFollowing, wasTopPx, headerTop, entryBottom, viewHeight, maxScrollPx));
 	}
 
 	@Override

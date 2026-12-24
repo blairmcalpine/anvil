@@ -32,6 +32,18 @@ class ScrollPositionTest {
 	}
 
 	@Test
+	void lastFramesPositionIsReadableBeforeAFollowingViewMoves() {
+		scroll.resolve(100);
+
+		assertEquals(100, scroll.top());
+		scroll.resolve(160);
+		scroll.setOffsetFromBottom(60);
+
+		assertEquals(100, scroll.top());
+		assertFalse(scroll.isFollowing());
+	}
+
+	@Test
 	void contentThatStopsOverflowingResetsToTheTail() {
 		scroll.resolve(100);
 		scroll.scrollBy(-40);
