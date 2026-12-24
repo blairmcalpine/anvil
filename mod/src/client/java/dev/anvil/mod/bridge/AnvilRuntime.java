@@ -1,18 +1,14 @@
 package dev.anvil.mod.bridge;
 
-import dev.anvil.core.agent.AgentConfig;
 import dev.anvil.core.agent.AgentSession;
 import dev.anvil.core.agent.AgentSetup;
-import dev.anvil.core.agent.RetryPolicy;
 import dev.anvil.core.permission.PermissionPolicy;
 import dev.anvil.core.permission.PermissionRule;
-import dev.anvil.core.provider.ModelLimits;
 import dev.anvil.core.provider.ProviderConfig;
 import dev.anvil.core.provider.ProviderFactory;
 import dev.anvil.core.session.SessionLog;
 import dev.anvil.core.tool.ToolContext;
 import dev.anvil.core.tool.ToolRegistry;
-import dev.anvil.core.tool.ToolResult;
 import dev.anvil.mod.config.AnvilConfig;
 import dev.anvil.mod.tools.MinecraftTools;
 import dev.anvil.mod.ui.SessionTabs;
@@ -113,7 +109,7 @@ public final class AnvilRuntime implements AutoCloseable {
 		}
 		AgentSetup nextSetup;
 		try {
-			nextSetup = setupFor(updated, next);
+			nextSetup = AgentSetups.create(updated, next);
 			AnvilConfig.save(configDir.resolve("anvil.json"), updated);
 		} catch (IllegalArgumentException e) {
 			return "Invalid provider config: " + e.getMessage();
@@ -128,24 +124,6 @@ public final class AnvilRuntime implements AutoCloseable {
 				TranscriptStore.EntryKind.SYSTEM,
 				"Model changed to " + updated.model() + ". Running tabs use it from their next request.");
 		return null;
-	}
-
-	private static AgentSetup setupFor(AnvilConfig config, ProviderConfig providerConfig) {
-		ModelLimits limits = config.modelLimits();
-		return new AgentSetup(
-				ProviderFactory.create(providerConfig),
-				new AgentConfig(
-						AgentConfig.DEFAULT_SYSTEM_PROMPT,
-						config.maxSteps(),
-						ToolResult.DEFAULT_MAX_CHARS,
-						limits.contextBudget(config.contextTokenBudget()),
-						0,
-						limits.requestOutputTokens(),
-						RetryPolicy.defaults().withMaxAttempts(config.maxRetries()),
-						config.maxRetainedImages(),
-						AgentConfig.DEFAULT_DOOM_LOOP_THRESHOLD,
-						config.llmCompaction(),
-						AgentConfig.DEFAULT_COMPACTION_TIMEOUT_MS));
 	}
 
 	public synchronized String saveConfigAndReload(AnvilConfig updated) {
@@ -225,7 +203,7 @@ public final class AnvilRuntime implements AutoCloseable {
 		ProviderConfig nextProviderConfig = loaded.toProviderConfig();
 		AgentSetup nextSetup;
 		try {
-			nextSetup = setupFor(loaded, nextProviderConfig);
+			nextSetup = AgentSetups.create(loaded, nextProviderConfig);
 		} catch (IllegalArgumentException e) {
 			LOG.log(Level.WARNING, "Invalid Anvil provider configuration", e);
 			transcript().add(TranscriptStore.EntryKind.ERROR, "Invalid provider config: " + e.getMessage());

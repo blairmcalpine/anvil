@@ -58,6 +58,8 @@ public final class ModelScreen extends Screen {
 	private String error = "";
 	private int highlight;
 	private int offset;
+	/** Where the rows start, below any loading or error message. */
+	private int rowsTop;
 
 	private EditBox baseUrlBox;
 	private EditBox keyBox;
@@ -91,6 +93,7 @@ public final class ModelScreen extends Screen {
 	@Override
 	protected void init() {
 		layout = ModelScreenLayout.of(this.width, this.height);
+		rowsTop = layout.list().y();
 
 		addRenderableWidget(button("◂▸ " + draft.providerName(), layout.provider(), () -> {
 			draft.nextProvider();
@@ -172,8 +175,8 @@ public final class ModelScreen extends Screen {
 	public boolean mouseClicked(MouseButtonEvent event, boolean doubleClick) {
 		if (event.isLeftMouse() && layout.list().contains(event.x(), event.y())) {
 			List<ModelList.Row> rows = rows();
-			int index = offset + (int) ((event.y() - layout.list().y()) / ModelScreenLayout.ROW_HEIGHT);
-			if (index < rows.size()) {
+			int index = offset + (int) Math.floor((event.y() - rowsTop) / ModelScreenLayout.ROW_HEIGHT);
+			if (event.y() >= rowsTop && index < rows.size()) {
 				highlight = index;
 				pick(rows.get(index));
 			}
@@ -188,7 +191,7 @@ public final class ModelScreen extends Screen {
 			return super.mouseScrolled(mouseX, mouseY, scrollX, scrollY);
 		}
 		offset = ModelList.clampOffset(
-				offset - (int) Math.signum(scrollY) * 3, layout.visibleRows(), rows().size());
+				offset - (int) Math.signum(scrollY) * 3, visibleRows(), rows().size());
 		return true;
 	}
 
@@ -199,7 +202,7 @@ public final class ModelScreen extends Screen {
 			List<ModelList.Row> rows = rows();
 			if (!rows.isEmpty()) {
 				highlight = Math.clamp(highlight + (event.isDown() ? 1 : -1), 0, rows.size() - 1);
-				offset = ModelList.scrollTo(offset, highlight, layout.visibleRows(), rows.size());
+				offset = ModelList.scrollTo(offset, highlight, visibleRows(), rows.size());
 			}
 			return true;
 		}
@@ -293,11 +296,27 @@ public final class ModelScreen extends Screen {
 	private void drawList(GuiGraphicsExtractor graphics, ModelCatalogLoader.State state) {
 		ModelScreenLayout.Rect area = layout.list();
 		graphics.fill(area.x(), area.y(), area.right(), area.bottom(), COLOR_PANEL);
+
+		String problem = draft.listProblem();
+		String status = problem != null ? problem : switch (state.status()) {
+			case LOADING -> "Loading models...";
+			case FAILED -> state.error() + " You can still type a model ID.";
+			case LOADED -> state.models().isEmpty() ? "No models listed. Type a model ID." : "";
+			case IDLE -> "Press Load to list models.";
+		};
+		rowsTop = area.y();
+		if (!status.isEmpty()) {
+			// Leaves at least one row to pick from.
+			rowsTop = drawWrapped(graphics, status, area.x() + 3, area.y() + 3, area.width() - 6,
+					area.bottom() - ModelScreenLayout.ROW_HEIGHT,
+					state.status() == ModelCatalogLoader.Status.FAILED ? COLOR_ERROR : COLOR_MUTED);
+		}
+
 		List<ModelList.Row> rows = rows();
-		offset = ModelList.clampOffset(offset, layout.visibleRows(), rows.size());
+		offset = ModelList.clampOffset(offset, visibleRows(), rows.size());
 		highlight = Math.clamp(highlight, 0, Math.max(0, rows.size() - 1));
-		int y = area.y();
-		for (int i = offset; i < rows.size() && i < offset + layout.visibleRows(); i++) {
+		int y = rowsTop;
+		for (int i = offset; i < rows.size() && i < offset + visibleRows(); i++) {
 			ModelList.Row row = rows.get(i);
 			if (i == highlight) {
 				graphics.fill(area.x(), y, area.right(), y + ModelScreenLayout.ROW_HEIGHT, COLOR_HIGHLIGHT);
@@ -308,18 +327,10 @@ public final class ModelScreen extends Screen {
 					current ? COLOR_CURRENT : row.typed() ? COLOR_MUTED : COLOR_TEXT, false);
 			y += ModelScreenLayout.ROW_HEIGHT;
 		}
+	}
 
-		String problem = draft.listProblem();
-		String status = problem != null ? problem : switch (state.status()) {
-			case LOADING -> "Loading models...";
-			case FAILED -> state.error() + " You can still type a model ID.";
-			case LOADED -> state.models().isEmpty() ? "No models listed. Type a model ID." : "";
-			case IDLE -> "Press Load to list models.";
-		};
-		if (!status.isEmpty()) {
-			drawWrapped(graphics, status, area.x() + 3, y + 3, area.width() - 6, area.bottom(),
-					state.status() == ModelCatalogLoader.Status.FAILED ? COLOR_ERROR : COLOR_MUTED);
-		}
+	private int visibleRows() {
+		return Math.max(1, (layout.list().bottom() - rowsTop) / ModelScreenLayout.ROW_HEIGHT);
 	}
 
 	private void drawDetails(GuiGraphicsExtractor graphics) {

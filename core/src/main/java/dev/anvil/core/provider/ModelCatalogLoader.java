@@ -101,9 +101,15 @@ public final class ModelCatalogLoader {
 			if (e instanceof InterruptedException) {
 				Thread.currentThread().interrupt();
 			}
-			error = timedOut.get()
-					? "The model list took too long to load."
-					: ErrorClassifier.fromThrowable(e, ModelCatalog.label(config.type()), config.apiKey()).userMessage();
+			if (timedOut.get()) {
+				error = "The model list took too long to load.";
+			} else if (e instanceof IllegalArgumentException) {
+				// The HTTP client refusing the address or a header; its own message can quote the key.
+				error = "Check the base URL and API key.";
+			} else {
+				error = ErrorClassifier.fromThrowable(e, ModelCatalog.label(config.type()), config.apiKey())
+						.userMessage();
+			}
 		} finally {
 			deadline.cancel(false);
 		}

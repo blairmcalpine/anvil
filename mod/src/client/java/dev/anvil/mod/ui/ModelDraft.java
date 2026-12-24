@@ -56,7 +56,9 @@ public final class ModelDraft {
 		this.keys = new LinkedHashMap<>(config.apiKeys());
 		this.recents = new ArrayList<>(config.recentModels());
 		// A config from before keys were kept per address: its one key belongs to the current one.
-		setApiKey(config.apiKey());
+		if (!config.apiKey().isEmpty()) {
+			setApiKey(config.apiKey());
+		}
 		this.details = saved(model);
 	}
 
