@@ -3,9 +3,8 @@ package dev.anvil.mod.bridge;
 import dev.anvil.core.agent.AgentConfig;
 import dev.anvil.core.agent.AgentSession;
 import dev.anvil.core.agent.RetryPolicy;
-import dev.anvil.core.permission.PermissionDecision;
-import dev.anvil.core.permission.PermissionKind;
 import dev.anvil.core.permission.PermissionPolicy;
+import dev.anvil.core.permission.PermissionRule;
 import dev.anvil.core.provider.LlmProvider;
 import dev.anvil.core.provider.ProviderConfig;
 import dev.anvil.core.provider.ProviderFactory;
@@ -22,9 +21,7 @@ import java.io.IOException;
 import java.nio.file.Path;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
-import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.logging.Level;
@@ -125,31 +122,21 @@ public final class AnvilRuntime implements AutoCloseable {
 		return null;
 	}
 
-	public synchronized void allowCategoryPermanently(TranscriptStore.PendingApproval pending) {
+	/** Answers a prompt with "Always": remembers the rules it offered and lets the call run. */
+	public synchronized void allowAlways(TranscriptStore.PendingApproval pending) {
 		Objects.requireNonNull(pending, "pending must not be null");
-		PermissionKind kind = pending.kind();
-		workspace.allow(kind);
-		AnvilConfig current = currentConfig();
-		Map<String, String> nextPerms = new LinkedHashMap<>(current.permissions());
-		nextPerms.put(kind.name(), PermissionDecision.ALLOW.name());
-		AnvilConfig updated = new AnvilConfig(
-				current.provider(),
-				current.baseUrl(),
-				current.apiKey(),
-				current.model(),
-				current.maxSteps(),
-				current.contextTokenBudget(),
-				current.maxRetries(),
-				current.maxRetainedImages(),
-				current.llmCompaction(),
-				nextPerms
-		);
+		List<PermissionRule> added = pending.always();
+		if (added.isEmpty()) {
+			return;
+		}
+		workspace.allow(added);
+		AnvilConfig updated = currentConfig().withRules(added);
+		this.config = updated;
 		try {
 			AnvilConfig.save(configDir.resolve("anvil.json"), updated);
-			this.config = updated;
-			transcript().add(TranscriptStore.EntryKind.SYSTEM, "Always allowing " + kind + " (saved to anvil.json).");
+			transcript().add(TranscriptStore.EntryKind.SYSTEM, "Rule saved to anvil.json. Remove it in Settings.");
 		} catch (IOException e) {
-			LOG.log(Level.WARNING, "Failed to persist Always Allow rule for " + kind, e);
+			LOG.log(Level.WARNING, "Failed to persist Always Allow rules " + added, e);
 			transcript().add(TranscriptStore.EntryKind.ERROR, "Allowed in memory, failed to save anvil.json: " + e.getMessage());
 		}
 		pending.resolve(true);
@@ -215,7 +202,9 @@ public final class AnvilRuntime implements AutoCloseable {
 		workspace.configure(
 				(approvals, listener) -> {
 					// Read the current config so a tab opened after "Always" keeps that rule.
-					PermissionPolicy permissions = new PermissionPolicy(currentConfig().toPermissionMap(), approvals);
+					AnvilConfig current = currentConfig();
+					PermissionPolicy permissions =
+							new PermissionPolicy(current.toPermissionMap(), current.rules(), approvals);
 					return new SessionWorkspace.Agent(
 							new AgentSession(provider, tools, permissions, agentConfig, listener), permissions);
 				},

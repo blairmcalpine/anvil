@@ -152,7 +152,7 @@ public final class AnvilScreen extends Screen {
 		this.alwaysAllowButton = addRenderableWidget(Button.builder(Component.literal("Always"),
 				b -> {
 					if (shownApproval != null) {
-						runtime.allowCategoryPermanently(shownApproval);
+						runtime.allowAlways(shownApproval);
 					}
 				})
 				.bounds(panelX + panelW - 120, bannerButtonY, 56, 18).build());
@@ -196,8 +196,9 @@ public final class AnvilScreen extends Screen {
 		boolean hasApproval = approval != null;
 		this.allowButton.setVisible(hasApproval);
 		this.allowButton.active = hasApproval;
-		this.alwaysAllowButton.setVisible(hasApproval);
-		this.alwaysAllowButton.active = hasApproval;
+		boolean offerAlways = hasApproval && !approval.always().isEmpty();
+		this.alwaysAllowButton.setVisible(offerAlways);
+		this.alwaysAllowButton.active = offerAlways;
 		this.denyButton.setVisible(hasApproval);
 		this.denyButton.active = hasApproval;
 

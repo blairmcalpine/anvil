@@ -4,9 +4,8 @@ import dev.anvil.core.agent.AgentEvent;
 import dev.anvil.core.agent.AgentSession;
 import dev.anvil.core.message.Message;
 import dev.anvil.core.message.Role;
-import dev.anvil.core.permission.PermissionDecision;
-import dev.anvil.core.permission.PermissionKind;
 import dev.anvil.core.permission.PermissionPolicy;
+import dev.anvil.core.permission.PermissionRule;
 import dev.anvil.core.session.SessionLog;
 import dev.anvil.core.session.SessionSnapshotStore;
 import dev.anvil.mod.ui.SessionTabs;
@@ -246,12 +245,12 @@ public final class SessionWorkspace implements AutoCloseable {
 		}
 	}
 
-	/** Applies an ALLOW rule to every open tab's policy. */
-	public void allow(PermissionKind kind) {
+	/** Applies newly remembered rules to every open tab's policy. */
+	public void allow(List<PermissionRule> rules) {
 		for (SessionTabs.Tab<SessionTab> tab : tabs.list()) {
 			PermissionPolicy permissions = tab.content().permissions;
 			if (permissions != null) {
-				permissions.setRule(kind, PermissionDecision.ALLOW);
+				permissions.addRules(rules);
 			}
 		}
 	}
@@ -284,8 +283,7 @@ public final class SessionWorkspace implements AutoCloseable {
 		closeLog(tab);
 		tab.log = logFactory.apply(target.id());
 		Agent agent = agentFactory.create(
-				(kind, toolName, args) ->
-						tab.transcript().awaitApproval(kind, toolName, args, () -> tab.stopRequested),
+				tab.transcript().approvalHandler(() -> tab.stopRequested),
 				event -> onEvent(tab, event)
 		);
 		tab.permissions = agent.permissions();

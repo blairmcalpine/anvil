@@ -48,6 +48,7 @@ public final class AnvilSettingsScreen extends Screen {
 	private String draftMaxRetries;
 	private String draftMaxImages;
 	private boolean llmCompaction;
+	private boolean forgetRules;
 	private String feedback = "";
 	private int feedbackColor = COLOR_ERROR;
 
@@ -147,6 +148,18 @@ public final class AnvilSettingsScreen extends Screen {
 			}).bounds(bx, by, cellW, 18).build());
 		}
 		y += 52;
+
+		// Only ALLOW rules are what "Always" adds; hand-written DENY and ASK rules are left alone.
+		long remembered = runtime.currentConfig().rules().stream()
+				.filter(rule -> rule.decision() == PermissionDecision.ALLOW)
+				.count();
+		if (remembered > 0 && !forgetRules) {
+			addRenderableWidget(Button.builder(Component.literal("Forget Always (" + remembered + ")"), b -> {
+				forgetRules = true;
+				b.active = false;
+				b.setMessage(Component.literal("Save to apply"));
+			}).bounds(x + formW - 100, 3, 100, 16).build());
+		}
 
 		addRenderableWidget(Button.builder(Component.literal("Save & Reload"), b -> saveAndClose())
 				.bounds(x, y, 110, 20).build());
@@ -288,7 +301,10 @@ public final class AnvilSettingsScreen extends Screen {
 				retries,
 				images,
 				llmCompaction,
-				permsMap
+				permsMap,
+				runtime.currentConfig().rules().stream()
+						.filter(rule -> !forgetRules || rule.decision() != PermissionDecision.ALLOW)
+						.toList()
 		);
 		String error = runtime.saveConfigAndReload(updated);
 		if (error == null) {

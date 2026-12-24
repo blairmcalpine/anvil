@@ -5,6 +5,8 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParseException;
 import com.google.gson.JsonParser;
 
+import dev.anvil.core.permission.PermissionRule;
+
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -152,6 +154,18 @@ public final class TranscriptLayout {
 			lines.addFirst(scalars.toString());
 		}
 		return List.copyOf(lines);
+	}
+
+	/** What answering "Always" would let through without asking again. */
+	public static String alwaysSummary(List<PermissionRule> rules) {
+		StringJoiner commands = new StringJoiner(", ");
+		for (PermissionRule rule : rules) {
+			if (!rule.tool().equals(PermissionRule.COMMANDS_TOOL)) {
+				return "\"Always\" allows every " + rule.tool() + " call.";
+			}
+			commands.add("/" + rule.pattern());
+		}
+		return "\"Always\" allows these commands: " + commands;
 	}
 
 	/** The first few scalar arguments as {@code key=value}, so a collapsed row says what the call did. */
