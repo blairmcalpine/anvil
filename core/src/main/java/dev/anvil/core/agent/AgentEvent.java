@@ -26,6 +26,7 @@ public sealed interface AgentEvent permits
 		AgentEvent.RetryScheduled,
 		AgentEvent.DoomLoopDetected,
 		AgentEvent.StateChanged,
+		AgentEvent.SteerDelivered,
 		AgentEvent.TurnEnd,
 		AgentEvent.Error {
 
@@ -191,6 +192,18 @@ public sealed interface AgentEvent permits
 		@Override
 		public String type() {
 			return "state_changed";
+		}
+	}
+
+	/** A queued follow-up joined the conversation, so the model sees it on its next step. */
+	record SteerDelivered(String message) implements AgentEvent {
+		public SteerDelivered {
+			Objects.requireNonNull(message, "message must not be null");
+		}
+
+		@Override
+		public String type() {
+			return "steer_delivered";
 		}
 	}
 

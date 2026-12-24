@@ -289,6 +289,7 @@ public final class AgentLoop {
 		for (String msg : steers) {
 			if (msg != null && !msg.isBlank()) {
 				appendHistory(Message.user(msg));
+				emit(new AgentEvent.SteerDelivered(msg));
 				added = true;
 			}
 		}

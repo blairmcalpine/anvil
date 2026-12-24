@@ -144,6 +144,11 @@ public final class AgentSession {
 		steerQueue.add(message);
 	}
 
+	/** Withdraws a follow-up. Returns false if the run has already taken it. */
+	public boolean unsteer(String message) {
+		return steerQueue.remove(message);
+	}
+
 	public void stop() {
 		activeCancel.set(true);
 	}
