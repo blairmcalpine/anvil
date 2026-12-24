@@ -22,9 +22,7 @@ import net.minecraft.network.chat.Component;
 import net.minecraft.util.FormattedCharSequence;
 
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.Set;
 
 /**
@@ -63,7 +61,6 @@ public final class AnvilScreen extends Screen {
 	private static final int COLOR_TAB_ACCENT = 0xFF60A5FA;
 
 	private final AnvilRuntime runtime;
-	private final Map<Integer, TabView> tabViews = new HashMap<>();
 	private int shownTabId = NO_TAB;
 	private int firstVisibleTab = 0;
 	private TranscriptStore.PendingApproval shownApproval;
@@ -99,10 +96,12 @@ public final class AnvilScreen extends Screen {
 		int panelW = this.width - PADDING * 2;
 		ComposerLayout.Plan plan = ComposerLayout.plan(this.height, TRANSCRIPT_TOP, 1, -1);
 
-		saveDraft();
 		this.prompt = new PromptBox(this.font, panelX + 6, plan.inputY(), panelW - 12, plan.inputHeight(),
 				Component.literal("Ask Anvil (Shift+Enter for a new line)"));
-		this.prompt.onChange(text -> ui().history().edited(text));
+		this.prompt.onChange(text -> {
+			ui().setDraft(text);
+			ui().history().edited(text);
+		});
 		addRenderableWidget(this.prompt.widget());
 		this.shownTabId = NO_TAB;
 		syncActiveTab();
@@ -163,7 +162,6 @@ public final class AnvilScreen extends Screen {
 		int panelH = this.height - PADDING * 2;
 		syncActiveTab();
 		TranscriptStore store = runtime.activeTab().content().transcript();
-		TabView view = tabViews.get(shownTabId);
 
 		graphics.fill(panelX, panelY, panelX + panelW, panelY + panelH, COLOR_BG);
 		graphics.fill(panelX, panelY, panelX + panelW, panelY + HEADER_HEIGHT, COLOR_PANEL);
@@ -224,12 +222,13 @@ public final class AnvilScreen extends Screen {
 		}
 		int viewHeight = Math.max(1, transcriptBottom - transcriptTop - 4);
 		int maxScrollPx = Math.max(0, totalHeight - viewHeight);
+		ScrollPosition scroll = ui().scroll();
+		int scrollTopPx = scroll.resolve(maxScrollPx);
 		if (toggledEntryId != NO_ENTRY) {
-			view.scrollOffsetPx = offsetAfterToggle(view, rows, toggledEntryId, viewHeight, maxScrollPx);
+			revealToggled(scroll, rows, toggledEntryId, viewHeight, maxScrollPx);
+			scrollTopPx = scroll.resolve(maxScrollPx);
 			toggledEntryId = NO_ENTRY;
 		}
-		view.scrollOffsetPx = Math.max(0, Math.min(view.scrollOffsetPx, maxScrollPx));
-		view.lastScrollTopPx = maxScrollPx - view.scrollOffsetPx;
 
 		lastTranscriptLeft = panelX + 6;
 		lastTranscriptRight = panelX + panelW - 6;
@@ -237,9 +236,7 @@ public final class AnvilScreen extends Screen {
 		lastTranscriptBottom = transcriptBottom;
 		toolHitBoxes.clear();
 
-		int y = totalHeight > viewHeight
-				? transcriptTop + 2 - (maxScrollPx - view.scrollOffsetPx)
-				: transcriptTop + 2;
+		int y = transcriptTop + 2 - scrollTopPx;
 
 		graphics.enableScissor(lastTranscriptLeft, transcriptTop, lastTranscriptRight, transcriptBottom);
 		for (RenderRow row : rows) {
@@ -381,7 +378,6 @@ public final class AnvilScreen extends Screen {
 			case CLOSE -> {
 				int closedId = tabs.get(hit.index()).id();
 				runtime.closeTab(closedId);
-				tabViews.remove(closedId);
 			}
 			case PREVIOUS -> runtime.switchTab(tabs.get(Math.max(0, activeIndex - 1)).id());
 			case NEXT -> runtime.switchTab(tabs.get(Math.min(tabs.size() - 1, activeIndex + 1)).id());
@@ -401,22 +397,14 @@ public final class AnvilScreen extends Screen {
 		if (activeId == shownTabId) {
 			return;
 		}
-		saveDraft();
 		shownTabId = activeId;
-		this.prompt.setValue(tabViews.computeIfAbsent(activeId, id -> new TabView()).draft);
+		this.prompt.setValue(ui().draft());
 		toggledEntryId = NO_ENTRY;
 		toolHitBoxes.clear();
 		shownApproval = null;
 		this.allowButton = hide(this.allowButton);
 		this.alwaysAllowButton = hide(this.alwaysAllowButton);
 		this.denyButton = hide(this.denyButton);
-	}
-
-	private void saveDraft() {
-		TabView view = tabViews.get(shownTabId);
-		if (view != null && this.prompt != null) {
-			view.draft = this.prompt.value();
-		}
 	}
 
 	private static Button hide(Button button) {
@@ -550,7 +538,8 @@ public final class AnvilScreen extends Screen {
 				&& y <= lastTranscriptBottom;
 	}
 
-	private static int offsetAfterToggle(TabView view, List<RenderRow> rows, long entryId, int viewHeight, int maxScrollPx) {
+	private static void revealToggled(
+			ScrollPosition scroll, List<RenderRow> rows, long entryId, int viewHeight, int maxScrollPx) {
 		int headerTop = -1;
 		int entryBottom = 0;
 		int y = 0;
@@ -562,10 +551,10 @@ public final class AnvilScreen extends Screen {
 			y += row.height();
 		}
 		if (headerTop < 0) {
-			return view.scrollOffsetPx;
+			return;
 		}
-		return TranscriptLayout.offsetAfterToggle(
-				view.scrollOffsetPx == 0, view.lastScrollTopPx, headerTop, entryBottom, viewHeight, maxScrollPx);
+		scroll.setOffsetFromBottom(TranscriptLayout.offsetAfterToggle(
+				scroll.isFollowing(), scroll.resolve(maxScrollPx), headerTop, entryBottom, viewHeight, maxScrollPx));
 	}
 
 	@Override
@@ -594,11 +583,7 @@ public final class AnvilScreen extends Screen {
 			return this.prompt.widget().mouseScrolled(mouseX, mouseY, scrollX, scrollY);
 		}
 		toggledEntryId = NO_ENTRY;
-		TabView view = tabViews.get(shownTabId);
-		view.scrollOffsetPx += (int) Math.round(scrollY * TranscriptLayout.LINE_HEIGHT * 2.0);
-		if (view.scrollOffsetPx < 0) {
-			view.scrollOffsetPx = 0;
-		}
+		ui().scroll().scrollBy(-(int) Math.round(scrollY * TranscriptLayout.LINE_HEIGHT * 2.0));
 		return true;
 	}
 
@@ -622,7 +607,7 @@ public final class AnvilScreen extends Screen {
 	}
 
 	private void followTail() {
-		tabViews.get(shownTabId).scrollOffsetPx = 0;
+		ui().scroll().follow();
 		toggledEntryId = NO_ENTRY;
 	}
 
@@ -634,13 +619,6 @@ public final class AnvilScreen extends Screen {
 		}, "anvil-undo");
 		t.setDaemon(true);
 		t.start();
-	}
-
-	/** What the screen remembers per tab while it is open. */
-	private static final class TabView {
-		int scrollOffsetPx;
-		int lastScrollTopPx;
-		String draft = "";
 	}
 
 	private record ToolHitBox(long entryId, RowAction action, int top, int bottom) {

@@ -7,8 +7,22 @@ package dev.anvil.mod.ui;
 public final class TabUiState {
 
 	private final InputHistory history = new InputHistory();
+	private final ScrollPosition scroll = new ScrollPosition();
+	private String draft = "";
 
 	public InputHistory history() {
 		return history;
+	}
+
+	public ScrollPosition scroll() {
+		return scroll;
+	}
+
+	public String draft() {
+		return draft;
+	}
+
+	public void setDraft(String draft) {
+		this.draft = draft;
 	}
 }
