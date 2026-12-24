@@ -15,7 +15,7 @@ class ComposerLayoutTest {
 
 	@Test
 	void oneLineDraftKeepsTheUsualFooter() {
-		ComposerLayout.Plan plan = ComposerLayout.plan(TALL, TOP, 1, -1);
+		ComposerLayout.Plan plan = ComposerLayout.plan(TALL, TOP, 1, -1, 0);
 
 		assertEquals(TALL - 34, plan.buttonsY());
 		assertEquals(18, plan.inputHeight());
@@ -25,8 +25,8 @@ class ComposerLayoutTest {
 
 	@Test
 	void boxGrowsUpwardWithTheDraftUpToSixLines() {
-		ComposerLayout.Plan three = ComposerLayout.plan(TALL, TOP, 3, -1);
-		ComposerLayout.Plan many = ComposerLayout.plan(TALL, TOP, 40, -1);
+		ComposerLayout.Plan three = ComposerLayout.plan(TALL, TOP, 3, -1, 0);
+		ComposerLayout.Plan many = ComposerLayout.plan(TALL, TOP, 40, -1, 0);
 
 		assertEquals(3 * 9 + 8, three.inputHeight());
 		assertEquals(6 * 9 + 8, many.inputHeight());
@@ -36,7 +36,7 @@ class ComposerLayoutTest {
 
 	@Test
 	void smallWindowsKeepSomeTranscriptAboveALongPromptAndDraft() {
-		ComposerLayout.Plan plan = ComposerLayout.plan(SMALL, TOP, 40, 30);
+		ComposerLayout.Plan plan = ComposerLayout.plan(SMALL, TOP, 40, 30, 0);
 
 		assertTrue(plan.approvalLines() >= 1);
 		assertTrue(plan.transcriptBottom() - TOP >= 40, "transcript " + (plan.transcriptBottom() - TOP));
@@ -46,10 +46,28 @@ class ComposerLayoutTest {
 
 	@Test
 	void approvalDetailIsNeverHiddenCompletely() {
-		ComposerLayout.Plan plan = ComposerLayout.plan(150, TOP, 6, 4);
+		ComposerLayout.Plan plan = ComposerLayout.plan(150, TOP, 6, 4, 0);
 
 		assertEquals(1, plan.approvalLines());
 		assertEquals(18, plan.inputHeight());
+	}
+
+	@Test
+	void queuedMessagesSitBetweenTheTranscriptAndTheBox() {
+		ComposerLayout.Plan plan = ComposerLayout.plan(TALL, TOP, 1, -1, 2);
+		ComposerLayout.Plan many = ComposerLayout.plan(TALL, TOP, 1, -1, 9);
+
+		assertEquals(2, plan.queueRows());
+		assertEquals(plan.inputY() - 2 * 11 - 3, plan.queueTop());
+		assertEquals(plan.queueTop() - 6, plan.transcriptBottom());
+		assertEquals(4, many.queueRows());
+	}
+
+	@Test
+	void aQueuedMessageStaysVisibleWhenSpaceRunsOut() {
+		ComposerLayout.Plan plan = ComposerLayout.plan(150, TOP, 6, 4, 3);
+
+		assertEquals(1, plan.queueRows());
 	}
 
 	@Test

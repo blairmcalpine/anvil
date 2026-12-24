@@ -11,7 +11,6 @@ import dev.anvil.mod.ui.TranscriptRows.RowAction;
 import dev.anvil.mod.ui.TranscriptRows.TextRow;
 
 import net.minecraft.client.Minecraft;
-import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.gui.GuiPipeline;
 import net.minecraft.client.gui.components.Button;
@@ -65,6 +64,7 @@ public final class AnvilScreen extends Screen {
 	private int firstVisibleTab = 0;
 	private TranscriptStore.PendingApproval shownApproval;
 	private PromptBox prompt;
+	private final QueuedMessagesPanel queuedPanel = new QueuedMessagesPanel();
 	private Button sendButton;
 	private Button stopButton;
 	private Button resumeButton;
@@ -94,7 +94,7 @@ public final class AnvilScreen extends Screen {
 	protected void init() {
 		int panelX = PADDING;
 		int panelW = this.width - PADDING * 2;
-		ComposerLayout.Plan plan = ComposerLayout.plan(this.height, TRANSCRIPT_TOP, 1, -1);
+		ComposerLayout.Plan plan = ComposerLayout.plan(this.height, TRANSCRIPT_TOP, 1, -1, 0);
 
 		this.prompt = new PromptBox(this.font, panelX + 6, plan.inputY(), panelW - 12, plan.inputHeight(),
 				Component.literal("Ask Anvil (Shift+Enter for a new line)"));
@@ -187,9 +187,15 @@ public final class AnvilScreen extends Screen {
 		this.denyButton.setVisible(hasApproval);
 		this.denyButton.active = hasApproval;
 
+		ui().queue().mergeReturned(this.prompt.value()).ifPresent(this.prompt::setValue);
+		List<MessageQueue.Queued> queued = ui().queue().pending();
 		List<FormattedCharSequence> approvalLines = hasApproval ? approvalLines(approval, panelW) : List.of();
 		ComposerLayout.Plan plan = ComposerLayout.plan(
-				this.height, TRANSCRIPT_TOP, this.prompt.lineCount(), hasApproval ? approvalLines.size() : -1);
+				this.height,
+				TRANSCRIPT_TOP,
+				this.prompt.lineCount(),
+				hasApproval ? approvalLines.size() : -1,
+				queued.size());
 		this.prompt.setBounds(plan.inputY(), plan.inputHeight());
 		this.allowButton.setY(plan.bannerTop() + 4);
 		this.alwaysAllowButton.setY(plan.bannerTop() + 4);
@@ -199,6 +205,8 @@ public final class AnvilScreen extends Screen {
 		if (hasApproval) {
 			drawApprovalBanner(graphics, approval, approvalLines, plan, panelX, panelW);
 		}
+		this.queuedPanel.draw(graphics, this.font, queued, plan.queueRows(), panelX + 8, panelX + panelW - 6,
+				plan.queueTop(), mouseX, mouseY);
 		int contentLeft = panelX + 8;
 		int transcriptWidth = panelW - 16;
 
@@ -213,7 +221,7 @@ public final class AnvilScreen extends Screen {
 		if (!activity.isEmpty()) {
 			int color = store.activity().kind() == TranscriptStore.ActivityKind.RETRYING ? COLOR_RETRY : COLOR_MUTED;
 			rows.add(new GapRow(TranscriptLayout.activityGap(entries.isEmpty() ? null : entries.getLast().kind())));
-			String clipped = clip(this.font, activity, transcriptWidth);
+			String clipped = ScreenText.clip(this.font, activity, transcriptWidth);
 			rows.add(new TextRow(NO_ENTRY, RowAction.NONE, Component.literal(clipped).getVisualOrderText(), color, 0));
 		}
 		int totalHeight = 0;
@@ -298,7 +306,7 @@ public final class AnvilScreen extends Screen {
 		// Update button enabled states dynamically.
 		this.stopButton.active = running;
 		this.resumeButton.active = runtime.canResume();
-		this.sendButton.setMessage(Component.literal(running ? "Steer" : "Send"));
+		this.sendButton.setMessage(Component.literal(running ? "Queue" : "Send"));
 
 		super.extractRenderState(graphics);
 	}
@@ -401,6 +409,7 @@ public final class AnvilScreen extends Screen {
 		this.prompt.setValue(ui().draft());
 		toggledEntryId = NO_ENTRY;
 		toolHitBoxes.clear();
+		queuedPanel.clear();
 		shownApproval = null;
 		this.allowButton = hide(this.allowButton);
 		this.alwaysAllowButton = hide(this.alwaysAllowButton);
@@ -462,14 +471,7 @@ public final class AnvilScreen extends Screen {
 
 		String question = "Allow " + approval.toolName() + "?";
 		int maxQuestionW = Math.max(40, panelW - 192);
-		graphics.text(this.font, clip(this.font, question, maxQuestionW), left + 8, questionTop + 9, COLOR_RETRY, false);
-	}
-
-	private static String clip(Font font, String text, int maxWidth) {
-		if (font.width(text) <= maxWidth) {
-			return text;
-		}
-		return font.plainSubstrByWidth(text, Math.max(0, maxWidth - font.width("..."))) + "...";
+		graphics.text(this.font, ScreenText.clip(this.font, question, maxQuestionW), left + 8, questionTop + 9, COLOR_RETRY, false);
 	}
 
 	private void drawBubble(GuiGraphicsExtractor graphics, BubbleRow row, int top) {
@@ -494,6 +496,9 @@ public final class AnvilScreen extends Screen {
 	@Override
 	public boolean mouseClicked(MouseButtonEvent event, boolean doubleClick) {
 		if (event.isLeftMouse() && clickTabBar(event.x(), event.y())) {
+			return true;
+		}
+		if (event.isLeftMouse() && clickQueued(event.x(), event.y())) {
 			return true;
 		}
 		if (event.isLeftMouse() && isOverTranscript(event.x(), event.y())) {
@@ -522,6 +527,21 @@ public final class AnvilScreen extends Screen {
 			setFocused(this.prompt.widget());
 		}
 		return handled;
+	}
+
+	private boolean clickQueued(double x, double y) {
+		QueuedMessagesPanel.Hit hit = this.queuedPanel.hit(x, y).orElse(null);
+		if (hit == null) {
+			return false;
+		}
+		runtime.withdraw(hit.id()).ifPresent(message -> {
+			if (hit.action() == QueuedMessagesPanel.Action.EDIT) {
+				String draft = this.prompt.value();
+				this.prompt.setValue(draft.isBlank() ? message : message + "\n\n" + draft);
+				setFocused(this.prompt.widget());
+			}
+		});
+		return true;
 	}
 
 	@Override

@@ -9,6 +9,7 @@ import dev.anvil.core.permission.PermissionKind;
 import dev.anvil.core.permission.PermissionPolicy;
 import dev.anvil.core.session.SessionLog;
 import dev.anvil.core.session.SessionSnapshotStore;
+import dev.anvil.mod.ui.MessageQueue;
 import dev.anvil.mod.ui.SessionTabs;
 import dev.anvil.mod.ui.TranscriptStore;
 
@@ -16,6 +17,7 @@ import java.io.IOException;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -160,13 +162,22 @@ public final class SessionWorkspace implements AutoCloseable {
 	/** Queues a follow-up on the active tab's run, or starts a run if it is idle. */
 	public void steer(String message) {
 		SessionTab tab = tabs.active().content();
-		if (!tab.isRunning()) {
-			ask(message);
-			return;
+		MessageQueue queue = tab.ui().queue();
+		// Locked against the end of the run, which would otherwise leave the message in a queue nobody reads.
+		synchronized (queue) {
+			if (tab.isRunning()) {
+				queue.add(message);
+				tab.session.steer(message);
+				return;
+			}
 		}
-		tab.transcript().add(TranscriptStore.EntryKind.USER, message);
-		tab.session.steer(message);
-		tab.transcript().add(TranscriptStore.EntryKind.SYSTEM, "Queued follow-up message.");
+		ask(message);
+	}
+
+	/** Takes back a queued message of the active tab, unless the run already has it. */
+	public Optional<String> withdraw(long queuedId) {
+		SessionTab tab = tabs.active().content();
+		return tab.ui().queue().withdraw(queuedId, tab.session::unsteer);
 	}
 
 	public void stop() {
@@ -267,7 +278,12 @@ public final class SessionWorkspace implements AutoCloseable {
 			} finally {
 				tab.transcript().endAssistantStream();
 				tab.transcript().setActivity(TranscriptStore.ActivityKind.IDLE);
-				tab.busy.set(false);
+				MessageQueue queue = tab.ui().queue();
+				synchronized (queue) {
+					AgentSession session = tab.session;
+					queue.reclaimAll(text -> session != null && session.unsteer(text));
+					tab.busy.set(false);
+				}
 			}
 		});
 	}
@@ -278,6 +294,7 @@ public final class SessionWorkspace implements AutoCloseable {
 		tab.stopRequested = true;
 		tab.transcript().cancelPendingApproval();
 		if (running) {
+			tab.ui().queue().reclaim(tab.session::unsteer);
 			tab.session.stop();
 			tab.transcript().setActivity(TranscriptStore.ActivityKind.STOPPING);
 		}
@@ -329,6 +346,10 @@ public final class SessionWorkspace implements AutoCloseable {
 				transcript.finishTool(end.callId(), end.toolName(), end.result(), end.durationMs());
 				// The next tool call or model step replaces this right away when there is one.
 				setActivity(tab, TranscriptStore.ActivityKind.THINKING, "");
+			}
+			case AgentEvent.SteerDelivered steer -> {
+				tab.ui().queue().delivered(steer.message());
+				transcript.add(TranscriptStore.EntryKind.USER, steer.message());
 			}
 			case AgentEvent.RetryScheduled retry -> {
 				transcript.discardAssistantStream();
