@@ -30,7 +30,6 @@ public final class AgentSession {
 
 	private final AgentLoop loop;
 	private final Consumer<AgentEvent> listener;
-	private final int maxRetainedImages;
 	private final AtomicReference<State> state = new AtomicReference<>(State.IDLE);
 	private final AtomicBoolean activeRun = new AtomicBoolean(false);
 	private final Queue<String> steerQueue = new ConcurrentLinkedQueue<>();
@@ -46,7 +45,6 @@ public final class AgentSession {
 			Consumer<AgentEvent> listener
 	) {
 		this.listener = listener != null ? listener : e -> {};
-		this.maxRetainedImages = config.maxRetainedImages();
 		this.loop = new AgentLoop(provider, tools, permissions, config, this::handleEvent);
 	}
 
@@ -95,6 +93,8 @@ public final class AgentSession {
 			transition(State.ERROR);
 			throw e;
 		} finally {
+			// Anything still queued missed this run; delivering it with a later prompt would be a surprise.
+			dropSteers();
 			activeRun.set(false);
 		}
 	}
@@ -128,6 +128,8 @@ public final class AgentSession {
 			transition(State.ERROR);
 			throw e;
 		} finally {
+			// Anything still queued missed this run; delivering it with a later prompt would be a surprise.
+			dropSteers();
 			activeRun.set(false);
 		}
 	}
@@ -144,8 +146,10 @@ public final class AgentSession {
 		steerQueue.add(message);
 	}
 
+	/** Cancels the run. Queued follow-ups are dropped and reported as {@link AgentEvent.SteersDropped}. */
 	public void stop() {
 		activeCancel.set(true);
+		dropSteers();
 	}
 
 	public void clear() {
@@ -185,7 +189,18 @@ public final class AgentSession {
 		return loop.history();
 	}
 
+	private void dropSteers() {
+		List<String> dropped = pollSteers();
+		if (!dropped.isEmpty()) {
+			listener.accept(new AgentEvent.SteersDropped(dropped));
+		}
+	}
+
 	private List<String> drainSteers() {
+		return activeCancel.get() ? List.of() : pollSteers();
+	}
+
+	private List<String> pollSteers() {
 		List<String> drained = new ArrayList<>();
 		String next;
 		while ((next = steerQueue.poll()) != null) {
@@ -224,9 +239,7 @@ public final class AgentSession {
 	}
 
 	private void updateTokenEstimate() {
-		estimatedTokens = ContextManager.estimateTokens(
-				ContextManager.pruneImages(loop.history(), maxRetainedImages)
-		);
+		estimatedTokens = loop.contextTokens();
 	}
 
 	public record Snapshot(

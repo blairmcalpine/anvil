@@ -86,6 +86,20 @@ public final class ErrorClassifier {
 		return fromStatusAndBody(status, raw, parseSuggestedDelayMs(null, raw), providerLabel, apiKey);
 	}
 
+	/** A stream that ended before the reply did, as when a proxy drops the connection cleanly. */
+	static ProviderException truncatedStream(String providerLabel) {
+		String message = providerLabel + " stream ended before the response was complete";
+		return new ProviderException(
+				ProviderException.ErrorKind.TRANSIENT,
+				null,
+				null,
+				providerLabel,
+				message,
+				message,
+				null,
+				"The reply from " + displayName(providerLabel) + " was cut off.");
+	}
+
 	/** The HTTP status the same error has when it is reported up front. Unknown ones count as transient. */
 	private static int streamErrorStatus(String code) {
 		if (code.matches("[45]\\d\\d")) {

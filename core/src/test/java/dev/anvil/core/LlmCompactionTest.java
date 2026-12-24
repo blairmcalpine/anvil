@@ -87,22 +87,23 @@ class LlmCompactionTest {
 		assertTrue(summaryRequest.messages().getFirst().plainText().contains("called scan"));
 
 		List<Message> sent = mainRequests.getFirst().messages();
-		assertEquals(Role.USER, sent.getFirst().role());
-		assertTrue(sent.getFirst().plainText().contains(SUMMARY));
-		assertFalse(sent.stream().anyMatch(m -> m.plainText().startsWith("old request")));
+		assertEquals("old request", sent.getFirst().plainText(), "the first request is kept verbatim");
+		assertEquals(Role.USER, sent.get(1).role());
+		assertTrue(sent.get(1).plainText().contains(SUMMARY));
 		assertEquals("next", sent.getLast().plainText());
 		assertToolPairs(sent);
 		assertTrue(ContextManager.estimateTokens(sent) <= BUDGET);
 		assertEquals(AgentEvent.CompactionMethod.LLM, compaction().method());
-		assertEquals(sent.getFirst(), loop.history().getFirst());
+		assertEquals(sent.get(1), loop.history().get(1));
 	}
 
 	@Test
 	void keepsFewerRecentMessagesAndClipsSummaryToFitBudget() {
-		AgentLoop loop = loop(true, 60_000, request -> text("y".repeat(20_000)), 12);
+		AgentLoop loop = loop(true, 60_000, request -> text("y".repeat(20_000)), 10_000);
 		List<Message> history = new ArrayList<>();
+		history.add(Message.user("old request"));
 		for (int i = 0; i < 20; i++) {
-			history.add(Message.user("old request " + i + " " + "a".repeat(400)));
+			history.add(Message.user("more " + i + " " + "a".repeat(400)));
 		}
 		loop.replaceHistory(history);
 
@@ -216,7 +217,7 @@ class LlmCompactionTest {
 
 		assertEquals(1, summaryRequests.size());
 		assertEquals(2, mainRequests.size());
-		assertTrue(mainRequests.getLast().messages().getFirst().plainText().contains(SUMMARY));
+		assertTrue(mainRequests.getLast().messages().get(1).plainText().contains(SUMMARY));
 		assertToolPairs(mainRequests.getLast().messages());
 	}
 
@@ -232,7 +233,7 @@ class LlmCompactionTest {
 		});
 		loop.replaceHistory(longHistory());
 		assertCompleted(loop);
-		String first = loop.history().getFirst().plainText();
+		String first = loop.history().get(1).plainText();
 
 		fail.set(true);
 		List<Message> grown = new ArrayList<>(loop.history());
@@ -240,7 +241,8 @@ class LlmCompactionTest {
 		loop.replaceHistory(grown);
 		assertCompleted(loop);
 
-		assertEquals(first, loop.history().getFirst().plainText());
+		assertEquals("old request", loop.history().getFirst().plainText());
+		assertTrue(loop.history().get(1).plainText().startsWith(first));
 		assertTrue(first.endsWith("END"));
 		assertToolPairs(loop.history());
 	}
@@ -252,8 +254,9 @@ class LlmCompactionTest {
 		assertCompleted(loop);
 
 		assertEquals(21, mainRequests.size());
-		// Compacting only to just under the budget would summarize on every second step (7 calls).
-		assertEquals(4, summaryRequests.size());
+		// Compacting only to just under the budget would summarize far more often.
+		// Fewer calls than before: keeping recent history by tokens frees more room each time.
+		assertEquals(3, summaryRequests.size());
 		mainRequests.forEach(r -> assertTrue(ContextManager.estimateTokens(r.messages()) <= 1_000));
 	}
 
@@ -274,6 +277,8 @@ class LlmCompactionTest {
 		assertEquals(AgentEvent.CompactionMethod.HEURISTIC_FALLBACK, methods.getFirst());
 		assertTrue(methods.stream().skip(1).allMatch(AgentEvent.CompactionMethod.HEURISTIC::equals));
 
+		loop.replaceHistory(List.of(
+				Message.user("old request"), Message.assistantText("a".repeat(8_000)), Message.assistantText("ok")));
 		assertCompleted(loop);
 		assertEquals(2, summaryRequests.size(), "the next run tries again");
 	}
@@ -335,7 +340,8 @@ class LlmCompactionTest {
 		assertEquals(1, summaryRequests.size());
 		assertEquals(AgentEvent.CompactionMethod.HEURISTIC_FALLBACK, compaction().method());
 		List<Message> sent = mainRequests.getFirst().messages();
-		assertTrue(sent.getFirst().plainText().startsWith("[Compacted earlier conversation summary]"));
+		assertEquals("old request", sent.getFirst().plainText());
+		assertTrue(sent.get(1).plainText().startsWith("[Compacted earlier conversation summary]"));
 		assertToolPairs(sent);
 		assertFalse(events.stream().anyMatch(AgentEvent.Error.class::isInstance));
 	}
@@ -368,7 +374,8 @@ class LlmCompactionTest {
 	/** Over budget, with parallel tool results straddling the default keep-recent split. */
 	private static List<Message> longHistory() {
 		return List.of(
-				Message.user("old request " + "a".repeat(2_400)),
+				Message.user("old request"),
+				Message.assistantText("Looking around. " + "a".repeat(2_400)),
 				Message.assistant(List.of(
 						new ContentBlock.ToolCall("c1", "scan", new JsonObject()),
 						new ContentBlock.ToolCall("c2", "scan", new JsonObject()))),
@@ -384,17 +391,17 @@ class LlmCompactionTest {
 		return loop(llm, timeoutMs, summarizer, 4);
 	}
 
-	private AgentLoop loop(boolean llm, long timeoutMs, Summarizer summarizer, int keepRecent) {
+	private AgentLoop loop(boolean llm, long timeoutMs, Summarizer summarizer, int keepRecentTokens) {
 		return new AgentLoop(
 				provider(summarizer, () -> {}),
 				registry(),
 				PermissionPolicy.allowAll(),
-				config(llm, timeoutMs, BUDGET, keepRecent),
+				config(llm, timeoutMs, BUDGET, keepRecentTokens),
 				events::add);
 	}
 
-	private static AgentConfig config(boolean llm, long timeoutMs, int budget, int keepRecent) {
-		return new AgentConfig("sys", 5, 8_000, budget, keepRecent, 1024, RetryPolicy.none(), 2, 3, llm, timeoutMs);
+	private static AgentConfig config(boolean llm, long timeoutMs, int budget, int keepRecentTokens) {
+		return new AgentConfig("sys", 5, 8_000, budget, keepRecentTokens, 1024, RetryPolicy.none(), 2, 3, llm, timeoutMs);
 	}
 
 	/** Summary requests are the only ones sent without tools. */

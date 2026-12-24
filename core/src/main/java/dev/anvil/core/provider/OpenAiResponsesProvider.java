@@ -144,6 +144,11 @@ public final class OpenAiResponsesProvider implements LlmProvider {
 		JsonObject root = new JsonObject();
 		root.addProperty("model", config.model());
 		root.addProperty("store", false);
+		// Keeps a conversation's requests on the same cache, as pi and opencode do. OpenAI caps it at 64.
+		if (!request.sessionId().isEmpty()) {
+			String key = request.sessionId();
+			root.addProperty("prompt_cache_key", key.substring(0, Math.min(64, key.length())));
+		}
 		root.addProperty("max_output_tokens", Math.max(MIN_OUTPUT_TOKENS, request.maxTokens()));
 		if (!request.systemPrompt().isBlank()) {
 			root.addProperty("instructions", request.systemPrompt());
@@ -359,12 +364,10 @@ public final class OpenAiResponsesProvider implements LlmProvider {
 					String callId = ProviderHttpHelper.optionalString(item, "call_id", "");
 					String name = ProviderHttpHelper.optionalString(item, "name", "");
 					if (callId.isBlank() || name.isBlank()) {
-						throw new IllegalStateException("OpenAI function_call missing call_id or name: " + item);
+						throw new IllegalStateException("OpenAI function_call missing call_id or name");
 					}
-					String args = ProviderHttpHelper.optionalString(item, "arguments", "");
-					blocks.put(index, new ContentBlock.ToolCall(callId, name, args.isBlank()
-							? new JsonObject()
-							: ProviderHttpHelper.parseJsonObject(args, "OpenAI tool arguments")));
+					blocks.put(index, ProviderHttpHelper.toolCall(
+							callId, name, ProviderHttpHelper.optionalString(item, "arguments", ""), ""));
 				}
 				default -> {
 				}
@@ -381,9 +384,15 @@ public final class OpenAiResponsesProvider implements LlmProvider {
 					ProviderHttpHelper.optionalObject(response, "incomplete_details"), "reason", "");
 			stopReason = "max_output_tokens".equals(reason) ? "length" : reason.isEmpty() ? status : reason;
 			JsonObject u = ProviderHttpHelper.optionalObject(response, "usage");
+			// input_tokens includes both cache counts.
+			JsonObject details = ProviderHttpHelper.optionalObject(u, "input_tokens_details");
+			int cached = ProviderHttpHelper.optionalInt(details, "cached_tokens", 0);
+			int written = ProviderHttpHelper.optionalInt(details, "cache_write_tokens", 0);
 			usage = new LlmResponse.Usage(
-					ProviderHttpHelper.optionalInt(u, "input_tokens", 0),
-					ProviderHttpHelper.optionalInt(u, "output_tokens", 0));
+					Math.max(0, ProviderHttpHelper.optionalInt(u, "input_tokens", 0) - cached - written),
+					ProviderHttpHelper.optionalInt(u, "output_tokens", 0),
+					cached,
+					written);
 		}
 
 		LlmResponse build() throws IOException {

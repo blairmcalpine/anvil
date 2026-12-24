@@ -261,13 +261,9 @@ class AgentLoopTest {
 
 	@Test
 	void emptyResponseEmitsErrorWithFinishReasonAndStopsWithError() {
-		Deque<LlmResponse> scripted = new ArrayDeque<>(List.of(
-				new LlmResponse(
-						List.of(),
-						"MAX_TOKENS",
-						new LlmResponse.Usage(120, 4096)
-				)
-		));
+		LlmResponse cutOff = new LlmResponse(List.of(), "MAX_TOKENS", new LlmResponse.Usage(120, 4096));
+		// Two continuations are tried before giving up.
+		Deque<LlmResponse> scripted = new ArrayDeque<>(List.of(cutOff, cutOff, cutOff));
 
 		List<AgentEvent> events = new ArrayList<>();
 		AgentLoop loop = new AgentLoop(
@@ -280,7 +276,7 @@ class AgentLoopTest {
 		AgentLoop.RunResult result = loop.run("hello", new AtomicBoolean(false));
 
 		assertEquals(AgentEvent.StopReason.ERROR, result.reason());
-		assertEquals(1, result.steps());
+		assertEquals(3, result.steps());
 		AgentEvent.Error error = events.stream()
 				.filter(AgentEvent.Error.class::isInstance)
 				.map(AgentEvent.Error.class::cast)

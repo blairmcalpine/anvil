@@ -58,7 +58,9 @@ public sealed interface ContentBlock
 		}
 	}
 
-	record ToolCall(String id, String name, JsonObject arguments, String thoughtSignature) implements ContentBlock {
+	/** @param argumentsError why the model's arguments could not be read; empty when they could */
+	record ToolCall(String id, String name, JsonObject arguments, String thoughtSignature, String argumentsError)
+			implements ContentBlock {
 		public ToolCall {
 			Objects.requireNonNull(id, "id must not be null");
 			Objects.requireNonNull(name, "name must not be null");
@@ -67,6 +69,11 @@ public sealed interface ContentBlock
 			}
 			arguments = arguments == null ? new JsonObject() : arguments.deepCopy();
 			thoughtSignature = thoughtSignature == null ? "" : thoughtSignature;
+			argumentsError = argumentsError == null ? "" : argumentsError;
+		}
+
+		public ToolCall(String id, String name, JsonObject arguments, String thoughtSignature) {
+			this(id, name, arguments, thoughtSignature, "");
 		}
 
 		public ToolCall(String id, String name, JsonObject arguments) {

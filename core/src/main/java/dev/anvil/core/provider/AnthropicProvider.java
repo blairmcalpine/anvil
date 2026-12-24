@@ -138,6 +138,11 @@ public final class AnthropicProvider implements LlmProvider {
 		private final Map<Integer, StringBuilder> textBlocks = new TreeMap<>();
 		private final Map<Integer, ToolFragment> toolBlocks = new TreeMap<>();
 		private String stopReason = "end_turn";
+		private boolean stopped;
+		private int inputTokens;
+		private int outputTokens;
+		private int cacheReadTokens;
+		private int cacheWriteTokens;
 
 		AnthropicStreamAccumulator(StreamListener listener) {
 			this(listener, "");
@@ -226,7 +231,11 @@ public final class AnthropicProvider implements LlmProvider {
 				}
 				case "error" -> throw ErrorClassifier.fromStreamError(
 						ProviderHttpHelper.optionalObject(event, "error"), "Anthropic", "");
+				case "message_start" -> readUsage(ProviderHttpHelper.optionalObject(
+						ProviderHttpHelper.optionalObject(event, "message"), "usage"));
+				case "message_stop" -> stopped = true;
 				case "message_delta" -> {
+					readUsage(ProviderHttpHelper.optionalObject(event, "usage"));
 					if (event.has("delta") && event.get("delta").isJsonObject()) {
 						String stop = ProviderHttpHelper.optionalString(event.getAsJsonObject("delta"), "stop_reason", "");
 						if (!stop.isEmpty()) {
@@ -239,7 +248,18 @@ public final class AnthropicProvider implements LlmProvider {
 			}
 		}
 
+		/** Counts are running totals, so a later event replaces only the ones it repeats. */
+		private void readUsage(JsonObject u) {
+			inputTokens = ProviderHttpHelper.optionalInt(u, "input_tokens", inputTokens);
+			outputTokens = ProviderHttpHelper.optionalInt(u, "output_tokens", outputTokens);
+			cacheReadTokens = ProviderHttpHelper.optionalInt(u, "cache_read_input_tokens", cacheReadTokens);
+			cacheWriteTokens = ProviderHttpHelper.optionalInt(u, "cache_creation_input_tokens", cacheWriteTokens);
+		}
+
 		LlmResponse build() {
+			if (!stopped) {
+				throw ErrorClassifier.truncatedStream("Anthropic");
+			}
 			// Thinking has to go back exactly where it was, so keep the order the blocks arrived in.
 			Map<Integer, ContentBlock> blocks = new TreeMap<>();
 			thinkingBlocks.forEach((idx, frag) -> {
@@ -260,12 +280,12 @@ public final class AnthropicProvider implements LlmProvider {
 					continue;
 				}
 				String raw = frag.json.toString();
-				JsonObject args = !raw.isBlank()
-						? ProviderHttpHelper.parseJsonObject(raw, "Anthropic streamed tool_use input")
-						: (frag.fallbackInput != null ? frag.fallbackInput : new JsonObject());
-				blocks.put(entry.getKey(), new ContentBlock.ToolCall(frag.id, frag.name, args));
+				blocks.put(entry.getKey(), raw.isBlank() && frag.fallbackInput != null
+						? new ContentBlock.ToolCall(frag.id, frag.name, frag.fallbackInput)
+						: ProviderHttpHelper.toolCall(frag.id, frag.name, raw, ""));
 			}
-			return new LlmResponse(new ArrayList<>(blocks.values()), stopReason, LlmResponse.Usage.EMPTY);
+			return new LlmResponse(new ArrayList<>(blocks.values()), stopReason,
+					new LlmResponse.Usage(inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens));
 		}
 
 		private static final class ThinkingFragment {
@@ -399,7 +419,49 @@ public final class AnthropicProvider implements LlmProvider {
 		}
 		root.add("messages", messages);
 
-		return new Prepared(root, hash(prefix));
+		String prefixHash = hash(prefix);
+		// Only now, so that cache markers are never part of what thinking is bound to.
+		addCacheBreakpoints(root);
+		return new Prepared(root, prefixHash);
+	}
+
+	/**
+	 * Marks the system prompt, the last tool, and the newest message, as pi and opencode do. Anthropic
+	 * then charges about a tenth for everything up to a mark it has seen before, which is nearly all of
+	 * a long tool loop.
+	 */
+	private static void addCacheBreakpoints(JsonObject root) {
+		if (root.has("system")) {
+			JsonObject block = new JsonObject();
+			block.addProperty("type", "text");
+			block.add("text", root.get("system"));
+			markCached(block);
+			JsonArray system = new JsonArray();
+			system.add(block);
+			root.add("system", system);
+		}
+		JsonArray tools = ProviderHttpHelper.optionalArray(root, "tools");
+		if (!tools.isEmpty()) {
+			markCached(tools.get(tools.size() - 1).getAsJsonObject());
+		}
+		JsonArray messages = root.getAsJsonArray("messages");
+		if (messages.isEmpty()) {
+			return;
+		}
+		JsonArray content = messages.get(messages.size() - 1).getAsJsonObject().getAsJsonArray("content");
+		for (int i = content.size() - 1; i >= 0; i--) {
+			// Thinking must go back exactly as it came, and cannot carry a mark.
+			if (!isThinking(content.get(i))) {
+				markCached(content.get(i).getAsJsonObject());
+				return;
+			}
+		}
+	}
+
+	private static void markCached(JsonObject block) {
+		JsonObject cacheControl = new JsonObject();
+		cacheControl.addProperty("type", "ephemeral");
+		block.add("cache_control", cacheControl);
 	}
 
 	/** Index of the player message that began this turn. One right after tool results only steers it. */
@@ -510,7 +572,7 @@ public final class AnthropicProvider implements LlmProvider {
 					String id = ProviderHttpHelper.optionalString(b, "id", "");
 					String name = ProviderHttpHelper.optionalString(b, "name", "");
 					if (id.isBlank() || name.isBlank()) {
-						throw new IllegalStateException("Anthropic tool_use block missing id or name: " + b);
+						throw new IllegalStateException("Anthropic tool_use block missing id or name");
 					}
 					JsonObject input = b.has("input") && b.get("input").isJsonObject()
 							? b.getAsJsonObject("input")
@@ -525,9 +587,11 @@ public final class AnthropicProvider implements LlmProvider {
 		LlmResponse.Usage usage = LlmResponse.Usage.EMPTY;
 		if (root.has("usage") && root.get("usage").isJsonObject()) {
 			JsonObject u = root.getAsJsonObject("usage");
-			int in = ProviderHttpHelper.optionalInt(u, "input_tokens", 0);
-			int out = ProviderHttpHelper.optionalInt(u, "output_tokens", 0);
-			usage = new LlmResponse.Usage(in, out);
+			usage = new LlmResponse.Usage(
+					ProviderHttpHelper.optionalInt(u, "input_tokens", 0),
+					ProviderHttpHelper.optionalInt(u, "output_tokens", 0),
+					ProviderHttpHelper.optionalInt(u, "cache_read_input_tokens", 0),
+					ProviderHttpHelper.optionalInt(u, "cache_creation_input_tokens", 0));
 		}
 
 		return new LlmResponse(blocks, stopReason, usage);

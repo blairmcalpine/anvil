@@ -9,6 +9,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Map;
 import java.util.Optional;
@@ -23,9 +24,9 @@ class AnvilConfigTest {
 	Path tempDir;
 
 	@Test
-	void llmCompactionIsOptInAndPersists() throws IOException {
-		assertFalse(AnvilConfig.defaults().llmCompaction());
-		assertFalse(AnvilConfig.fromJsonObject(new JsonObject()).llmCompaction());
+	void llmCompactionIsOnByDefaultAndPersists() throws IOException {
+		assertTrue(AnvilConfig.defaults().llmCompaction());
+		assertTrue(AnvilConfig.fromJsonObject(new JsonObject()).llmCompaction());
 
 		JsonObject enabled = new JsonObject();
 		enabled.addProperty("llmCompaction", true);
@@ -33,6 +34,24 @@ class AnvilConfigTest {
 		AnvilConfig.save(path, AnvilConfig.fromJsonObject(enabled));
 
 		assertTrue(AnvilConfig.loadOrCreate(path).llmCompaction());
+	}
+
+	@Test
+	void oldDefaultsInASavedFileAreUpgradedOnceAndLaterChoicesKept() throws IOException {
+		Path path = tempDir.resolve("anvil.json");
+		Files.writeString(path, "{\"maxSteps\":20,\"contextTokenBudget\":32000,\"llmCompaction\":false}");
+
+		AnvilConfig upgraded = AnvilConfig.loadOrCreate(path);
+		assertEquals(50, upgraded.maxSteps());
+		assertEquals(0, upgraded.contextTokenBudget());
+		assertTrue(upgraded.llmCompaction());
+
+		AnvilConfig.save(path, new AnvilConfig(
+				"openai", "", "", "m", 20, 9_000, 3, 1, false, upgraded.permissions()));
+		AnvilConfig chosen = AnvilConfig.loadOrCreate(path);
+		assertEquals(20, chosen.maxSteps());
+		assertEquals(9_000, chosen.contextTokenBudget());
+		assertFalse(chosen.llmCompaction());
 	}
 
 	@Test

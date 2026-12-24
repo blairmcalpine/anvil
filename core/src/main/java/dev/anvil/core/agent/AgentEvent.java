@@ -5,6 +5,7 @@ import com.google.gson.JsonObject;
 import dev.anvil.core.permission.PermissionKind;
 import dev.anvil.core.tool.ToolResult;
 
+import java.util.List;
 import java.util.Objects;
 
 /**
@@ -25,6 +26,7 @@ public sealed interface AgentEvent permits
 		AgentEvent.CompactionPerformed,
 		AgentEvent.RetryScheduled,
 		AgentEvent.DoomLoopDetected,
+		AgentEvent.SteersDropped,
 		AgentEvent.StateChanged,
 		AgentEvent.TurnEnd,
 		AgentEvent.Error {
@@ -180,6 +182,18 @@ public sealed interface AgentEvent permits
 		@Override
 		public String type() {
 			return "doom_loop_detected";
+		}
+	}
+
+	/** Follow-ups that were queued but never reached the model, so the player can send them again. */
+	record SteersDropped(List<String> messages) implements AgentEvent {
+		public SteersDropped {
+			messages = List.copyOf(messages);
+		}
+
+		@Override
+		public String type() {
+			return "steers_dropped";
 		}
 	}
 

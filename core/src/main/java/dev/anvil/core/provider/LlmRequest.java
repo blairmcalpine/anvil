@@ -10,7 +10,8 @@ public record LlmRequest(
 		String systemPrompt,
 		List<Message> messages,
 		List<ToolRegistry.ToolSpec> tools,
-		int maxTokens
+		int maxTokens,
+		String sessionId
 ) {
 	public LlmRequest {
 		systemPrompt = systemPrompt == null ? "" : systemPrompt;
@@ -20,5 +21,10 @@ public record LlmRequest(
 		if (maxTokens <= 0) {
 			throw new IllegalArgumentException("maxTokens must be positive: " + maxTokens);
 		}
+		sessionId = sessionId == null ? "" : sessionId;
+	}
+
+	public LlmRequest(String systemPrompt, List<Message> messages, List<ToolRegistry.ToolSpec> tools, int maxTokens) {
+		this(systemPrompt, messages, tools, maxTokens, "");
 	}
 }

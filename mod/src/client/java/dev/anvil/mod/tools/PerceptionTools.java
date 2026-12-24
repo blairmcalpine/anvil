@@ -7,6 +7,7 @@ import com.google.gson.JsonObject;
 
 import dev.anvil.core.message.ContentBlock;
 import dev.anvil.core.permission.PermissionKind;
+import dev.anvil.core.tool.OutputLimit;
 import dev.anvil.core.tool.Tool;
 import dev.anvil.core.tool.ToolContext;
 import dev.anvil.core.tool.ToolRegistry;
@@ -548,6 +549,12 @@ final class PerceptionTools {
 			@Override
 			public String name() {
 				return "read_region";
+			}
+
+			/** The largest box is about 20,000 characters of JSON, which the default would cut mid-array. */
+			@Override
+			public OutputLimit outputLimit() {
+				return new OutputLimit(32_000, OutputLimit.Keep.HEAD_TAIL, "Read a smaller box to see every voxel.");
 			}
 
 			@Override

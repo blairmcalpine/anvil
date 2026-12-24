@@ -48,7 +48,7 @@ class ThinkingReplayTest {
 		step(history, "c1", List.of(IMAGE));
 		step(history, "c2", List.of(IMAGE));
 		// c1 came before the first image. c2 saw it, and it is about to be pruned.
-		List<Message> pruned = ContextManager.pruneImages(history, 1);
+		List<Message> pruned = ContextManager.pruneImages(history, 0);
 		assertEquals(List.of("sig-c1"), sentSignatures(pruned));
 
 		// Reasoning produced from the pruned history stays usable while that history holds.
@@ -98,7 +98,8 @@ class ThinkingReplayTest {
 			byte[] reply = (rejected
 					? "{\"error\":{\"message\":\"messages.1.content.0: The block is bound to a different conversation\"}}"
 					: "data: {\"type\":\"content_block_start\",\"index\":0,"
-							+ "\"content_block\":{\"type\":\"text\",\"text\":\"ok\"}}\n\n")
+							+ "\"content_block\":{\"type\":\"text\",\"text\":\"ok\"}}\n\n"
+							+ "data: {\"type\":\"message_stop\"}\n\n")
 					.getBytes(StandardCharsets.UTF_8);
 			exchange.sendResponseHeaders(rejected ? 400 : 200, reply.length);
 			exchange.getResponseBody().write(reply);

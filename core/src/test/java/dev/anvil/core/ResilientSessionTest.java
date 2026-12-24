@@ -240,11 +240,10 @@ class ResilientSessionTest {
 				Message.toolResult("c3", "render_region", "s3", false, List.of(img3))
 		);
 
-		List<Message> pruned = ContextManager.pruneImages(history, 2);
+		List<Message> pruned = ContextManager.pruneImages(history, 0);
 		assertEquals("sig_xyz", ((ContentBlock.ToolCall) pruned.get(0).blocks().get(0)).thoughtSignature());
 		assertTrue(pruned.get(1).blocks().get(1) instanceof ContentBlock.Text);
-		assertTrue(pruned.get(2).blocks().get(1) instanceof ContentBlock.Image);
-		assertTrue(pruned.get(3).blocks().get(1) instanceof ContentBlock.Image);
+		assertTrue(pruned.get(3).blocks().get(1) instanceof ContentBlock.Text);
 		// Original history stays intact.
 		assertTrue(history.get(1).blocks().get(1) instanceof ContentBlock.Image);
 		assertTrue(ContextManager.estimateTokens(pruned) < ContextManager.estimateTokens(history));
