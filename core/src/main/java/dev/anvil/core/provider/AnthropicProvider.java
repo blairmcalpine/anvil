@@ -35,6 +35,7 @@ public final class AnthropicProvider implements LlmProvider {
 
 	private static final Gson GSON = new Gson();
 	private static final String ANTHROPIC_VERSION = "2023-06-01";
+	private static final Pattern SAFE_TOOL_ID = Pattern.compile("[a-zA-Z0-9_-]+");
 	/** The smallest budget the API accepts. */
 	private static final int MIN_THINKING_BUDGET = 1_024;
 	/** A one or two digit minor version, so the date in {@code claude-opus-4-20250514} is not taken for one. */
@@ -443,7 +444,7 @@ public final class AnthropicProvider implements LlmProvider {
 					case ContentBlock.ToolCall c -> {
 						JsonObject b = new JsonObject();
 						b.addProperty("type", "tool_use");
-						b.addProperty("id", c.id());
+						b.addProperty("id", toolId(c.id()));
 						b.addProperty("name", c.name());
 						b.add("input", c.arguments());
 						pendingContent.add(b);
@@ -451,7 +452,7 @@ public final class AnthropicProvider implements LlmProvider {
 					case ContentBlock.ToolResult r -> {
 						JsonObject b = new JsonObject();
 						b.addProperty("type", "tool_result");
-						b.addProperty("tool_use_id", r.toolCallId());
+						b.addProperty("tool_use_id", toolId(r.toolCallId()));
 						b.addProperty("content", r.content());
 						if (r.isError()) {
 							b.addProperty("is_error", true);
@@ -513,12 +514,32 @@ public final class AnthropicProvider implements LlmProvider {
 
 	/** Index of the player message that began this turn. One right after tool results only steers it. */
 	private static int currentTurnStart(List<Message> messages) {
-		for (int i = messages.size() - 1; i > 0; i--) {
-			if (messages.get(i).role() == Role.USER && messages.get(i - 1).role() != Role.TOOL) {
+		int i = messages.size() - 1;
+		while (i > 0) {
+			if (messages.get(i).role() != Role.USER) {
+				i--;
+				continue;
+			}
+			// Several in a row were delivered together, so what came before the first of them decides.
+			while (i > 0 && messages.get(i - 1).role() == Role.USER) {
+				i--;
+			}
+			if (i == 0 || messages.get(i - 1).role() != Role.TOOL) {
 				return i;
 			}
+			i--;
 		}
 		return 0;
+	}
+
+	/**
+	 * Other providers' call ids can hold characters Anthropic rejects, which would fail every later request
+	 * after switching to Claude. The hash keeps ids apart that differ only in those characters.
+	 */
+	static String toolId(String id) {
+		return SAFE_TOOL_ID.matcher(id).matches()
+				? id
+				: id.replaceAll("[^a-zA-Z0-9_-]", "_") + "_" + Integer.toHexString(id.hashCode());
 	}
 
 	private static JsonObject thinkingJson(ContentBlock.Thinking thinking) {

@@ -4,6 +4,7 @@ import com.google.gson.Gson;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 
 import dev.anvil.core.message.ContentBlock;
 import dev.anvil.core.message.Message;
@@ -103,6 +104,16 @@ public final class OpenAiCompatibleProvider implements LlmProvider {
 		}
 	}
 
+	/**
+	 * Gemini rejects a tool result when the signed reasoning behind its call is missing. Claude does not, but
+	 * rejects reasoning whose earlier messages changed, as Anvil's do, so only Gemini's is sent back.
+	 */
+	private String replayBinding() {
+		return "openrouter".equals(config.type()) && config.model().startsWith("google/")
+				? "openrouter:" + config.model()
+				: "";
+	}
+
 	/** OpenRouter nests the level; OpenAI, Groq, Ollama, and compatible servers take a flat field. */
 	private void addEffort(JsonObject body) {
 		Effort effort = config.effort();
@@ -131,7 +142,7 @@ public final class OpenAiCompatibleProvider implements LlmProvider {
 			reqBuilder.header("Authorization", "Bearer " + config.apiKey());
 		}
 
-		OpenAiStreamAccumulator acc = new OpenAiStreamAccumulator(listener);
+		OpenAiStreamAccumulator acc = new OpenAiStreamAccumulator(listener, replayBinding());
 		if (ProviderHttpHelper.streamSse(
 				http, reqBuilder.build(), cancelled, "OpenAI-compatible", config.apiKey(), acc::accept)) {
 			acc.done();
@@ -147,9 +158,17 @@ public final class OpenAiCompatibleProvider implements LlmProvider {
 		/** Servers differ: some send a finish_reason, some only [DONE], most both. */
 		private boolean finished;
 		private LlmResponse.Usage usage = LlmResponse.Usage.EMPTY;
+		private final JsonArray details = new JsonArray();
+		private final String binding;
 
 		OpenAiStreamAccumulator(StreamListener listener) {
+			this(listener, "");
+		}
+
+		/** @param binding the model whose reasoning is kept for sending back, or empty to only show it */
+		OpenAiStreamAccumulator(StreamListener listener, String binding) {
 			this.listener = listener != null ? listener : StreamListener.NONE;
+			this.binding = binding;
 		}
 
 		void done() {
@@ -182,6 +201,11 @@ public final class OpenAiCompatibleProvider implements LlmProvider {
 				return;
 			}
 			JsonObject delta = choice.getAsJsonObject("delta");
+			for (JsonElement detail : ProviderHttpHelper.optionalArray(delta, "reasoning_details")) {
+				if (detail.isJsonObject()) {
+					addDetail(detail.getAsJsonObject());
+				}
+			}
 			String reasoning = reasoningText(delta);
 			if (!reasoning.isEmpty()) {
 				listener.onReasoning(reasoning);
@@ -219,6 +243,31 @@ public final class OpenAiCompatibleProvider implements LlmProvider {
 			}
 		}
 
+		/** Joins the pieces of one entry, as pi does. Encrypted entries always arrive whole. */
+		private void addDetail(JsonObject detail) {
+			JsonObject last = details.isEmpty() ? null : details.get(details.size() - 1).getAsJsonObject();
+			String type = ProviderHttpHelper.optionalString(detail, "type", "");
+			String field = switch (type) {
+				case "reasoning.text" -> "text";
+				case "reasoning.summary" -> "summary";
+				default -> "";
+			};
+			boolean continues = last != null && !field.isEmpty()
+					&& type.equals(ProviderHttpHelper.optionalString(last, "type", ""))
+					&& (!detail.has("index") || !last.has("index") || detail.get("index").equals(last.get("index")));
+			if (!continues) {
+				details.add(detail.deepCopy());
+				return;
+			}
+			last.addProperty(field, ProviderHttpHelper.optionalString(last, field, "")
+					+ ProviderHttpHelper.optionalString(detail, field, ""));
+			for (Map.Entry<String, JsonElement> entry : detail.entrySet()) {
+				if (!last.has(entry.getKey()) || last.get(entry.getKey()).isJsonNull()) {
+					last.add(entry.getKey(), entry.getValue());
+				}
+			}
+		}
+
 		/**
 		 * Reasoning has no standard field here: OpenRouter, Groq, and Ollama use {@code reasoning}, DeepSeek
 		 * and vLLM {@code reasoning_content}. Some send several at once, so only the first is used.
@@ -247,6 +296,9 @@ public final class OpenAiCompatibleProvider implements LlmProvider {
 				throw ErrorClassifier.truncatedStream("OpenAI-compatible");
 			}
 			List<ContentBlock> blocks = new ArrayList<>();
+			if (!binding.isEmpty() && !details.isEmpty()) {
+				blocks.add(new ContentBlock.Thinking("", "", GSON.toJson(details), binding));
+			}
 			if (!text.isEmpty()) {
 				blocks.add(new ContentBlock.Text(text.toString()));
 			}
@@ -333,6 +385,13 @@ public final class OpenAiCompatibleProvider implements LlmProvider {
 				obj.add("content", contentArr);
 			} else if (!text.isEmpty() || toolCalls.isEmpty()) {
 				obj.addProperty("content", text);
+			}
+
+			for (ContentBlock block : msg.blocks()) {
+				if (block instanceof ContentBlock.Thinking thinking && !replayBinding().isEmpty()
+						&& thinking.binding().equals(replayBinding())) {
+					obj.add("reasoning_details", JsonParser.parseString(thinking.redactedData()));
+				}
 			}
 
 			if (!toolCalls.isEmpty()) {

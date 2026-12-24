@@ -336,6 +336,10 @@ public final class SessionWorkspace implements AutoCloseable {
 			return;
 		}
 		claim(tab);
+		// A restored conversation has none yet. Otherwise this carries on the request already under way.
+		if (tab.request == null) {
+			tab.request = new UndoHistory.Request(tabs.activeId());
+		}
 		submit(tab, () -> {
 			String note = takeWorldNote(tab);
 			if (note.isEmpty()) {
@@ -594,6 +598,12 @@ public final class SessionWorkspace implements AutoCloseable {
 			}
 			// A run in progress can end in unanswered tool calls, which providers would reject on resume.
 			List<Message> history = SessionHistory.closeOpenToolCalls(tab.history());
+			// An undo the model has not heard about yet, in case the player leaves before writing again.
+			String note = tab.worldNote;
+			if (!note.isEmpty() && !history.isEmpty()) {
+				history = new ArrayList<>(history);
+				history.add(Message.user(note));
+			}
 			boolean interrupted = !tab.finished;
 			if (history.isEmpty() || (history.equals(tab.savedHistory) && interrupted == tab.savedInterrupted)) {
 				return false;

@@ -88,6 +88,21 @@ class WorkspaceUndoTest {
 		assertEquals("again", prompts.getLast());
 	}
 
+	@Test
+	void anUndoTheModelHasNotHeardAboutSurvivesLeavingTheWorld() {
+		start();
+		run("build 1");
+		assertTrue(workspace.revert(() -> history.undo(ToolContext.noop())).success());
+
+		workspace.leaveWorld();
+		workspace.joinWorld(WorldId.singleplayer("test")).join();
+
+		List<Message> restored = workspace.active().content().history();
+		assertTrue(restored.getLast().plainText().startsWith("[Anvil note: The player pressed Undo"));
+		assertTrue(workspace.active().content().transcript().snapshotEntries().stream()
+				.noneMatch(entry -> entry.text().contains("Anvil note")));
+	}
+
 	private void start() {
 		workspace = new SessionWorkspace(tempDir, Runnable::run);
 		ToolRegistry tools = new ToolRegistry().register(new FillTool());

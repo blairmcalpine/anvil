@@ -31,7 +31,7 @@ public final class ErrorClassifier {
 
 	private static final Pattern CONTEXT_OVERFLOW_PATTERN = Pattern.compile(
 			"context.?length|maximum context|token limit|too many tokens|prompt is too long|"
-					+ "input token count exceeds|request payload size exceeds",
+					+ "input token count[^.]{0,40}exceeds|request payload size exceeds",
 			Pattern.CASE_INSENSITIVE
 	);
 

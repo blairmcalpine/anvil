@@ -49,7 +49,8 @@ public final class UndoHistory {
 		/** Reads every box, or none of them. */
 		Capture capture(List<Box> boxes);
 
-		CommandDispatcher.DispatchResult send(List<String> commands, ToolContext context);
+		/** Stops, reporting it as cancelled, if the player is not or no longer in {@code dimension}. */
+		CommandDispatcher.DispatchResult send(List<String> commands, ToolContext context, String dimension);
 	}
 
 	/** One player request. Edits made while serving it are undone together. */
@@ -310,7 +311,7 @@ public final class UndoHistory {
 			for (Edit edit : targets) {
 				edit.before().forEach(snapshot -> commands.addAll(compileRestoreCommands(snapshot)));
 			}
-			int sent = restore(commands, context);
+			int sent = restore(commands, context, dimension);
 			synchronized (this) {
 				if (epoch != startEpoch) {
 					return Outcome.refused("Undo stopped: you left the world.");
@@ -378,7 +379,7 @@ public final class UndoHistory {
 
 			List<String> commands = new ArrayList<>();
 			pending.after().forEach(snapshot -> commands.addAll(compileRestoreCommands(snapshot)));
-			int sent = restore(commands, context);
+			int sent = restore(commands, context, pending.dimension());
 			synchronized (this) {
 				if (epoch != startEpoch) {
 					return Outcome.refused("Redo stopped: you left the world.");
@@ -449,11 +450,11 @@ public final class UndoHistory {
 	}
 
 	/** Returns how many commands were sent. */
-	private int restore(List<String> commands, ToolContext context) {
+	private int restore(List<String> commands, ToolContext context, String dimension) {
 		int sent = 0;
 		while (sent < commands.size()) {
 			List<String> batch = commands.subList(sent, Math.min(sent + RESTORE_BATCH, commands.size()));
-			CommandDispatcher.DispatchResult result = world.send(List.copyOf(batch), context);
+			CommandDispatcher.DispatchResult result = world.send(List.copyOf(batch), context, dimension);
 			sent += result.dispatched();
 			if (result.cancelled()) {
 				break;

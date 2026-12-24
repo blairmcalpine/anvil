@@ -118,12 +118,14 @@ public final class StructureCompiler {
 		}
 
 		checkCommandCap(groups);
+		// A door on the top layer reaches one block above it, which undo has to know about.
+		int doorTop = prevDoorUppers.isEmpty() ? 0 : 1;
 		return new CompiledBuild(
 				originX,
 				originY,
 				originZ,
 				originX + rotWidth - 1,
-				originY + layers.size() - 1,
+				originY + layers.size() - 1 + doorTop,
 				originZ + rotDepth - 1,
 				groups
 		);

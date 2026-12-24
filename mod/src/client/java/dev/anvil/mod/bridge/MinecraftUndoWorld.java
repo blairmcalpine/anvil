@@ -46,8 +46,8 @@ final class MinecraftUndoWorld implements UndoHistory.World {
 	}
 
 	@Override
-	public CommandDispatcher.DispatchResult send(List<String> commands, ToolContext context) {
-		return CommandDispatcher.dispatchAndAwait(commands, context);
+	public CommandDispatcher.DispatchResult send(List<String> commands, ToolContext context, String dimension) {
+		return CommandDispatcher.dispatchAndAwait(commands, context, dimension);
 	}
 
 	private static UndoHistory.Snapshot read(Level level, UndoHistory.Box box) {

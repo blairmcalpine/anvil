@@ -39,6 +39,21 @@ class UndoHistoryTest {
 	}
 
 	@Test
+	void changingDimensionMidUndoStopsItAndItCanBeFinishedLater() {
+		fill(first, 0, 0, "stone");
+		fill(first, 5, 5, "glass");
+		world.commandsBeforePortal = 1;
+
+		assertFalse(history.undo(CONTEXT).success());
+		assertEquals("stone", world.at(0));
+
+		world.dimension = "minecraft:overworld";
+		assertTrue(history.undo(CONTEXT).success());
+		assertEquals("air", world.at(0));
+		assertEquals("air", world.at(5));
+	}
+
+	@Test
 	void anUnrevertibleEditInsideARequestStopsUndoThere() {
 		fill(first, 0, 0, "stone");
 		UndoHistory.runAs(first, () -> history.apply(
@@ -236,6 +251,8 @@ class UndoHistoryTest {
 		boolean unloaded;
 		int largestCapture;
 		int commandsBeforeCancel = -1;
+		int commandsBeforePortal = -1;
+		String dimension = "minecraft:overworld";
 
 		String at(int x) {
 			return blocks.getOrDefault(new Pos(x, 0, 0), "air");
@@ -251,7 +268,7 @@ class UndoHistoryTest {
 
 		@Override
 		public String dimension() {
-			return "minecraft:overworld";
+			return dimension;
 		}
 
 		@Override
@@ -283,10 +300,21 @@ class UndoHistoryTest {
 			return new UndoHistory.Capture(snapshots, null);
 		}
 
+		CommandDispatcher.DispatchResult send(List<String> commands, ToolContext context) {
+			return send(commands, context, dimension);
+		}
+
 		@Override
-		public CommandDispatcher.DispatchResult send(List<String> commands, ToolContext context) {
+		public CommandDispatcher.DispatchResult send(List<String> commands, ToolContext context, String wanted) {
 			int sent = 0;
 			for (String command : commands) {
+				if (sent == commandsBeforePortal) {
+					commandsBeforePortal = -1;
+					dimension = "minecraft:the_nether";
+				}
+				if (!wanted.equals(dimension)) {
+					return new CommandDispatcher.DispatchResult(sent, commands.size(), true, "Changed dimension.");
+				}
 				if (sent == commandsBeforeCancel) {
 					commandsBeforeCancel = -1;
 					return new CommandDispatcher.DispatchResult(sent, commands.size(), true, "Disconnected.");

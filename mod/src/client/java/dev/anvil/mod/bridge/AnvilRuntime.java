@@ -245,7 +245,12 @@ public final class AnvilRuntime implements AutoCloseable {
 			return;
 		}
 
-		AnvilConfig loaded = AnvilConfig.loadOrCreate(configDir.resolve("anvil.json"));
+		AnvilConfig.Loaded read = AnvilConfig.load(configDir.resolve("anvil.json"));
+		if (read.setAside() != null) {
+			transcript().add(TranscriptStore.EntryKind.ERROR, "anvil.json could not be read, so Anvil is using default "
+					+ "settings. Your file was kept as " + read.setAside().getFileName() + ".");
+		}
+		AnvilConfig loaded = read.config();
 		ProviderConfig nextProviderConfig = loaded.toProviderConfig();
 		AgentSetup nextSetup;
 		try {

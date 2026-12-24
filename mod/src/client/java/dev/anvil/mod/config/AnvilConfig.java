@@ -19,8 +19,10 @@ import dev.anvil.core.provider.ProviderConfig;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.EnumMap;
 import java.util.LinkedHashMap;
@@ -242,28 +244,56 @@ public record AnvilConfig(
 		return map;
 	}
 
+	/** @param setAside where an unreadable file was moved, or {@code null} */
+	public record Loaded(AnvilConfig config, Path setAside) {}
+
 	public static AnvilConfig loadOrCreate(Path path) {
+		return load(path).config();
+	}
+
+	/**
+	 * Reads the config, creating it if missing. A file that cannot be read is moved aside, so saving the
+	 * defaults that stand in for it cannot destroy the player's settings and keys.
+	 */
+	public static Loaded load(Path path) {
 		Objects.requireNonNull(path, "path must not be null");
 		try {
-			if (Files.exists(path)) {
-				String json = Files.readString(path, StandardCharsets.UTF_8);
-				JsonElement parsed = JsonParser.parseString(json);
-				if (parsed == null || !parsed.isJsonObject()) {
-					return defaults();
-				}
-				JsonObject obj = parsed.getAsJsonObject();
-				AnvilConfig loaded = fromJsonObject(obj);
-				if (!obj.has(VERSION_KEY) || !obj.has("rules")) {
-					upgradeFile(path, loaded);
-				}
-				return loaded;
+			if (!Files.exists(path)) {
+				AnvilConfig fresh = defaults();
+				save(path, fresh);
+				return new Loaded(fresh, null);
 			}
-			AnvilConfig fresh = defaults();
-			save(path, fresh);
-			return fresh;
-		} catch (IOException | JsonParseException e) {
-			LOG.log(Level.WARNING, "Failed to load Anvil config from " + path + "; using defaults", e);
-			return defaults();
+			JsonElement parsed = JsonParser.parseString(Files.readString(path, StandardCharsets.UTF_8));
+			if (!parsed.isJsonObject()) {
+				throw new JsonParseException("Not a JSON object");
+			}
+			JsonObject obj = parsed.getAsJsonObject();
+			AnvilConfig loaded = fromJsonObject(obj);
+			if (!obj.has(VERSION_KEY) || !obj.has("rules")) {
+				upgradeFile(path, loaded);
+			}
+			return new Loaded(loaded, null);
+		} catch (IOException | RuntimeException e) {
+			// The parser's message can quote the file, and with it a key, so only the kind of error is logged.
+			LOG.log(Level.WARNING, "Failed to load Anvil config from " + path + " (" + e.getClass().getSimpleName()
+					+ "); using defaults");
+			return new Loaded(defaults(), setAside(path));
+		}
+	}
+
+	private static Path setAside(Path path) {
+		if (!Files.exists(path)) {
+			return null;
+		}
+		Path target = path.resolveSibling(path.getFileName() + ".bad");
+		for (int i = 2; Files.exists(target); i++) {
+			target = path.resolveSibling(path.getFileName() + ".bad" + i);
+		}
+		try {
+			return Files.move(path, target);
+		} catch (IOException e) {
+			LOG.log(Level.WARNING, "Failed to move unreadable Anvil config aside", e);
+			return null;
 		}
 	}
 
@@ -434,7 +464,18 @@ public record AnvilConfig(
 		}
 		JsonObject json = GSON.toJsonTree(config).getAsJsonObject();
 		json.addProperty(VERSION_KEY, VERSION);
-		Files.writeString(path, GSON.toJson(json) + "\n", StandardCharsets.UTF_8);
+		// Through a temporary file, so a crash cannot leave half a config behind.
+		Path temp = Files.createTempFile(parent != null ? parent : Path.of("."), "anvil-", ".tmp");
+		try {
+			Files.writeString(temp, GSON.toJson(json) + "\n", StandardCharsets.UTF_8);
+			try {
+				Files.move(temp, path, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+			} catch (AtomicMoveNotSupportedException e) {
+				Files.move(temp, path, StandardCopyOption.REPLACE_EXISTING);
+			}
+		} finally {
+			Files.deleteIfExists(temp);
+		}
 	}
 
 	private static Map<String, String> defaultPermissions() {

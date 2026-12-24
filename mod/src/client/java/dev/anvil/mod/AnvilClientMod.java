@@ -39,6 +39,8 @@ public final class AnvilClientMod implements ClientModInitializer {
 
 	private AnvilRuntime runtime;
 	private KeyMapping openUiKey;
+	/** The connection whose world is on screen. Guarded by this. */
+	private ClientPacketListener joined;
 
 	@Override
 	public void onInitializeClient() {
@@ -69,10 +71,9 @@ public final class AnvilClientMod implements ClientModInitializer {
 				this.runtime.close();
 			}
 		});
-		// Both may fire off the client thread; queueing them there also keeps a leave ahead of the next join.
-		ClientPlayConnectionEvents.JOIN.register((handler, sender, client) ->
-				client.execute(() -> runtime.onJoin(worldId(handler, client))));
-		ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> client.execute(runtime::onDisconnect));
+		ClientPlayConnectionEvents.JOIN.register((handler, sender, client) -> client.execute(() -> join(handler, client)));
+		// Not queued: Minecraft throws away queued tasks when it disconnects, and the run would carry on.
+		ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> leave(handler));
 
 		ClientCommandRegistrationCallback.EVENT.register((dispatcher, registryAccess) ->
 				dispatcher.register(ClientCommands.literal("anvil")
@@ -83,6 +84,22 @@ public final class AnvilClientMod implements ClientModInitializer {
 						})
 				)
 		);
+	}
+
+	private synchronized void join(ClientPacketListener handler, Minecraft client) {
+		// It may already have been left by the time this queued task runs.
+		if (handler.getConnection().isConnected()) {
+			joined = handler;
+			runtime.onJoin(worldId(handler, client));
+		}
+	}
+
+	/** Runs on the network thread, and can arrive after the next world was joined. */
+	private synchronized void leave(ClientPacketListener handler) {
+		if (joined == handler) {
+			joined = null;
+			runtime.onDisconnect();
+		}
 	}
 
 	private static WorldId worldId(ClientPacketListener handler, Minecraft client) {

@@ -60,6 +60,8 @@ public final class AgentLoop {
 	/** Continuations in a row after a cut-off or blank reply before giving up, as in opencode. */
 	private static final int MAX_OUTPUT_CONTINUATIONS = 2;
 	private static final int MAX_EMPTY_NUDGES = 2;
+	/** Gemini's stop reason for a call it could not parse. */
+	private static final String MALFORMED_CALL = "MALFORMED_FUNCTION_CALL";
 
 	/** Marks messages Anvil adds itself, so the model does not take them for the player's words. */
 	private static final String NOTICE = SessionHistory.AUTOMATIC_NOTICE;
@@ -241,7 +243,11 @@ public final class AgentLoop {
 				}
 				continue;
 			}
-			emptyReplies = 0;
+			// The provider dropped a call it could not parse, leaving only the text that introduced it.
+			boolean lostCall = toolCalls.isEmpty() && response.stopReason().startsWith(MALFORMED_CALL);
+			if (!lostCall) {
+				emptyReplies = 0;
+			}
 
 			appendHistory(assistantMsg);
 			recordUsage(assistantMsg, response.usage());
@@ -270,6 +276,19 @@ public final class AgentLoop {
 				continue;
 			}
 			cutOffReplies = 0;
+
+			if (lostCall && emptyReplies++ < MAX_EMPTY_NUDGES) {
+				if (steps < config.maxSteps() && !appendSteers(drainSteers)) {
+					appendHistory(Message.user(CONTINUE_AFTER_MALFORMED_CALL));
+				}
+				continue;
+			}
+			if (toolCalls.isEmpty() && (lostCall || isBlocked(response.stopReason()))) {
+				emit(new AgentEvent.Error(lostCall
+						? "The model kept sending a tool call that could not be read."
+						: "The provider's safety filter cut the reply short.", detail(response)));
+				return finish(steps, lastText, AgentEvent.StopReason.ERROR);
+			}
 
 			if (toolCalls.isEmpty()) {
 				if (lastStep) {
@@ -626,7 +645,7 @@ public final class AgentLoop {
 
 	/** Gemini drops a call it cannot parse and reports only why it stopped. */
 	private static String emptyReplyNudge(String stopReason) {
-		return stopReason.startsWith("MALFORMED_FUNCTION_CALL")
+		return stopReason.startsWith(MALFORMED_CALL)
 				? CONTINUE_AFTER_MALFORMED_CALL
 				: CONTINUE_AFTER_EMPTY_RESPONSE;
 	}

@@ -206,6 +206,11 @@ public final class TranscriptLayout {
 		return out.toString();
 	}
 
+	/** Which lines of a long approval prompt are in view. {@code first} counts from zero. */
+	public static String scrollRange(int first, int shown, int total) {
+		return "Scroll: " + (first + 1) + "-" + (first + shown) + " of " + total;
+	}
+
 	/** Context size in the header, as an estimate and a share of the budget that triggers compaction. */
 	public static String contextLabel(int tokens, int budget) {
 		String label = "~" + tokens + " tok";

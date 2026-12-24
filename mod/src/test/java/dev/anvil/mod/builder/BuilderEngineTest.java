@@ -32,6 +32,7 @@ class BuilderEngineTest {
 						&& g.get(0).contains("oak_door[facing=west,half=lower")
 						&& g.get(1).contains("oak_door[facing=west,half=upper")
 		));
+		assertEquals(65, build.maxY(), "undo has to cover the upper half of a door on the top layer");
 	}
 
 	@Test

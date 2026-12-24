@@ -139,10 +139,10 @@ public final class PermissionPolicy {
 			return new Evaluation(PermissionDecision.DENY, List.of());
 		}
 		if (!certain) {
-			// No remembered ALLOW can vouch for this, and a DENY rule might be hiding in it.
-			boolean denyConfigured = rules.stream()
-					.anyMatch(r -> r.decision() == PermissionDecision.DENY && r.appliesTo(toolName));
-			boolean mustAsk = base != PermissionDecision.ALLOW || ask || denyConfigured;
+			// No remembered ALLOW can vouch for this, and a command with a stricter rule might be hiding in it.
+			boolean restricted = rules.stream()
+					.anyMatch(r -> r.decision() != PermissionDecision.ALLOW && r.appliesTo(toolName));
+			boolean mustAsk = base != PermissionDecision.ALLOW || ask || restricted;
 			return new Evaluation(mustAsk ? PermissionDecision.ASK : PermissionDecision.ALLOW, List.of());
 		}
 		return ask

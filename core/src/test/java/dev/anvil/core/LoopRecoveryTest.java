@@ -101,6 +101,22 @@ class LoopRecoveryTest {
 	}
 
 	@Test
+	void aLostCallOrBlockedReplyIsNotMistakenForAFinishedOne() {
+		replies.add(reply("MALFORMED_FUNCTION_CALL", new ContentBlock.Text("Placing it now.")));
+		replies.add(reply("stop", new ContentBlock.Text("Placed.")));
+		assertEquals(AgentEvent.StopReason.COMPLETED, run(loop(config(10))).reason());
+		assertTrue(requests.get(1).messages().getLast().plainText().contains("could not be parsed"));
+
+		for (int i = 0; i < 3; i++) {
+			replies.add(reply("MALFORMED_FUNCTION_CALL", new ContentBlock.Text("Placing it now.")));
+		}
+		assertEquals(AgentEvent.StopReason.ERROR, run(loop(config(10))).reason());
+
+		replies.add(reply("SAFETY", new ContentBlock.Text("First, ")));
+		assertEquals(AgentEvent.StopReason.ERROR, run(loop(config(10))).reason());
+	}
+
+	@Test
 	void unreadableArgumentsComeBackAsAToolError() {
 		replies.add(reply("tool_calls", new ContentBlock.ToolCall(
 				"c1", "place", new JsonObject(), "", "not a valid JSON object: {\"label\":\"timeout")));

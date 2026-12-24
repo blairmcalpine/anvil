@@ -41,6 +41,23 @@ class AnvilConfigTest {
 	}
 
 	@Test
+	void anUnreadableFileIsKeptWhenDefaultsAreSavedOverIt() throws IOException {
+		Path path = tempDir.resolve("anvil.json");
+		String broken = "{\"apiKey\":\"my-key\", \"maxSteps\": }";
+		Files.writeString(path, broken);
+
+		AnvilConfig.Loaded loaded = AnvilConfig.load(path);
+		assertEquals(AnvilConfig.defaults(), loaded.config());
+		AnvilConfig.save(path, loaded.config());
+
+		assertEquals(broken, Files.readString(loaded.setAside()));
+		assertNull(AnvilConfig.load(path).setAside());
+		try (var files = Files.list(tempDir)) {
+			assertEquals(2, files.count(), "no temporary files left behind");
+		}
+	}
+
+	@Test
 	void oldDefaultsInASavedFileAreUpgradedOnceAndLaterChoicesKept() throws IOException {
 		Path path = tempDir.resolve("anvil.json");
 		Files.writeString(path, "{\"maxSteps\":20,\"contextTokenBudget\":32000,\"llmCompaction\":false}");

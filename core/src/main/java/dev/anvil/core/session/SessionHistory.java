@@ -83,9 +83,13 @@ public final class SessionHistory {
 		if (text.startsWith(AUTOMATIC_NOTICE)) {
 			return "";
 		}
-		int noteEnd = text.startsWith(NOTE_PREFIX) ? text.indexOf(NOTE_END) : -1;
-		if (noteEnd < 0) {
+		if (!text.startsWith(NOTE_PREFIX)) {
 			return text;
+		}
+		int noteEnd = text.indexOf(NOTE_END);
+		if (noteEnd < 0) {
+			// Saved on its own, before the player wrote anything after it.
+			return "";
 		}
 		String typed = text.substring(noteEnd + NOTE_END.length());
 		return typed.equals(CONTINUE) ? "" : typed;

@@ -97,6 +97,14 @@ class PermissionPolicyTest {
 	}
 
 	@Test
+	void anAskRuleAlsoCoversCommandsThatCannotBeRead() {
+		policy.setRule(PermissionKind.COMMAND, PermissionDecision.ALLOW);
+		policy.addRules(List.of(new PermissionRule(PermissionRule.COMMANDS_TOOL, "ban", PermissionDecision.ASK)));
+
+		assertDecision(PermissionDecision.ASK, "setblock 0 0 0 command_block{Command:\"ban me\"}");
+	}
+
+	@Test
 	void aRuleForOneToolDoesNotCoverTheRest() {
 		List<PermissionRule> always =
 				policy.evaluate(PermissionKind.WORLD_ACTION, "fill_box", new JsonObject()).always();

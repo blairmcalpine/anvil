@@ -45,15 +45,25 @@ public final class CommandDispatcher {
 	}
 
 	public static DispatchResult dispatchAndAwait(List<String> commands, ToolContext context) {
+		return dispatchAndAwait(commands, context, null);
+	}
+
+	/** @param dimension where the commands belong, or {@code null} for wherever the first one is sent */
+	static DispatchResult dispatchAndAwait(List<String> commands, ToolContext context, String dimension) {
 		Objects.requireNonNull(commands, "commands must not be null");
 		List<List<String>> singletonGroups = new ArrayList<>(commands.size());
 		for (String cmd : commands) {
 			singletonGroups.add(List.of(cmd));
 		}
-		return dispatchGroupsAndAwait(singletonGroups, context);
+		return dispatchGroupsAndAwait(singletonGroups, context, dimension);
 	}
 
 	public static DispatchResult dispatchGroupsAndAwait(List<List<String>> groups, ToolContext context) {
+		return dispatchGroupsAndAwait(groups, context, null);
+	}
+
+	private static DispatchResult dispatchGroupsAndAwait(
+			List<List<String>> groups, ToolContext context, String dimension) {
 		Objects.requireNonNull(groups, "groups must not be null");
 		List<List<String>> nonEmptyGroups = new ArrayList<>();
 		int total = 0;
@@ -67,7 +77,7 @@ public final class CommandDispatcher {
 			return new DispatchResult(0, 0, false, "");
 		}
 
-		QueuedBatch batch = new QueuedBatch(nonEmptyGroups, total, context);
+		QueuedBatch batch = new QueuedBatch(nonEmptyGroups, total, context, dimension);
 		synchronized (LOCK) {
 			QUEUE.addLast(batch);
 		}
@@ -125,9 +135,10 @@ public final class CommandDispatcher {
 	}
 
 	private static void onEndTick(Minecraft client) {
-		if (client.player == null || client.player.connection == null) {
+		if (client.player == null || client.player.connection == null || client.level == null) {
 			return;
 		}
+		String dimension = client.level.dimension().identifier().toString();
 		int budget = client.hasSingleplayerServer()
 				? SINGLEPLAYER_COMMANDS_PER_TICK
 				: MULTIPLAYER_COMMANDS_PER_TICK;
@@ -144,6 +155,13 @@ public final class CommandDispatcher {
 				}
 				if (current.isCancelled()) {
 					QUEUE.pollFirst();
+					current.completeCancelled();
+					continue;
+				}
+				if (!current.belongsIn(dimension)) {
+					QUEUE.pollFirst();
+					current.cancelled = true;
+					current.cancelReason = "The player changed dimension, so the remaining commands were not sent.";
 					current.completeCancelled();
 					continue;
 				}
@@ -178,11 +196,21 @@ public final class CommandDispatcher {
 		volatile int dispatched;
 		volatile boolean cancelled;
 		volatile String cancelReason = "";
+		/** Coordinates mean something else in another dimension, so the batch never follows the player there. */
+		private String dimension;
 
-		QueuedBatch(List<List<String>> groups, int total, ToolContext context) {
+		QueuedBatch(List<List<String>> groups, int total, ToolContext context, String dimension) {
 			this.pendingGroups = new ArrayDeque<>(groups);
 			this.total = total;
 			this.context = context;
+			this.dimension = dimension;
+		}
+
+		boolean belongsIn(String current) {
+			if (dimension == null) {
+				dimension = current;
+			}
+			return dimension.equals(current);
 		}
 
 		boolean isCancelled() {

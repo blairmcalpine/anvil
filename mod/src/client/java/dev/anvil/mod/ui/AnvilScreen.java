@@ -67,6 +67,10 @@ public final class AnvilScreen extends Screen {
 	private int shownTabId = NO_TAB;
 	private int firstVisibleTab = 0;
 	private TranscriptStore.PendingApproval shownApproval;
+	/** First line of a long approval prompt that is in view. */
+	private int approvalScroll;
+	private int approvalTop;
+	private int approvalBottom;
 	private PromptBox prompt;
 	private final QueuedMessagesPanel queuedPanel = new QueuedMessagesPanel();
 	private final CopyChip copyChip = new CopyChip();
@@ -195,6 +199,9 @@ public final class AnvilScreen extends Screen {
 		drawTabBar(graphics);
 
 		TranscriptStore.PendingApproval approval = store.pendingApproval();
+		if (approval != this.shownApproval) {
+			this.approvalScroll = 0;
+		}
 		this.shownApproval = approval;
 		boolean hasApproval = approval != null;
 		this.allowButton.setVisible(hasApproval);
@@ -525,14 +532,14 @@ public final class AnvilScreen extends Screen {
 		int left = panelX + 4;
 		int right = panelX + panelW - 4;
 
-		if (lines.size() > plan.approvalLines()) {
-			int hidden = lines.size() - plan.approvalLines() + 1;
-			lines = new ArrayList<>(lines.subList(0, Math.max(0, plan.approvalLines() - 1)));
-			lines.add(Component.literal("+" + hidden + " more lines. Click the tool row above to see everything.")
-					.getVisualOrderText());
-		}
+		int total = lines.size();
+		int shown = Math.min(total, plan.approvalLines());
+		this.approvalScroll = Math.max(0, Math.min(this.approvalScroll, total - shown));
+		lines = lines.subList(this.approvalScroll, this.approvalScroll + shown);
 
 		int top = plan.approvalTop();
+		this.approvalTop = top;
+		this.approvalBottom = questionBottom;
 		graphics.fill(left, top, right, questionBottom, COLOR_BANNER);
 		graphics.fill(left, top, right, top + 1, COLOR_BANNER_EDGE);
 		graphics.fill(left, top, left + 2, questionBottom, COLOR_BANNER_EDGE);
@@ -544,7 +551,14 @@ public final class AnvilScreen extends Screen {
 
 		String question = "Allow " + approval.toolName() + "?";
 		int maxQuestionW = Math.max(40, panelW - 192);
-		graphics.text(this.font, ScreenText.clip(this.font, question, maxQuestionW), left + 8, questionTop + 9, COLOR_RETRY, false);
+		boolean scrolls = shown < total;
+		graphics.text(this.font, ScreenText.clip(this.font, question, maxQuestionW), left + 8,
+				questionTop + (scrolls ? 4 : 9), COLOR_RETRY, false);
+		if (scrolls) {
+			String range = TranscriptLayout.scrollRange(this.approvalScroll, shown, total);
+			graphics.text(this.font, ScreenText.clip(this.font, range, maxQuestionW), left + 8, questionTop + 15,
+					COLOR_TOOL_DETAIL, false);
+		}
 	}
 
 	private void drawBubble(GuiGraphicsExtractor graphics, BubbleRow row, int top) {
@@ -689,6 +703,11 @@ public final class AnvilScreen extends Screen {
 	public boolean mouseScrolled(double mouseX, double mouseY, double scrollX, double scrollY) {
 		if (this.prompt.widget().isMouseOver(mouseX, mouseY)) {
 			return this.prompt.widget().mouseScrolled(mouseX, mouseY, scrollX, scrollY);
+		}
+		if (this.shownApproval != null && mouseY >= this.approvalTop && mouseY < this.approvalBottom) {
+			// Clamped when drawn, where the number of lines is known.
+			this.approvalScroll -= (int) Math.signum(scrollY) * 3;
+			return true;
 		}
 		toggledEntryId = NO_ENTRY;
 		ui().scroll().scrollBy(-(int) Math.round(scrollY * TranscriptLayout.LINE_HEIGHT * 2.0));

@@ -64,6 +64,8 @@ class ThinkingReplayTest {
 
 		history.add(Message.user("make it spruce"));
 		assertEquals(List.of("sig-c1"), sentSignatures(history), "a steer continues the turn");
+		history.add(Message.user("and add a door"));
+		assertEquals(List.of("sig-c1"), sentSignatures(history), "so do several");
 
 		history.add(Message.assistant(List.of(new ContentBlock.Text("done"))));
 		history.add(Message.user("now a barn"));
