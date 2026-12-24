@@ -4,8 +4,10 @@ import dev.anvil.mod.bridge.AnvilRuntime;
 import dev.anvil.mod.bridge.SessionTab;
 import dev.anvil.mod.bridge.UndoHistory;
 import dev.anvil.mod.ui.TranscriptRows.BubbleRow;
+import dev.anvil.mod.ui.TranscriptRows.ChipRow;
 import dev.anvil.mod.ui.TranscriptRows.GapRow;
 import dev.anvil.mod.ui.TranscriptRows.ImageRow;
+import dev.anvil.mod.ui.TranscriptRows.ImageSlot;
 import dev.anvil.mod.ui.TranscriptRows.RenderRow;
 import dev.anvil.mod.ui.TranscriptRows.RowAction;
 import dev.anvil.mod.ui.TranscriptRows.TextRow;
@@ -53,6 +55,7 @@ public final class AnvilScreen extends Screen {
 	private static final int COLOR_ERROR = 0xFFF87171;
 	private static final int COLOR_ERROR_BG = 0x332A0F12;
 	private static final int COLOR_ERROR_EDGE = 0xFFB91C1C;
+	private static final int COLOR_LINK = 0xFF60A5FA;
 	private static final int COLOR_BANNER = 0xF02A2414;
 	private static final int COLOR_BANNER_EDGE = 0xFFCA8A04;
 	private static final int COLOR_TAB = 0xFF252B34;
@@ -65,6 +68,8 @@ public final class AnvilScreen extends Screen {
 	private TranscriptStore.PendingApproval shownApproval;
 	private PromptBox prompt;
 	private final QueuedMessagesPanel queuedPanel = new QueuedMessagesPanel();
+	private final CopyChip copyChip = new CopyChip();
+	private TranscriptRows transcriptRows;
 	private Button sendButton;
 	private Button stopButton;
 	private Button resumeButton;
@@ -95,6 +100,8 @@ public final class AnvilScreen extends Screen {
 		int panelX = PADDING;
 		int panelW = this.width - PADDING * 2;
 		ComposerLayout.Plan plan = ComposerLayout.plan(this.height, TRANSCRIPT_TOP, 1, -1, 0);
+		// The window or font may have changed, so wrap from scratch.
+		this.transcriptRows = new TranscriptRows();
 
 		this.prompt = new PromptBox(this.font, panelX + 6, plan.inputY(), panelW - 12, plan.inputHeight(),
 				Component.literal("Ask Anvil (Shift+Enter for a new line)"));
@@ -129,7 +136,7 @@ public final class AnvilScreen extends Screen {
 		}).bounds(x, btnY, widths[4], 18).build());
 		x += widths[4] + BUTTON_GAP;
 		addRenderableWidget(Button.builder(Component.literal("Settings"),
-				b -> Minecraft.getInstance().gui.setScreen(new AnvilSettingsScreen(runtime, this)))
+				b -> openSettings())
 				.bounds(x, btnY, widths[5], 18).build());
 
 		int bannerButtonY = plan.bannerTop() + 4;
@@ -216,7 +223,11 @@ public final class AnvilScreen extends Screen {
 		boolean running = runtime.isRunning();
 		RowAction resumeAction = !running && runtime.canResume() ? RowAction.RESUME : RowAction.NONE;
 
-		List<RenderRow> rows = TranscriptRows.build(this.font, entries, expanded, contentLeft, transcriptWidth, resumeAction);
+		List<RenderRow> rows = this.transcriptRows.build(
+				this.font, entries, expanded, contentLeft, transcriptWidth, resumeAction);
+		if (Welcome.isShown(entries, running, runtime.canResume())) {
+			rows.addAll(TranscriptRows.welcome(this.font, transcriptWidth, runtime.needsApiKey()));
+		}
 		String activity = TranscriptLayout.activityLine(store.activity(), System.currentTimeMillis());
 		if (!activity.isEmpty()) {
 			int color = store.activity().kind() == TranscriptStore.ActivityKind.RETRYING ? COLOR_RETRY : COLOR_MUTED;
@@ -247,9 +258,22 @@ public final class AnvilScreen extends Screen {
 		int y = transcriptTop + 2 - scrollTopPx;
 
 		graphics.enableScissor(lastTranscriptLeft, transcriptTop, lastTranscriptRight, transcriptBottom);
+		long runningId = NO_ENTRY;
+		int runningTop = 0;
+		long hoveredId = NO_ENTRY;
+		int hoveredTop = 0;
 		for (RenderRow row : rows) {
 			int rowH = row.height();
 			int rowBottom = y + rowH;
+			if (row.entryId() != runningId) {
+				runningId = row.entryId();
+				runningTop = y;
+			}
+			if (isOverTranscript(mouseX, mouseY) && mouseY >= y && mouseY < rowBottom) {
+				hoveredId = runningId;
+				// Stays in view while the top of a long reply is scrolled off.
+				hoveredTop = Math.max(transcriptTop + 2, runningTop);
+			}
 			if (rowBottom >= transcriptTop && y <= transcriptBottom) {
 				switch (row) {
 					case TextRow textRow -> {
@@ -272,7 +296,21 @@ public final class AnvilScreen extends Screen {
 						graphics.text(this.font, textRow.text(), contentLeft + textRow.indent(), y, textRow.color(), false);
 					}
 					case BubbleRow bubbleRow -> drawBubble(graphics, bubbleRow, y);
+					case ChipRow chip -> {
+						ToolHitBox hit = new ToolHitBox(
+								chip.entryId(),
+								chip.action(),
+								Math.max(transcriptTop, y),
+								Math.min(transcriptBottom, rowBottom - 3));
+						toolHitBoxes.add(hit);
+						boolean over = isOverTranscript(mouseX, mouseY) && hit.contains(mouseY);
+						graphics.fill(contentLeft, y, contentLeft + chip.width(), rowBottom - 3,
+								over ? COLOR_TAB_ACTIVE : COLOR_TAB);
+						graphics.text(this.font, chip.text(), contentLeft + 7, y + 4, COLOR_LINK, false);
+					}
 					case GapRow gap -> {
+					}
+					case ImageSlot slot -> {
 					}
 					case ImageRow imgRow -> {
 						int imgX = contentLeft + IMAGE_INDENT;
@@ -301,6 +339,7 @@ public final class AnvilScreen extends Screen {
 			}
 			y = rowBottom;
 		}
+		drawCopyChip(graphics, entries, hoveredId, hoveredTop);
 		graphics.disableScissor();
 
 		// Update button enabled states dynamically.
@@ -309,6 +348,17 @@ public final class AnvilScreen extends Screen {
 		this.sendButton.setMessage(Component.literal(running ? "Queue" : "Send"));
 
 		super.extractRenderState(graphics);
+	}
+
+	private void drawCopyChip(
+			GuiGraphicsExtractor graphics, List<TranscriptStore.Entry> entries, long hoveredId, int hoveredTop) {
+		this.copyChip.reset();
+		entries.stream()
+				.filter(entry -> entry.id() == hoveredId)
+				.findFirst()
+				.flatMap(TranscriptLayout::copyText)
+				.ifPresent(text -> this.copyChip.draw(
+						graphics, this.font, hoveredId, text, lastTranscriptRight - 2, hoveredTop, mouseX, mouseY));
 	}
 
 	private TabBarLayout tabBarLayout(int tabCount) {
@@ -502,6 +552,9 @@ public final class AnvilScreen extends Screen {
 			return true;
 		}
 		if (event.isLeftMouse() && isOverTranscript(event.x(), event.y())) {
+			if (this.copyChip.click(event.x(), event.y())) {
+				return true;
+			}
 			for (int i = toolHitBoxes.size() - 1; i >= 0; i--) {
 				ToolHitBox hit = toolHitBoxes.get(i);
 				if (hit.contains(event.y())) {
@@ -514,6 +567,11 @@ public final class AnvilScreen extends Screen {
 							runtime.resume();
 							followTail();
 						}
+						case EXAMPLE -> {
+							this.prompt.setValue(Welcome.EXAMPLES.get((int) hit.entryId()));
+							setFocused(this.prompt.widget());
+						}
+						case SETTINGS -> openSettings();
 						case NONE -> {
 						}
 					}
@@ -607,9 +665,17 @@ public final class AnvilScreen extends Screen {
 		return true;
 	}
 
+	private void openSettings() {
+		Minecraft.getInstance().gui.setScreen(new AnvilSettingsScreen(runtime, this));
+	}
+
 	private void submitInput() {
 		String value = this.prompt.value().strip();
-		if (value.isEmpty()) {
+		List<TranscriptStore.Entry> entries = runtime.activeTab().content().transcript().snapshotEntries();
+		// The setup prompt is already on screen, so keep the message until there is a key to send it with.
+		boolean awaitingSetup = runtime.needsApiKey()
+				&& Welcome.isShown(entries, runtime.isRunning(), runtime.canResume());
+		if (value.isEmpty() || awaitingSetup) {
 			return;
 		}
 		ui().history().add(value);

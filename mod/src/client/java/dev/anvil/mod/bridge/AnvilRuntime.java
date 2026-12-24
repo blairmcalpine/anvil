@@ -106,6 +106,12 @@ public final class AnvilRuntime implements AutoCloseable {
 		return currentConfig().contextTokenBudget();
 	}
 
+	/** Whether sending would fail for lack of a key, so the screen can ask for one up front. */
+	public boolean needsApiKey() {
+		ProviderConfig current = this.providerConfig;
+		return current != null && current.requiresApiKey() && current.apiKey().isBlank();
+	}
+
 	public synchronized String saveConfigAndReload(AnvilConfig updated) {
 		Objects.requireNonNull(updated, "updated config must not be null");
 		if (workspace.isAnyRunning()) {
@@ -281,7 +287,7 @@ public final class AnvilRuntime implements AutoCloseable {
 			transcript().add(TranscriptStore.EntryKind.ERROR, "Agent is not configured. Open Settings to configure a provider.");
 			return false;
 		}
-		if (currentProvider.requiresApiKey() && currentProvider.apiKey().isBlank()) {
+		if (needsApiKey()) {
 			transcript().add(TranscriptStore.EntryKind.ERROR, "Missing API key. Open Settings to add one.");
 			return false;
 		}

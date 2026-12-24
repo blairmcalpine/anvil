@@ -10,7 +10,10 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 
-/** Turns transcript entries into the fixed-height rows that {@link AnvilScreen} draws and clicks. */
+/**
+ * Turns transcript entries into the fixed-height rows that {@link AnvilScreen} draws and clicks. Wrapped
+ * rows are cached between frames, so a screen must use a new instance when its font or size changes.
+ */
 final class TranscriptRows {
 
 	private static final int MAX_IMAGE_WIDTH = 260;
@@ -19,7 +22,9 @@ final class TranscriptRows {
 	private static final int IMAGE_INDENT = 18;
 	private static final int DETAIL_INDENT = 18;
 	private static final int GROUP_INDENT = 10;
+	private static final int CHIP_HEIGHT = TranscriptLayout.LINE_HEIGHT + 9;
 	private static final int NO_ENTRY = -1;
+	private static final int COLOR_HEADING = 0xFFFFFFFF;
 	private static final int COLOR_ASSISTANT = 0xFFE2E8F0;
 	private static final int COLOR_TOOL_ARGS = 0xFF64748B;
 	private static final int COLOR_TOOL_DETAIL = 0xFFCBD5E1;
@@ -29,9 +34,12 @@ final class TranscriptRows {
 	private static final int COLOR_LINK = 0xFF60A5FA;
 	private static final int COLOR_SYSTEM = 0xFFC4B5FD;
 
-	private TranscriptRows() {}
+	/** Everything a block's rows depend on. */
+	private record State(List<TranscriptStore.Entry> entries, List<Boolean> open, int contentLeft, int width) {}
 
-	static List<RenderRow> build(
+	private final RowCache<List<RenderRow>> cache = new RowCache<>();
+
+	List<RenderRow> build(
 			Font font,
 			List<TranscriptStore.Entry> entries,
 			Set<Long> expanded,
@@ -40,70 +48,97 @@ final class TranscriptRows {
 			RowAction resumeAction
 	) {
 		List<RenderRow> result = new ArrayList<>();
-		int safeWidth = Math.max(40, maxWidth);
-		int detailWidth = Math.max(40, safeWidth - DETAIL_INDENT);
-		int maxImgWidth = Math.min(MAX_IMAGE_WIDTH, Math.max(40, safeWidth - IMAGE_INDENT - 8));
+		int width = Math.max(40, maxWidth);
 
 		TranscriptStore.EntryKind previous = null;
 		for (TranscriptGrouping.Block block : TranscriptGrouping.group(entries)) {
-			TranscriptStore.Entry entry = block.entries().getFirst();
-			int gap = TranscriptLayout.gapBetween(previous, entry.kind());
-			previous = entry.kind();
+			int gap = TranscriptLayout.gapBetween(previous, block.kind());
+			previous = block.kind();
 			if (gap > 0) {
 				result.add(new GapRow(gap));
 			}
-			if (block.isGroup()) {
-				appendGroupRows(result, font, block, expanded, safeWidth, maxImgWidth);
-				continue;
+			List<Boolean> open = new ArrayList<>();
+			open.add(expanded.contains(block.key()));
+			block.entries().forEach(entry -> open.add(expanded.contains(entry.id())));
+			State state = new State(List.copyOf(block.entries()), open, contentLeft, width);
+			for (RenderRow row : cache.get(block.key(), state, () -> wrap(font, block, expanded, contentLeft, width))) {
+				result.add(row instanceof ImageSlot slot ? image(font, slot) : row);
 			}
-			if (entry.kind() == TranscriptStore.EntryKind.USER) {
-				result.add(bubbleRow(font, entry, contentLeft, safeWidth));
-				continue;
-			}
-			if (entry.kind() == TranscriptStore.EntryKind.REASONING) {
-				appendReasoningRows(result, font, entry, expanded.contains(entry.id()), 0, detailWidth);
-				continue;
-			}
-			if (entry.kind() == TranscriptStore.EntryKind.TOOL) {
-				appendToolRows(result, font, entry, expanded.contains(entry.id()), 0, safeWidth, maxImgWidth);
-				continue;
-			}
-			if (entry.kind() == TranscriptStore.EntryKind.ERROR) {
-				appendErrorRows(result, font, entry, expanded.contains(entry.id()), safeWidth, detailWidth);
-				continue;
-			}
-
-			String prefix = entry.kind() == TranscriptStore.EntryKind.SYSTEM ? "• " : "";
-			int color = entry.kind() == TranscriptStore.EntryKind.SYSTEM ? COLOR_SYSTEM : COLOR_ASSISTANT;
-
-			// A streamed reply can open with blank lines, which would stack on top of the entry gap.
-			String body = entry.kind() == TranscriptStore.EntryKind.ASSISTANT
-					? MarkdownFormatter.toMinecraft(entry.text().stripLeading())
-					: entry.text();
-			for (FormattedCharSequence seq : font.split(Component.literal(prefix + body), safeWidth)) {
-				result.add(new TextRow(entry.id(), RowAction.NONE, seq, color, 0));
-			}
-			appendImageRows(result, font, entry, maxImgWidth);
 		}
+		cache.endFrame();
+
 		if (resumeAction == RowAction.RESUME && !entries.isEmpty()) {
 			boolean afterError = entries.getLast().kind() == TranscriptStore.EntryKind.ERROR;
 			String link = afterError ? "↻ Try again" : "▶ Continue";
 			result.add(new GapRow(TranscriptLayout.LINK_GAP));
-			result.add(new TextRow(
-					NO_ENTRY, RowAction.RESUME, Component.literal(link).getVisualOrderText(), COLOR_LINK, 0));
+			result.add(new TextRow(NO_ENTRY, RowAction.RESUME, visual(link), COLOR_LINK, 0));
 		}
 		return result;
 	}
 
+	/** The empty state. With {@code missingKey} it asks for setup instead of offering examples. */
+	static List<RenderRow> welcome(Font font, int maxWidth, boolean missingKey) {
+		List<RenderRow> rows = new ArrayList<>();
+		String heading = missingKey ? "Add an API key to get started" : "What should we build?";
+		String intro = missingKey
+				? "Anvil needs a key for your model provider. It stays in your config folder."
+				: "Anvil looks around, places blocks and runs commands while you keep playing.";
+		rows.add(new GapRow(8));
+		rows.add(new TextRow(NO_ENTRY, RowAction.NONE, visual(heading), COLOR_HEADING, 0));
+		for (FormattedCharSequence line : font.split(Component.literal(intro), maxWidth)) {
+			rows.add(new TextRow(NO_ENTRY, RowAction.NONE, line, COLOR_MUTED, 0));
+		}
+		rows.add(new GapRow(6));
+		if (missingKey) {
+			rows.add(chip(font, NO_ENTRY, RowAction.SETTINGS, "Open Settings", maxWidth));
+		} else {
+			for (int i = 0; i < Welcome.EXAMPLES.size(); i++) {
+				rows.add(chip(font, i, RowAction.EXAMPLE, Welcome.EXAMPLES.get(i), maxWidth));
+			}
+		}
+		return rows;
+	}
+
+	private static ChipRow chip(Font font, long id, RowAction action, String label, int maxWidth) {
+		String clipped = ScreenText.clip(font, label, maxWidth - 14);
+		return new ChipRow(id, action, visual(clipped), font.width(clipped) + 14);
+	}
+
+	private static List<RenderRow> wrap(
+			Font font, TranscriptGrouping.Block block, Set<Long> expanded, int contentLeft, int width) {
+		List<RenderRow> rows = new ArrayList<>();
+		if (block.isGroup()) {
+			appendGroupRows(rows, font, block, expanded, width);
+			return rows;
+		}
+		TranscriptStore.Entry entry = block.entries().getFirst();
+		boolean open = expanded.contains(entry.id());
+		switch (entry.kind()) {
+			case USER -> rows.add(bubbleRow(font, entry, contentLeft, width));
+			case REASONING -> appendReasoningRows(rows, font, entry, open, 0, width - DETAIL_INDENT);
+			case TOOL -> appendToolRows(rows, font, entry, open, 0, width);
+			case ERROR -> appendErrorRows(rows, font, entry, open, width);
+			case ASSISTANT -> {
+				// A streamed reply can open with blank lines, which would stack on top of the entry gap.
+				String body = MarkdownFormatter.toMinecraft(entry.text().stripLeading());
+				int textWidth = Math.max(40, width - CopyChip.GUTTER);
+				for (FormattedCharSequence line : font.split(Component.literal(body), textWidth)) {
+					rows.add(new TextRow(entry.id(), RowAction.NONE, line, COLOR_ASSISTANT, 0));
+				}
+				appendImageRows(rows, entry, width);
+			}
+			case SYSTEM -> {
+				for (FormattedCharSequence line : font.split(Component.literal("• " + entry.text()), width)) {
+					rows.add(new TextRow(entry.id(), RowAction.NONE, line, COLOR_SYSTEM, 0));
+				}
+			}
+		}
+		return rows;
+	}
+
 	/** One row for a run of lookups, which opens into the usual row for each. */
 	private static void appendGroupRows(
-			List<RenderRow> out,
-			Font font,
-			TranscriptGrouping.Block group,
-			Set<Long> expanded,
-			int width,
-			int maxImgWidth
-	) {
+			List<RenderRow> out, Font font, TranscriptGrouping.Block group, Set<Long> expanded, int width) {
 		boolean open = expanded.contains(group.key());
 		String header = ScreenText.clip(font, TranscriptGrouping.header(group, open), width);
 		out.add(new TextRow(group.key(), RowAction.TOGGLE, visual(header), COLOR_TOOL, 0));
@@ -113,9 +148,9 @@ final class TranscriptRows {
 		for (TranscriptStore.Entry entry : group.entries()) {
 			boolean entryOpen = expanded.contains(entry.id());
 			if (entry.kind() == TranscriptStore.EntryKind.REASONING) {
-				appendReasoningRows(out, font, entry, entryOpen, GROUP_INDENT, Math.max(40, width - DETAIL_INDENT));
+				appendReasoningRows(out, font, entry, entryOpen, GROUP_INDENT, width - DETAIL_INDENT);
 			} else {
-				appendToolRows(out, font, entry, entryOpen, GROUP_INDENT, width, maxImgWidth);
+				appendToolRows(out, font, entry, entryOpen, GROUP_INDENT, width);
 			}
 		}
 	}
@@ -130,11 +165,12 @@ final class TranscriptRows {
 			int detailWidth
 	) {
 		String text = TranscriptLayout.reasoningText(entry.detail());
+		int textWidth = Math.max(40, detailWidth);
 		if (entry.isStillThinking()) {
-			List<FormattedCharSequence> lines = font.split(Component.literal(text), detailWidth);
+			List<FormattedCharSequence> lines = font.split(Component.literal(text), textWidth);
 			int from = Math.max(0, lines.size() - TranscriptLayout.LIVE_REASONING_LINES);
-			for (FormattedCharSequence seq : lines.subList(from, lines.size())) {
-				out.add(new TextRow(entry.id(), RowAction.NONE, seq, COLOR_TOOL_ARGS, DETAIL_INDENT));
+			for (FormattedCharSequence line : lines.subList(from, lines.size())) {
+				out.add(new TextRow(entry.id(), RowAction.NONE, line, COLOR_TOOL_ARGS, DETAIL_INDENT));
 			}
 			return;
 		}
@@ -142,34 +178,28 @@ final class TranscriptRows {
 		RowAction action = text.isEmpty() ? RowAction.NONE : RowAction.TOGGLE;
 		out.add(new TextRow(entry.id(), action, visual(header), COLOR_MUTED, indent));
 		if (expanded && !text.isEmpty()) {
-			appendDetailRows(out, font, entry.id(), text, COLOR_TOOL_ARGS, detailWidth);
+			appendDetailRows(out, font, entry.id(), text, COLOR_TOOL_ARGS, textWidth);
 		}
 	}
 
 	/** A tinted card: the plain-language message, then a toggle for the technical detail when there is one. */
 	private static void appendErrorRows(
-			List<RenderRow> out,
-			Font font,
-			TranscriptStore.Entry entry,
-			boolean expanded,
-			int width,
-			int detailWidth
-	) {
-		int textWidth = Math.max(40, width - 4);
-		for (FormattedCharSequence seq : font.split(Component.literal("✕ " + entry.text()), textWidth)) {
-			out.add(new TextRow(entry.id(), RowAction.NONE, seq, COLOR_ERROR, 2, true));
+			List<RenderRow> out, Font font, TranscriptStore.Entry entry, boolean expanded, int width) {
+		int textWidth = Math.max(40, width - CopyChip.GUTTER);
+		for (FormattedCharSequence line : font.split(Component.literal("✕ " + entry.text()), textWidth)) {
+			out.add(new TextRow(entry.id(), RowAction.NONE, line, COLOR_ERROR, 2, true));
 		}
 		if (entry.detail().isEmpty()) {
 			return;
 		}
 		String toggle = expanded ? "▾ Hide details" : "▸ Details";
-		out.add(new TextRow(
-				entry.id(), RowAction.TOGGLE, Component.literal(toggle).getVisualOrderText(), COLOR_MUTED, 2, true));
+		out.add(new TextRow(entry.id(), RowAction.TOGGLE, visual(toggle), COLOR_MUTED, 2, true));
 		if (expanded) {
 			for (String rawLine : entry.detail().split("\\R", -1)) {
-				String line = rawLine.isEmpty() ? " " : rawLine;
-				for (FormattedCharSequence seq : font.split(Component.literal(line), detailWidth)) {
-					out.add(new TextRow(entry.id(), RowAction.NONE, seq, COLOR_TOOL_ARGS, DETAIL_INDENT, true));
+				String text = rawLine.isEmpty() ? " " : rawLine;
+				for (FormattedCharSequence line : font.split(
+						Component.literal(text), Math.max(40, width - DETAIL_INDENT))) {
+					out.add(new TextRow(entry.id(), RowAction.NONE, line, COLOR_TOOL_ARGS, DETAIL_INDENT, true));
 				}
 			}
 		}
@@ -187,14 +217,7 @@ final class TranscriptRows {
 	}
 
 	private static void appendToolRows(
-			List<RenderRow> out,
-			Font font,
-			TranscriptStore.Entry entry,
-			boolean expanded,
-			int indent,
-			int width,
-			int maxImgWidth
-	) {
+			List<RenderRow> out, Font font, TranscriptStore.Entry entry, boolean expanded, int indent, int width) {
 		String header = ScreenText.clip(font, TranscriptLayout.toolHeader(entry, expanded), width - indent);
 		int color = entry.tool().status() == TranscriptStore.ToolStatus.ERROR ? COLOR_ERROR : COLOR_TOOL;
 		out.add(new TextRow(entry.id(), RowAction.TOGGLE, visual(header), color, indent));
@@ -215,7 +238,7 @@ final class TranscriptRows {
 			String placeholder = running ? "(waiting for result)" : "(no output)";
 			appendDetailRows(out, font, entry.id(), placeholder, COLOR_MUTED, detailWidth);
 		}
-		appendImageRows(out, font, entry, maxImgWidth);
+		appendImageRows(out, entry, width);
 	}
 
 	private static FormattedCharSequence visual(String text) {
@@ -238,35 +261,30 @@ final class TranscriptRows {
 		}
 	}
 
-	private static void appendImageRows(
-			List<RenderRow> out,
-			Font font,
-			TranscriptStore.Entry entry,
-			int maxImgWidth
-	) {
-		List<ContentBlock.Image> images = entry.images();
-		for (int i = 0; i < images.size(); i++) {
-			TranscriptImageCache.CachedTexture texture = TranscriptImageCache.getOrCreate(entry.id(), i, images.get(i));
-			if (texture == null) {
-				out.add(new TextRow(
-						entry.id(),
-						RowAction.NONE,
-						Component.literal("[image unavailable]").getVisualOrderText(),
-						COLOR_MUTED,
-						DETAIL_INDENT
-				));
-				continue;
-			}
-			double scaleW = (double) maxImgWidth / texture.width();
-			double scaleH = (double) MAX_IMAGE_HEIGHT / texture.height();
-			double scale = Math.min(1.0, Math.min(scaleW, scaleH));
-			int drawW = Math.max(1, (int) Math.round(texture.width() * scale));
-			int drawH = Math.max(1, (int) Math.round(texture.height() * scale));
-			out.add(new ImageRow(entry.id(), texture, drawW, drawH));
+	/** Textures can be evicted at any time, so the cache only remembers where each image goes. */
+	private static void appendImageRows(List<RenderRow> out, TranscriptStore.Entry entry, int width) {
+		int maxWidth = Math.min(MAX_IMAGE_WIDTH, Math.max(40, width - IMAGE_INDENT - 8));
+		for (int i = 0; i < entry.images().size(); i++) {
+			out.add(new ImageSlot(entry.id(), i, entry.images().get(i), maxWidth));
 		}
 	}
 
-	sealed interface RenderRow permits TextRow, BubbleRow, ImageRow, GapRow {
+	private static RenderRow image(Font font, ImageSlot slot) {
+		TranscriptImageCache.CachedTexture texture =
+				TranscriptImageCache.getOrCreate(slot.entryId(), slot.index(), slot.image());
+		if (texture == null) {
+			return new TextRow(
+					slot.entryId(), RowAction.NONE, visual("[image unavailable]"), COLOR_MUTED, DETAIL_INDENT);
+		}
+		double scaleW = (double) slot.maxWidth() / texture.width();
+		double scaleH = (double) MAX_IMAGE_HEIGHT / texture.height();
+		double scale = Math.min(1.0, Math.min(scaleW, scaleH));
+		int drawW = Math.max(1, (int) Math.round(texture.width() * scale));
+		int drawH = Math.max(1, (int) Math.round(texture.height() * scale));
+		return new ImageRow(slot.entryId(), texture, drawW, drawH);
+	}
+
+	sealed interface RenderRow permits TextRow, BubbleRow, ChipRow, ImageSlot, ImageRow, GapRow {
 		long entryId();
 
 		int height();
@@ -278,7 +296,10 @@ final class TranscriptRows {
 		/** Expand or collapse the row's entry. */
 		TOGGLE,
 		/** Continue the stopped or failed run. */
-		RESUME
+		RESUME,
+		/** Put the example numbered by the row's id in the prompt box. */
+		EXAMPLE,
+		SETTINGS
 	}
 
 	/** @param card whether the row sits on an error card's tinted background */
@@ -303,11 +324,27 @@ final class TranscriptRows {
 		}
 	}
 
+	/** A boxed, clickable label. */
+	record ChipRow(long entryId, RowAction action, FormattedCharSequence text, int width) implements RenderRow {
+		@Override
+		public int height() {
+			return CHIP_HEIGHT;
+		}
+	}
+
 	/** Spacing between entries. It belongs to no entry, so scroll-on-toggle lands on the header itself. */
 	record GapRow(int height) implements RenderRow {
 		@Override
 		public long entryId() {
 			return NO_ENTRY;
+		}
+	}
+
+	/** An image not yet turned into a texture. {@link #build} replaces every one. */
+	record ImageSlot(long entryId, int index, ContentBlock.Image image, int maxWidth) implements RenderRow {
+		@Override
+		public int height() {
+			return 0;
 		}
 	}
 

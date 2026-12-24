@@ -9,6 +9,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.StringJoiner;
 
 /**
@@ -192,6 +193,16 @@ public final class TranscriptLayout {
 	public static String contextLabel(int tokens, int budget) {
 		String label = "~" + tokens + " tok";
 		return budget <= 0 ? label : label + " · " + Math.round(tokens * 100.0 / budget) + "%";
+	}
+
+	/** What "Copy" puts on the clipboard: a reply's Markdown, or an error with its technical detail. */
+	public static Optional<String> copyText(TranscriptStore.Entry entry) {
+		return switch (entry.kind()) {
+			case ASSISTANT -> Optional.of(entry.text().strip());
+			case ERROR -> Optional.of(
+					entry.detail().isEmpty() ? entry.text() : entry.text() + "\n" + entry.detail());
+			default -> Optional.empty();
+		};
 	}
 
 	public static String formatDuration(long durationMs) {
