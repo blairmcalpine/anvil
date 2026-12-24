@@ -21,20 +21,27 @@ Anvil is intentionally small and explicit. It borrows core harness patterns from
    - A stream that closes cleanly without its terminal event (`message_stop`; a `finish_reason` or `[DONE]`; Gemini's `finishReason`; `response.completed`) is a transient failure, not a short reply.
    - Tool arguments that are not a JSON object stay on the `ToolCall` as `argumentsError` and are returned to the model as a tool error. They are never thrown, so their text cannot be mistaken for a transient error.
    - Prompt caching: Anthropic requests mark the system prompt, last tool, and newest message with `cache_control`, added after thinking is hashed and never on thinking blocks. The Responses API gets a per-conversation `prompt_cache_key`.
-   - `ModelLimits` holds each known model's context window and maximum output, with a conservative fallback (also used for Ollama, whose window depends on how it was started).
+   - `ModelLimits` holds each known model's context window and maximum output, with a conservative fallback (also used for Ollama, whose window depends on how it was started). Numbers from the provider's model list win over it.
    - Shared HTTP execution (`ProviderHttpHelper`) handles cancellation polling, error body truncation, and safe JSON parsing. SSE streams that send nothing for the request timeout are closed and retried as a transient error, since `HttpRequest.timeout` only covers the wait for headers.
-3. **Bounded, schema-driven tools (`pi` style)**
+3. **Model catalog, effort, and switching (`opencode` / `pi` style)**
+   - `ModelCatalog` reads each provider's list endpoint into `ModelInfo`. Unknown values stay unknown (0 or `null`). Models that cannot chat with tools are hidden when the list says so; name filtering covers lists without capabilities. Any ID can still be typed.
+   - `ModelCatalogLoader` runs it off the render thread: only the newest request can change its state, lists are cached in memory per provider, address, and hashed key, and the screen polls it each frame. The key only travels in a header.
+   - OpenAI, Gemini, and Groq do not list effort levels, so `ModelEfforts` holds the documented ones. A model nobody describes offers only `Default`.
+   - `Effort.DEFAULT` sends what Anvil sent before the setting existed. Otherwise each adapter translates it: `reasoning.effort` (OpenAI Responses, OpenRouter), `reasoning_effort` (other Chat Completions), `output_config.effort` or a thinking budget (Anthropic), `thinkingLevel` or `thinkingBudget` (Gemini). A server that refuses it gets the request once more without it.
+   - `anvil.json` keeps the picked model's limits and effort levels (`recentModels`), so a restart needs no list call, and keys per exact base URL (`apiKeys`), so no key follows a provider switch.
+   - Sessions read an `AgentSetup` (provider and limits) before every request, so a switch applies mid-run. Reasoning stays with its model: Anthropic's thinking hash includes the model, OpenAI reasoning items are bound to it, and Gemini thought signatures are stored as `model|signature`.
+4. **Bounded, schema-driven tools (`pi` style)**
    - Every tool declares a JSON Schema and returns a `ToolResult` that is deterministically truncated (`ToolResult.truncateTo`) so giant world scans cannot overflow the context window. A tool can declare its own `OutputLimit`: a larger size, which end to keep, and how to get the rest.
    - `ToolArguments` checks calls against that schema before the tool runs, repairing numbers and lists sent as strings and similar slips.
    - `MinecraftTools` validates arguments with clear error messages instead of throwing raw NPEs, letting the model self-correct.
-4. **Tiered permission policy with rules (`opencode` style)**
+5. **Tiered permission policy with rules (`opencode` style)**
    - Every tool belongs to a `PermissionKind` (`READ`, `WORLD_ACTION`, `CHAT`, `COMMAND`). Structured block edits are `WORLD_ACTION`; only `run_commands` is `COMMAND`.
    - `PermissionPolicy` maps each tier to `ALLOW`, `ASK`, or `DENY`, then applies `PermissionRule`s (tool and pattern wildcards). The last match wins, except that a `DENY` always wins.
    - For `run_commands` the pattern is the command type, and every command in a batch must be allowed. `CommandScanner` strips the slash and `minecraft:` namespace, resolves vanilla aliases, and reports every command after a `run` in `execute` or `return`. What it cannot read (command blocks, click commands) asks.
    - "Always" saves rules for exactly what the prompt listed. Rules are global, not per world.
    - Skipping a prompt sends whatever the player typed to the model as the tool result.
    - Configs without a `rules` key predate this: their `WORLD_ACTION` becomes the stricter of the old `WORLD_ACTION` and `COMMAND`, so no prompt or `DENY` is lost.
-5. **Context compaction + append-only JSONL logs (`pi` / `opencode` style)**
+6. **Context compaction + append-only JSONL logs (`pi` / `opencode` style)**
    - Context size is the provider's last reported usage (input, cache reads and writes, output) plus a ~4 chars/token estimate of what was added since (pi). Before any usage, and after compaction or a restore, everything is estimated, including the system prompt and tool schemas.
    - The budget is the model's window less room for the reply, at most 200,000; `contextTokenBudget` in config overrides it.
    - Over budget, `ContextManager` keeps the player's first request, any earlier summary, and about the newest 15,000 tokens verbatim, never orphaning a `TOOL` result.
