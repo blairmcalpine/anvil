@@ -13,6 +13,7 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 
 /**
  * Pure-Java session controller wrapping {@link AgentLoop} with explicit lifecycle states,
@@ -46,6 +47,17 @@ public final class AgentSession {
 	) {
 		this.listener = listener != null ? listener : e -> {};
 		this.loop = new AgentLoop(provider, tools, permissions, config, this::handleEvent);
+	}
+
+	/** @param setups read before every request, so a model switch applies to a run in progress */
+	public AgentSession(
+			Supplier<AgentSetup> setups,
+			ToolRegistry tools,
+			PermissionPolicy permissions,
+			Consumer<AgentEvent> listener
+	) {
+		this.listener = listener != null ? listener : e -> {};
+		this.loop = new AgentLoop(setups, tools, permissions, this::handleEvent);
 	}
 
 	public State state() {

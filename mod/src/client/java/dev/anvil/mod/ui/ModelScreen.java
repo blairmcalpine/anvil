@@ -282,7 +282,7 @@ public final class ModelScreen extends Screen {
 	private void save() {
 		error = draft.saveProblem();
 		if (error == null) {
-			error = runtime.saveConfigAndReload(draft.applyTo(runtime.currentConfig()));
+			error = runtime.switchModel(draft.applyTo(runtime.currentConfig()));
 		}
 		if (error == null) {
 			error = "";
@@ -364,7 +364,10 @@ public final class ModelScreen extends Screen {
 		String adjustment = draft.adjustment();
 		String text = failed ? error : adjustment;
 		int color = failed ? COLOR_ERROR : COLOR_NOTICE;
-		if (text.isEmpty()) {
+		if (text.isEmpty() && runtime.isAnyRunning()) {
+			text = "A run is going: Save switches it at its next request.";
+			color = COLOR_NOTICE;
+		} else if (text.isEmpty()) {
 			text = draft.effort() == Effort.DEFAULT && !draft.effortAdjustable()
 					? "Effort is not adjustable here. Larger context costs more."
 					: "A larger context costs more on every step.";
