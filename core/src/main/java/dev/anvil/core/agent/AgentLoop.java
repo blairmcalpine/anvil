@@ -12,6 +12,7 @@ import dev.anvil.core.provider.LlmRequest;
 import dev.anvil.core.provider.LlmResponse;
 import dev.anvil.core.provider.ProviderException;
 import dev.anvil.core.provider.StreamListener;
+import dev.anvil.core.session.SessionHistory;
 import dev.anvil.core.tool.OutputLimit;
 import dev.anvil.core.tool.Tool;
 import dev.anvil.core.tool.ToolArguments;
@@ -61,7 +62,7 @@ public final class AgentLoop {
 	private static final int MAX_EMPTY_NUDGES = 2;
 
 	/** Marks messages Anvil adds itself, so the model does not take them for the player's words. */
-	private static final String NOTICE = "[Automatic notice from Anvil, not the player] ";
+	private static final String NOTICE = SessionHistory.AUTOMATIC_NOTICE;
 	private static final String CONTINUE_AFTER_OUTPUT_LIMIT = NOTICE
 			+ "Your last response hit the output token limit. Do not apologize, recap, or repeat yourself. "
 			+ "Break the remaining work into smaller pieces.";
@@ -71,7 +72,7 @@ public final class AgentLoop {
 			+ "Your tool call could not be parsed, so nothing ran. Call it again with valid JSON arguments.";
 	private static final String LAST_STEP = NOTICE
 			+ "This is your last step: tools won't run. Reply with what you did, what's left, and what to do next.";
-	private static final String CONTINUE_AFTER_PAUSE = NOTICE + "Continue where you left off.";
+	private static final String CONTINUE_AFTER_PAUSE = NOTICE + SessionHistory.CONTINUE;
 
 	private final LlmProvider provider;
 	private final ToolRegistry tools;

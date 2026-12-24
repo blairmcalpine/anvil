@@ -144,6 +144,10 @@ public final class AnvilScreen extends Screen {
 		addRenderableWidget(Button.builder(Component.literal("Settings"),
 				b -> Minecraft.getInstance().gui.setScreen(new AnvilSettingsScreen(runtime, this)))
 				.bounds(x, btnY, 58, 18).build());
+		x += 62;
+		addRenderableWidget(Button.builder(Component.literal("History"),
+				b -> Minecraft.getInstance().gui.setScreen(new AnvilSessionsScreen(runtime, this)))
+				.bounds(x, btnY, 52, 18).build());
 
 		int bannerButtonY = bannerTop() + 4;
 		this.allowButton = addRenderableWidget(Button.builder(Component.literal("Allow"),

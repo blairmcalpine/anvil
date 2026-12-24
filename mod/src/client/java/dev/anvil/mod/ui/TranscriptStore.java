@@ -78,6 +78,8 @@ public final class TranscriptStore {
 
 	/** {@link Entry#thoughtMs} of reasoning that is still streaming. */
 	public static final long STILL_THINKING = -1;
+	/** Duration of reasoning or a tool call restored from a saved session, which does not record it. */
+	public static final long UNTIMED = -2;
 
 	/**
 	 * One transcript line. For tool entries, {@code text} is the tool name, {@code detail} the bounded
@@ -224,6 +226,16 @@ public final class TranscriptStore {
 			} else {
 				addReasoning("", thoughtMs);
 			}
+		}
+	}
+
+	/** Appends reasoning from a restored session, collapsed and without a duration. */
+	public void addPastReasoning(String text) {
+		if (text == null || text.isBlank()) {
+			return;
+		}
+		synchronized (lock) {
+			addReasoning(text.strip(), UNTIMED);
 		}
 	}
 

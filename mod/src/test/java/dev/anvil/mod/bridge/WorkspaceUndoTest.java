@@ -89,7 +89,7 @@ class WorkspaceUndoTest {
 	}
 
 	private void start() {
-		workspace = new SessionWorkspace(tempDir.resolve("latest-session.json"));
+		workspace = new SessionWorkspace(tempDir, Runnable::run);
 		ToolRegistry tools = new ToolRegistry().register(new FillTool());
 		workspace.configure(
 				(approvals, listener) -> {
@@ -100,6 +100,7 @@ class WorkspaceUndoTest {
 				},
 				tabId -> null
 		);
+		workspace.joinWorld(WorldId.singleplayer("test")).join();
 	}
 
 	private void run(String prompt) {
