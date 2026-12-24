@@ -1,44 +1,83 @@
 package dev.anvil.core.permission;
 
+import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 
+import java.util.ArrayList;
 import java.util.EnumMap;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 
 /**
- * Maps each {@link PermissionKind} to ALLOW / ASK / DENY.
- * When a kind is set to ASK, an {@link ApprovalHandler} decides whether to approve the call.
+ * Decides whether a tool call may run. Each {@link PermissionKind} has a default, and
+ * {@link PermissionRule}s narrow it per tool and command type. The last matching rule wins, except
+ * that a DENY, from a rule or the kind, always wins.
  */
 public final class PermissionPolicy {
 
 	@FunctionalInterface
 	public interface ApprovalHandler {
 		boolean approve(PermissionKind kind, String toolName, JsonObject arguments);
+
+		/**
+		 * The full answer, for handlers that offer "Always" or let the player say why not.
+		 *
+		 * @param always the rules that answering "Always" would add, empty if it must not be offered
+		 */
+		default Reply reply(
+				PermissionKind kind, String toolName, JsonObject arguments, List<PermissionRule> always) {
+			return new Reply(approve(kind, toolName, arguments), "");
+		}
 	}
 
-	private final Map<PermissionKind, PermissionDecision> rules;
+	/** @param reason what the player said when declining, or {@code ""} */
+	public record Reply(boolean allowed, String reason) {
+		public Reply {
+			reason = reason == null ? "" : reason.strip();
+		}
+	}
+
+	/** @param message the tool result to give the model when not allowed */
+	public record Verdict(boolean allowed, String message) {}
+
+	/** @param always the ALLOW rules that would stop this call from asking again */
+	public record Evaluation(PermissionDecision decision, List<PermissionRule> always) {}
+
+	private final Map<PermissionKind, PermissionDecision> kinds;
+	private final List<PermissionRule> rules;
 	private final ApprovalHandler approvalHandler;
 
-	public PermissionPolicy(Map<PermissionKind, PermissionDecision> rules, ApprovalHandler approvalHandler) {
-		this.rules = new EnumMap<>(PermissionKind.class);
-		if (rules != null) {
-			rules.forEach((kind, decision) -> {
+	public PermissionPolicy(Map<PermissionKind, PermissionDecision> kinds, ApprovalHandler approvalHandler) {
+		this(kinds, List.of(), approvalHandler);
+	}
+
+	public PermissionPolicy(
+			Map<PermissionKind, PermissionDecision> kinds,
+			List<PermissionRule> rules,
+			ApprovalHandler approvalHandler
+	) {
+		this.kinds = new EnumMap<>(PermissionKind.class);
+		if (kinds != null) {
+			kinds.forEach((kind, decision) -> {
 				if (kind != null && decision != null) {
-					this.rules.put(kind, decision);
+					this.kinds.put(kind, decision);
 				}
 			});
 		}
+		this.rules = new ArrayList<>(rules == null ? List.of() : rules);
 		this.approvalHandler = approvalHandler != null ? approvalHandler : (kind, tool, args) -> false;
 	}
 
 	/**
-	 * Sensible default: reads and world actions are allowed; chat and commands ask first.
+	 * Sensible default: only reads are allowed without asking.
 	 */
 	public static PermissionPolicy safeDefaults(ApprovalHandler approvalHandler) {
 		Map<PermissionKind, PermissionDecision> defaults = new EnumMap<>(PermissionKind.class);
 		defaults.put(PermissionKind.READ, PermissionDecision.ALLOW);
-		defaults.put(PermissionKind.WORLD_ACTION, PermissionDecision.ALLOW);
+		defaults.put(PermissionKind.WORLD_ACTION, PermissionDecision.ASK);
 		defaults.put(PermissionKind.CHAT, PermissionDecision.ASK);
 		defaults.put(PermissionKind.COMMAND, PermissionDecision.ASK);
 		return new PermissionPolicy(defaults, approvalHandler);
@@ -57,23 +96,99 @@ public final class PermissionPolicy {
 
 	public synchronized PermissionDecision decisionFor(PermissionKind kind) {
 		Objects.requireNonNull(kind, "kind must not be null");
-		return rules.getOrDefault(kind, PermissionDecision.ASK);
+		return kinds.getOrDefault(kind, PermissionDecision.ASK);
 	}
 
 	public synchronized void setRule(PermissionKind kind, PermissionDecision decision) {
 		Objects.requireNonNull(kind, "kind must not be null");
 		Objects.requireNonNull(decision, "decision must not be null");
-		rules.put(kind, decision);
+		kinds.put(kind, decision);
+	}
+
+	public synchronized void addRules(List<PermissionRule> added) {
+		rules.addAll(added);
+	}
+
+	public synchronized Evaluation evaluate(PermissionKind kind, String toolName, JsonObject arguments) {
+		PermissionDecision base = decisionFor(kind);
+		Set<String> resources = new LinkedHashSet<>();
+		boolean certain = true;
+		if (toolName.equals(PermissionRule.COMMANDS_TOOL)) {
+			certain = scanCommands(arguments, resources);
+		} else {
+			resources.add("*");
+		}
+
+		boolean deny = base == PermissionDecision.DENY;
+		boolean ask = false;
+		List<PermissionRule> always = new ArrayList<>();
+		for (String resource : resources) {
+			PermissionDecision effect = base;
+			for (PermissionRule rule : rules) {
+				if (rule.matches(toolName, resource)) {
+					deny |= rule.decision() == PermissionDecision.DENY;
+					effect = rule.decision();
+				}
+			}
+			if (effect == PermissionDecision.ASK) {
+				ask = true;
+				always.add(new PermissionRule(toolName, resource, PermissionDecision.ALLOW));
+			}
+		}
+		if (deny) {
+			return new Evaluation(PermissionDecision.DENY, List.of());
+		}
+		if (!certain) {
+			// No remembered ALLOW can vouch for this, and a DENY rule might be hiding in it.
+			boolean denyConfigured = rules.stream()
+					.anyMatch(r -> r.decision() == PermissionDecision.DENY && r.appliesTo(toolName));
+			boolean mustAsk = base != PermissionDecision.ALLOW || ask || denyConfigured;
+			return new Evaluation(mustAsk ? PermissionDecision.ASK : PermissionDecision.ALLOW, List.of());
+		}
+		return ask
+				? new Evaluation(PermissionDecision.ASK, List.copyOf(always))
+				: new Evaluation(PermissionDecision.ALLOW, List.of());
 	}
 
 	public boolean isPermitted(PermissionKind kind, String toolName, JsonObject arguments) {
+		return check(kind, toolName, arguments).allowed();
+	}
+
+	/** Decides a call, prompting the player if the rules say to ask. */
+	public Verdict check(PermissionKind kind, String toolName, JsonObject arguments) {
 		Objects.requireNonNull(kind, "kind must not be null");
 		Objects.requireNonNull(toolName, "toolName must not be null");
 		JsonObject safeArgs = arguments == null ? new JsonObject() : arguments.deepCopy();
-		return switch (decisionFor(kind)) {
-			case ALLOW -> true;
-			case DENY -> false;
-			case ASK -> approvalHandler.approve(kind, toolName, safeArgs);
+		Evaluation evaluation = evaluate(kind, toolName, safeArgs);
+		Reply reply = switch (evaluation.decision()) {
+			case ALLOW -> new Reply(true, "");
+			case DENY -> new Reply(false, "");
+			case ASK -> approvalHandler.reply(kind, toolName, safeArgs, evaluation.always());
 		};
+		if (reply.allowed()) {
+			return new Verdict(true, "");
+		}
+		return new Verdict(false, reply.reason().isEmpty()
+				? "Permission denied for tool '" + toolName + "' (category: " + kind + ")."
+				: "The player declined this " + toolName + " call and said: " + reply.reason());
+	}
+
+	/** Collects the command types in a batch. Returns whether that is everything it can run. */
+	private static boolean scanCommands(JsonObject arguments, Set<String> types) {
+		JsonElement commands = arguments == null ? null : arguments.get("commands");
+		if (commands == null || !commands.isJsonArray()) {
+			return false;
+		}
+		boolean certain = true;
+		for (JsonElement command : commands.getAsJsonArray()) {
+			if (!command.isJsonPrimitive()) {
+				certain = false;
+				continue;
+			}
+			CommandScanner.Scan scan = CommandScanner.scan(command.getAsString());
+			types.addAll(scan.types());
+			certain &= scan.certain();
+		}
+		return certain;
 	}
 }

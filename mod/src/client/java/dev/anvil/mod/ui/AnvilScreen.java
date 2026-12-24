@@ -22,6 +22,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Supplier;
 
 /**
  * Dedicated in-game chat and control screen for Anvil.
@@ -128,9 +129,12 @@ public final class AnvilScreen extends Screen {
 		this.resumeButton = addRenderableWidget(Button.builder(Component.literal("Resume"), b -> runtime.resume())
 				.bounds(x, btnY, 60, 18).build());
 		x += 64;
-		addRenderableWidget(Button.builder(Component.literal("Undo"), b -> triggerUndo())
-				.bounds(x, btnY, 48, 18).build());
-		x += 52;
+		addRenderableWidget(Button.builder(Component.literal("Undo"), b -> revertWorld(runtime::undo))
+				.bounds(x, btnY, 38, 18).build());
+		x += 42;
+		addRenderableWidget(Button.builder(Component.literal("Redo"), b -> revertWorld(runtime::redo))
+				.bounds(x, btnY, 38, 18).build());
+		x += 42;
 		addRenderableWidget(Button.builder(Component.literal("Clear"), b -> {
 			TranscriptImageCache.clear();
 			runtime.clearHistory();
@@ -148,12 +152,12 @@ public final class AnvilScreen extends Screen {
 		this.alwaysAllowButton = addRenderableWidget(Button.builder(Component.literal("Always"),
 				b -> {
 					if (shownApproval != null) {
-						runtime.allowCategoryPermanently(shownApproval);
+						runtime.allowAlways(shownApproval);
 					}
 				})
 				.bounds(panelX + panelW - 120, bannerButtonY, 56, 18).build());
 		this.denyButton = addRenderableWidget(Button.builder(Component.literal("Skip"),
-				b -> resolveShownApproval(false))
+				b -> skipShownApproval())
 				.bounds(panelX + panelW - 60, bannerButtonY, 54, 18).build());
 		this.allowButton.setVisible(false);
 		this.allowButton.active = false;
@@ -192,8 +196,9 @@ public final class AnvilScreen extends Screen {
 		boolean hasApproval = approval != null;
 		this.allowButton.setVisible(hasApproval);
 		this.allowButton.active = hasApproval;
-		this.alwaysAllowButton.setVisible(hasApproval);
-		this.alwaysAllowButton.active = hasApproval;
+		boolean offerAlways = hasApproval && !approval.always().isEmpty();
+		this.alwaysAllowButton.setVisible(offerAlways);
+		this.alwaysAllowButton.active = offerAlways;
 		this.denyButton.setVisible(hasApproval);
 		this.denyButton.active = hasApproval;
 
@@ -434,6 +439,14 @@ public final class AnvilScreen extends Screen {
 		}
 	}
 
+	/** Anything already typed goes to the model as the reason for skipping. */
+	private void skipShownApproval() {
+		if (shownApproval != null) {
+			shownApproval.deny(this.inputBox.getValue());
+			this.inputBox.setValue("");
+		}
+	}
+
 	/** Just above the input, where the player is already looking, like an inline "Run this?" prompt. */
 	private int bannerTop() {
 		return this.height - FOOTER_HEIGHT - BANNER_HEIGHT;
@@ -603,10 +616,10 @@ public final class AnvilScreen extends Screen {
 		toggledEntryId = NO_ENTRY;
 	}
 
-	private void triggerUndo() {
+	private void revertWorld(Supplier<UndoHistory.Outcome> action) {
 		TranscriptStore store = runtime.activeTab().content().transcript();
 		Thread t = new Thread(() -> {
-			UndoHistory.UndoOutcome outcome = UndoHistory.undoLatest(dev.anvil.core.tool.ToolContext.noop());
+			UndoHistory.Outcome outcome = action.get();
 			store.add(TranscriptStore.EntryKind.SYSTEM, outcome.message());
 		}, "anvil-undo");
 		t.setDaemon(true);

@@ -12,6 +12,7 @@ import dev.anvil.core.tool.ToolRegistry;
 import dev.anvil.core.tool.ToolResult;
 import dev.anvil.mod.bridge.ChatHistory;
 import dev.anvil.mod.bridge.CommandDispatcher;
+import dev.anvil.mod.bridge.CommandRegions;
 import dev.anvil.mod.bridge.UndoHistory;
 
 import java.util.ArrayList;
@@ -184,7 +185,8 @@ final class WorldEditTools {
 					return ToolResult.error("All provided commands were blank.");
 				}
 
-				return dispatchCommands(commands, context);
+				CommandRegions.Result regions = CommandRegions.parse(commands);
+				return dispatchCommands("run_commands", commands, regions.regions(), regions.cannotUndo(), context);
 			}
 		};
 	}
@@ -247,7 +249,7 @@ final class WorldEditTools {
 
 			@Override
 			public PermissionKind permissionKind() {
-				return PermissionKind.COMMAND;
+				return PermissionKind.WORLD_ACTION;
 			}
 
 			@Override
@@ -265,12 +267,13 @@ final class WorldEditTools {
 				}
 
 				List<String> commands;
-				String undoWarning = "";
+				List<UndoHistory.Box> regions = new ArrayList<>();
 				if (hasSparse) {
 					JsonArray sparseBlocks = requireArray(arguments, "blocks");
 					commands = compileSparseBlocks(sparseBlocks);
-					if (!commands.isEmpty()) {
-						undoWarning = captureSparseBounds(sparseBlocks).warning();
+					for (JsonElement elem : sparseBlocks) {
+						JsonObject block = elem.getAsJsonObject();
+						regions.add(UndoHistory.Box.at(requireInt(block, "x"), requireInt(block, "y"), requireInt(block, "z")));
 					}
 				} else if (arguments.has("min") && arguments.has("max")
 						&& arguments.has("palette") && arguments.has("voxels")) {
@@ -278,9 +281,7 @@ final class WorldEditTools {
 					if (!commands.isEmpty()) {
 						int[] min = readVec3(arguments, "min");
 						int[] max = readVec3(arguments, "max");
-						undoWarning = UndoHistory.capture(
-								"write_region", min[0], min[1], min[2], max[0], max[1], max[2]
-						).warning();
+						regions.add(UndoHistory.Box.of(min[0], min[1], min[2], max[0], max[1], max[2]));
 					}
 				} else {
 					return ToolResult.error(
@@ -291,7 +292,7 @@ final class WorldEditTools {
 				if (commands.isEmpty()) {
 					return ToolResult.ok("No blocks to place.");
 				}
-				return dispatchCommands(commands, context, undoWarning);
+				return dispatchCommands("write_region", commands, regions, null, context);
 			}
 		};
 	}
@@ -326,7 +327,7 @@ final class WorldEditTools {
 
 			@Override
 			public PermissionKind permissionKind() {
-				return PermissionKind.COMMAND;
+				return PermissionKind.WORLD_ACTION;
 			}
 
 			@Override
@@ -357,8 +358,8 @@ final class WorldEditTools {
 					cmd.append(' ').append(validateBlockSpec(replaceFilter, "replaceFilter"));
 				}
 
-				UndoHistory.CaptureOutcome cap = UndoHistory.capture("fill_box", x1, y1, z1, x2, y2, z2);
-				return dispatchCommands(List.of(cmd.toString()), context, cap.warning());
+				return dispatchCommands("fill_box", List.of(cmd.toString()),
+						List.of(UndoHistory.Box.of(x1, y1, z1, x2, y2, z2)), null, context);
 			}
 		};
 	}
@@ -394,7 +395,7 @@ final class WorldEditTools {
 
 			@Override
 			public PermissionKind permissionKind() {
-				return PermissionKind.COMMAND;
+				return PermissionKind.WORLD_ACTION;
 			}
 
 			@Override
@@ -432,15 +433,14 @@ final class WorldEditTools {
 				long destMaxXLong = (long) dx + Math.abs((long) x2 - x1);
 				long destMaxYLong = (long) dy + Math.abs((long) y2 - y1);
 				long destMaxZLong = (long) dz + Math.abs((long) z2 - z1);
-				String undoNote;
+				List<UndoHistory.Box> regions = new ArrayList<>();
+				String cannotUndo = null;
 				if (destMaxXLong > Integer.MAX_VALUE || destMaxYLong > Integer.MAX_VALUE || destMaxZLong > Integer.MAX_VALUE) {
-					undoNote = "Undo snapshot skipped: destination coordinates overflow integer bounds.";
+					cannotUndo = "destination coordinates overflow";
 				} else {
-					undoNote = UndoHistory.capture(
-							"clone_region", dx, dy, dz, (int) destMaxXLong, (int) destMaxYLong, (int) destMaxZLong
-					).warning();
+					regions.add(UndoHistory.Box.of(dx, dy, dz, (int) destMaxXLong, (int) destMaxYLong, (int) destMaxZLong));
 				}
-				return dispatchCommands(List.of(cmd.toString()), context, undoNote);
+				return dispatchCommands("clone_region", List.of(cmd.toString()), regions, cannotUndo, context);
 			}
 		};
 	}
@@ -536,37 +536,16 @@ final class WorldEditTools {
 		return commands;
 	}
 
-	private static UndoHistory.CaptureOutcome captureSparseBounds(JsonArray blocks) {
-		int minX = Integer.MAX_VALUE;
-		int minY = Integer.MAX_VALUE;
-		int minZ = Integer.MAX_VALUE;
-		int maxX = Integer.MIN_VALUE;
-		int maxY = Integer.MIN_VALUE;
-		int maxZ = Integer.MIN_VALUE;
-		for (JsonElement elem : blocks) {
-			if (!elem.isJsonObject()) {
-				return UndoHistory.CaptureOutcome.skipped("Undo snapshot skipped: invalid block entry.");
-			}
-			JsonObject obj = elem.getAsJsonObject();
-			int x = requireInt(obj, "x");
-			int y = requireInt(obj, "y");
-			int z = requireInt(obj, "z");
-			minX = Math.min(minX, x);
-			minY = Math.min(minY, y);
-			minZ = Math.min(minZ, z);
-			maxX = Math.max(maxX, x);
-			maxY = Math.max(maxY, y);
-			maxZ = Math.max(maxZ, z);
-		}
-		return UndoHistory.capture("write_region", minX, minY, minZ, maxX, maxY, maxZ);
-	}
-
-	private static ToolResult dispatchCommands(List<String> commands, ToolContext context) {
-		return dispatchCommands(commands, context, "");
-	}
-
-	private static ToolResult dispatchCommands(List<String> commands, ToolContext context, String undoNote) {
-		CommandDispatcher.DispatchResult result = CommandDispatcher.dispatchAndAwait(commands, context);
+	private static ToolResult dispatchCommands(
+			String label,
+			List<String> commands,
+			List<UndoHistory.Box> regions,
+			String cannotUndo,
+			ToolContext context
+	) {
+		UndoHistory.Applied applied = UndoHistory.shared().apply(
+				label, regions, cannotUndo, context, () -> CommandDispatcher.dispatchAndAwait(commands, context));
+		CommandDispatcher.DispatchResult result = applied.result();
 		if (result.cancelled()) {
 			return ToolResult.error(
 					"Cancelled after dispatching " + result.dispatched() + "/" + result.total()
@@ -575,8 +554,8 @@ final class WorldEditTools {
 		}
 		JsonObject out = new JsonObject();
 		out.addProperty("dispatched", result.dispatched());
-		if (undoNote != null && !undoNote.isBlank()) {
-			out.addProperty("undoNote", undoNote);
+		if (!applied.note().isEmpty()) {
+			out.addProperty("undoNote", applied.note());
 		}
 		out.addProperty("note", "Call get_recent_chat to inspect server command feedback/errors.");
 		return ToolResult.ok(out.toString());

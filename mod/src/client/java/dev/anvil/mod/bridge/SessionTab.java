@@ -24,6 +24,10 @@ public final class SessionTab {
 	/** Set when a rebuilt session holds a completed conversation, which must not be offered for resume. */
 	volatile boolean finished;
 	volatile boolean closed;
+	/** The player request whose world edits undo treats as one. */
+	volatile UndoHistory.Request request;
+	/** What the model has not yet been told about undo or redo. */
+	volatile String worldNote = "";
 
 	SessionTab() {}
 

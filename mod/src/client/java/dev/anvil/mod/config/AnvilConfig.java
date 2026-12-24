@@ -11,6 +11,7 @@ import dev.anvil.core.agent.AgentConfig;
 import dev.anvil.core.agent.RetryPolicy;
 import dev.anvil.core.permission.PermissionDecision;
 import dev.anvil.core.permission.PermissionKind;
+import dev.anvil.core.permission.PermissionRule;
 import dev.anvil.core.provider.ProviderConfig;
 import dev.anvil.core.provider.ProviderPreset;
 
@@ -18,8 +19,10 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.EnumMap;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
@@ -41,7 +44,8 @@ public record AnvilConfig(
 		int maxRetries,
 		int maxRetainedImages,
 		boolean llmCompaction,
-		Map<String, String> permissions
+		Map<String, String> permissions,
+		List<PermissionRule> rules
 ) {
 	private static final Logger LOG = Logger.getLogger(AnvilConfig.class.getName());
 	private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
@@ -79,6 +83,7 @@ public record AnvilConfig(
 		maxRetries = maxRetries < 0 ? DEFAULT_MAX_RETRIES : maxRetries;
 		maxRetainedImages = maxRetainedImages < 0 ? DEFAULT_MAX_RETAINED_IMAGES : maxRetainedImages;
 		permissions = normalizePermissions(permissions);
+		rules = rules == null ? List.of() : List.copyOf(rules);
 	}
 
 	public static AnvilConfig defaults() {
@@ -92,7 +97,8 @@ public record AnvilConfig(
 				DEFAULT_MAX_RETRIES,
 				DEFAULT_MAX_RETAINED_IMAGES,
 				true,
-				defaultPermissions()
+				defaultPermissions(),
+				List.of()
 		);
 	}
 
@@ -108,8 +114,18 @@ public record AnvilConfig(
 				maxRetries,
 				maxRetainedImages,
 				llmCompaction,
-				permissions
+				permissions,
+				rules
 		);
+	}
+
+	/** Appends rules, moving repeats to the end so they take effect as the newest. */
+	public AnvilConfig withRules(List<PermissionRule> added) {
+		List<PermissionRule> next = new ArrayList<>(rules);
+		next.removeAll(added);
+		next.addAll(added);
+		return new AnvilConfig(provider, baseUrl, apiKey, model, maxSteps, contextTokenBudget, maxRetries,
+				maxRetainedImages, llmCompaction, permissions, next);
 	}
 
 	public ProviderConfig toProviderConfig() {
@@ -143,7 +159,7 @@ public record AnvilConfig(
 				}
 				JsonObject obj = parsed.getAsJsonObject();
 				AnvilConfig loaded = fromJsonObject(obj);
-				if (!obj.has(VERSION_KEY)) {
+				if (!obj.has(VERSION_KEY) || !obj.has("rules")) {
 					upgradeFile(path, loaded);
 				}
 				return loaded;
@@ -189,6 +205,10 @@ public record AnvilConfig(
 				}
 			}
 		}
+		// Only configs written since rules existed have the key, and only those mean WORLD_ACTION for builds.
+		if (!obj.has("rules")) {
+			permissions = migrateBuildPermission(permissions);
+		}
 		return new AnvilConfig(
 				provider,
 				baseUrl,
@@ -199,8 +219,58 @@ public record AnvilConfig(
 				maxRetries,
 				maxRetainedImages,
 				llmCompaction,
-				permissions
+				permissions,
+				parseRules(obj)
 		);
+	}
+
+	/**
+	 * Builds used to be gated by COMMAND, while WORLD_ACTION (default ALLOW) gated nothing. Taking the
+	 * stricter of the two keeps every prompt and DENY the player had.
+	 */
+	private static Map<String, String> migrateBuildPermission(Map<String, String> saved) {
+		Map<String, String> next = new LinkedHashMap<>();
+		if (saved != null) {
+			saved.forEach((key, value) -> next.put(key.trim().toUpperCase(Locale.ROOT), value));
+		}
+		PermissionDecision world = decision(next.get(PermissionKind.WORLD_ACTION.name()), PermissionDecision.ALLOW);
+		PermissionDecision command = decision(next.get(PermissionKind.COMMAND.name()), PermissionDecision.ASK);
+		// Declared from most to least permissive: ALLOW, ASK, DENY.
+		PermissionDecision stricter = world.compareTo(command) >= 0 ? world : command;
+		next.put(PermissionKind.WORLD_ACTION.name(), stricter.name());
+		return next;
+	}
+
+	/** Blank means unset. Anything unreadable asks, as {@link #toPermissionMap} does. */
+	private static PermissionDecision decision(String raw, PermissionDecision unset) {
+		if (raw == null || raw.isBlank()) {
+			return unset;
+		}
+		try {
+			return PermissionDecision.valueOf(raw.trim().toUpperCase(Locale.ROOT));
+		} catch (IllegalArgumentException e) {
+			return PermissionDecision.ASK;
+		}
+	}
+
+	private static List<PermissionRule> parseRules(JsonObject obj) {
+		List<PermissionRule> rules = new ArrayList<>();
+		if (!obj.has("rules") || !obj.get("rules").isJsonArray()) {
+			return rules;
+		}
+		for (JsonElement element : obj.getAsJsonArray("rules")) {
+			try {
+				JsonObject rule = element.getAsJsonObject();
+				String raw = rule.get("decision").getAsString().trim().toUpperCase(Locale.ROOT);
+				rules.add(new PermissionRule(
+						rule.get("tool").getAsString().trim(),
+						rule.get("pattern").getAsString().trim(),
+						decision(raw, PermissionDecision.ASK)));
+			} catch (RuntimeException e) {
+				LOG.log(Level.WARNING, "Ignoring unreadable permission rule: " + element, e);
+			}
+		}
+		return rules;
 	}
 
 	private static String optionalString(JsonObject obj, String key, String fallback) {
@@ -243,7 +313,7 @@ public record AnvilConfig(
 	private static Map<String, String> defaultPermissions() {
 		Map<String, String> defaults = new LinkedHashMap<>();
 		defaults.put(PermissionKind.READ.name(), PermissionDecision.ALLOW.name());
-		defaults.put(PermissionKind.WORLD_ACTION.name(), PermissionDecision.ALLOW.name());
+		defaults.put(PermissionKind.WORLD_ACTION.name(), PermissionDecision.ASK.name());
 		defaults.put(PermissionKind.CHAT.name(), PermissionDecision.ASK.name());
 		defaults.put(PermissionKind.COMMAND.name(), PermissionDecision.ASK.name());
 		return Map.copyOf(defaults);

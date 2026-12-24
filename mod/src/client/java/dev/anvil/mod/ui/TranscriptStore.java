@@ -4,6 +4,8 @@ import com.google.gson.JsonObject;
 
 import dev.anvil.core.message.ContentBlock;
 import dev.anvil.core.permission.PermissionKind;
+import dev.anvil.core.permission.PermissionPolicy;
+import dev.anvil.core.permission.PermissionRule;
 import dev.anvil.core.tool.ToolResult;
 
 import java.util.ArrayList;
@@ -122,10 +124,16 @@ public final class TranscriptStore {
 			String toolName,
 			PermissionKind kind,
 			List<String> details,
-			CompletableFuture<Boolean> decision
+			List<PermissionRule> always,
+			CompletableFuture<PermissionPolicy.Reply> decision
 	) {
 		public void resolve(boolean allowed) {
-			decision.complete(allowed);
+			decision.complete(new PermissionPolicy.Reply(allowed, ""));
+		}
+
+		/** Declines and passes what the player said on to the model. */
+		public void deny(String reason) {
+			decision.complete(new PermissionPolicy.Reply(false, reason));
 		}
 	}
 
@@ -466,8 +474,39 @@ public final class TranscriptStore {
 	 *     {@link #cancelPendingApproval}, so one that ran before the request was published is seen here.
 	 */
 	public boolean awaitApproval(PermissionKind kind, String toolName, JsonObject args, BooleanSupplier cancelled) {
+		return awaitReply(kind, toolName, args, List.of(), cancelled).allowed();
+	}
+
+	/** Prompts through {@link #awaitApproval}, for a tab's permission policy. */
+	public PermissionPolicy.ApprovalHandler approvalHandler(BooleanSupplier cancelled) {
+		return new PermissionPolicy.ApprovalHandler() {
+			@Override
+			public boolean approve(PermissionKind kind, String toolName, JsonObject args) {
+				return awaitApproval(kind, toolName, args, cancelled);
+			}
+
+			@Override
+			public PermissionPolicy.Reply reply(
+					PermissionKind kind, String toolName, JsonObject args, List<PermissionRule> always) {
+				return awaitReply(kind, toolName, args, always, cancelled);
+			}
+		};
+	}
+
+	private PermissionPolicy.Reply awaitReply(
+			PermissionKind kind,
+			String toolName,
+			JsonObject args,
+			List<PermissionRule> always,
+			BooleanSupplier cancelled
+	) {
+		List<String> details = new ArrayList<>(TranscriptLayout.approvalDetails(args));
+		if (!always.isEmpty()) {
+			// First, so a long argument list cannot push it out of view.
+			details.addFirst(TranscriptLayout.alwaysSummary(always));
+		}
 		PendingApproval req = new PendingApproval(
-				toolName, kind, TranscriptLayout.approvalDetails(args), new CompletableFuture<>());
+				toolName, kind, List.copyOf(details), always, new CompletableFuture<>());
 		// Switch activity first so the prompt never shows next to a stale "Running" row.
 		Activity before = activity;
 		activity = new Activity(ActivityKind.WAITING_APPROVAL, toolName, System.currentTimeMillis(), 0, 0, 0);
@@ -477,15 +516,15 @@ public final class TranscriptStore {
 			// Check only after publishing: checking first would let a stop slip in between and orphan the request.
 			if (cancelled.getAsBoolean()) {
 				req.resolve(false);
-				return false;
+				return new PermissionPolicy.Reply(false, "");
 			}
 			return req.decision().get(APPROVAL_TIMEOUT_SECONDS, TimeUnit.SECONDS);
 		} catch (InterruptedException e) {
 			Thread.currentThread().interrupt();
-			return false;
+			return new PermissionPolicy.Reply(false, "");
 		} catch (TimeoutException | ExecutionException e) {
 			add(EntryKind.SYSTEM, "No answer for " + APPROVAL_TIMEOUT_SECONDS + "s, so " + toolName + " was skipped.");
-			return false;
+			return new PermissionPolicy.Reply(false, "");
 		} finally {
 			this.pendingApproval.compareAndSet(req, null);
 			if (activity.kind() == ActivityKind.WAITING_APPROVAL) {

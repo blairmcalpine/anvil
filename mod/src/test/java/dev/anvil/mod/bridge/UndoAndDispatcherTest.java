@@ -36,17 +36,9 @@ class UndoAndDispatcherTest {
 	}
 
 	@Test
-	void undoCompilesRunLengthEncodedRestoreCommandsAndEvictsOldest() {
-		UndoHistory.clear();
+	void restoreCommandsAreRunLengthEncoded() {
 		UndoHistory.Snapshot snap = new UndoHistory.Snapshot(
-				"fill_box",
-				"minecraft:overworld",
-				0,
-				64,
-				0,
-				3,
-				64,
-				0,
+				UndoHistory.Box.of(0, 64, 0, 3, 64, 0),
 				new String[]{"stone", "oak_planks"},
 				new int[]{0, 0, 1, 1},
 				false
@@ -55,11 +47,5 @@ class UndoAndDispatcherTest {
 				List.of("fill 0 64 0 1 64 0 stone", "fill 2 64 0 3 64 0 oak_planks"),
 				UndoHistory.compileRestoreCommands(snap)
 		);
-
-		for (int i = 0; i < UndoHistory.MAX_SNAPSHOTS + 5; i++) {
-			UndoHistory.push(snap);
-		}
-		assertEquals(UndoHistory.MAX_SNAPSHOTS, UndoHistory.size());
-		UndoHistory.clear();
 	}
 }

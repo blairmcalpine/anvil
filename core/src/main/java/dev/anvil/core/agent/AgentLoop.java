@@ -561,12 +561,12 @@ public final class AgentLoop {
 				result = ToolResult.error(checked.error());
 			} else {
 				Tool tool = maybeTool.get();
-				boolean allowed = permissions.isPermitted(tool.permissionKind(), tool.name(), arguments);
-				emit(new AgentEvent.PermissionChecked(tool.name(), tool.permissionKind(), allowed));
+				// Checked with the repaired arguments, since those are what will run.
+				PermissionPolicy.Verdict verdict = permissions.check(tool.permissionKind(), tool.name(), arguments);
+				emit(new AgentEvent.PermissionChecked(tool.name(), tool.permissionKind(), verdict.allowed()));
 
-				if (!allowed) {
-					result = ToolResult.error("Permission denied for tool '" + tool.name()
-							+ "' (category: " + tool.permissionKind() + ").");
+				if (!verdict.allowed()) {
+					result = ToolResult.error(verdict.message());
 				} else {
 					ToolContext ctx = new ToolContext(
 							abort, msg -> emit(new AgentEvent.ToolProgress(call.id(), call.name(), msg)));
