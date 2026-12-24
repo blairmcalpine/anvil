@@ -147,9 +147,10 @@ public final class UndoHistory {
 	/**
 	 * @param edits to put back on the history
 	 * @param after the world as it was before the undo
-	 * @param interrupted whether the world is only partly restored, so {@code after} must not be re-captured
+	 * @param partial the edits whose restore was interrupted, or {@code null}. Undoing those again must
+	 *     keep {@code after} rather than capture a half-restored world.
 	 */
-	private record Redo(List<Edit> edits, String dimension, List<Snapshot> after, boolean interrupted) {}
+	private record Redo(List<Edit> edits, String dimension, List<Snapshot> after, Set<Edit> partial) {}
 
 	private static final class Holder {
 		private static final UndoHistory SHARED = new UndoHistory(new MinecraftUndoWorld());
@@ -226,7 +227,7 @@ public final class UndoHistory {
 			Request request = CURRENT.get() != null ? CURRENT.get() : new Request(0);
 			String dimension = world.dimension();
 			Capture capture = cannotUndo != null ? Capture.failed(cannotUndo)
-					: dimension == null ? Capture.failed("not in a world") : capture(regions);
+					: dimension == null ? Capture.failed("not in a world") : capture(regions, MAX_EDIT_VOXELS);
 			CommandDispatcher.DispatchResult result;
 			try {
 				result = send.get();
@@ -259,11 +260,11 @@ public final class UndoHistory {
 			}
 			List<Edit> targets = new ArrayList<>();
 			String stopped = null;
-			Redo interrupted;
+			Redo previous;
 			int startEpoch;
 			synchronized (this) {
 				startEpoch = epoch;
-				interrupted = redo != null && redo.interrupted() ? redo : null;
+				previous = redo;
 				if (stack.isEmpty()) {
 					return Outcome.refused(floor == null ? "Nothing to undo." : "Can't undo further: " + floor.reason() + ".");
 				}
@@ -291,13 +292,14 @@ public final class UndoHistory {
 			}
 
 			List<Snapshot> after;
-			if (interrupted != null) {
-				after = interrupted.after();
+			if (previous != null && new HashSet<>(targets).equals(previous.partial())) {
+				after = previous.after();
 			} else {
 				// Oldest first, matching the order Redo replays them.
 				Set<Box> regions = new LinkedHashSet<>();
 				targets.reversed().forEach(edit -> regions.addAll(edit.regions()));
-				Capture current = capture(List.copyOf(regions));
+				// The whole history is the limit here, since a request can hold many edits.
+				Capture current = capture(List.copyOf(regions), MAX_TOTAL_VOXELS);
 				if (current.failure() != null) {
 					return Outcome.refused("Can't undo right now: " + current.failure() + ". Nothing was changed.");
 				}
@@ -315,7 +317,7 @@ public final class UndoHistory {
 				}
 				if (sent < commands.size()) {
 					if (sent > 0) {
-						redo = new Redo(List.of(), dimension, after, true);
+						redo = new Redo(List.of(), dimension, after, new HashSet<>(targets));
 					}
 					return new Outcome(false,
 							"Undo was interrupted after " + sent + "/" + commands.size() + " commands, so the world is only "
@@ -328,7 +330,7 @@ public final class UndoHistory {
 					stack.removeLastOccurrence(edit);
 					totalVoxels -= edit.voxels();
 				}
-				redo = new Redo(List.copyOf(targets.reversed()), dimension, after, false);
+				redo = new Redo(List.copyOf(targets.reversed()), dimension, after, null);
 
 				StringBuilder message = new StringBuilder("Undid ")
 						.append(count(targets.size())).append(" from the latest request (").append(labels(targets)).append(").");
@@ -369,7 +371,7 @@ public final class UndoHistory {
 				return Outcome.refused("Go to " + pending.dimension() + " to redo.");
 			}
 			// Only checks that the area is loaded, so the commands cannot silently miss.
-			Capture loaded = capture(pending.after().stream().map(Snapshot::box).toList());
+			Capture loaded = capture(pending.after().stream().map(Snapshot::box).toList(), MAX_TOTAL_VOXELS);
 			if (loaded.failure() != null) {
 				return Outcome.refused("Can't redo right now: " + loaded.failure() + ". Nothing was changed.");
 			}
@@ -385,7 +387,8 @@ public final class UndoHistory {
 				if (sent > 0) {
 					// Back on the history even when partial, so Undo can still revert what did run.
 					pending.edits().forEach(this::push);
-					redo = complete ? null : new Redo(List.of(), pending.dimension(), pending.after(), true);
+					Set<Edit> partial = pending.edits().isEmpty() ? pending.partial() : new HashSet<>(pending.edits());
+					redo = complete ? null : new Redo(List.of(), pending.dimension(), pending.after(), partial);
 				}
 				if (!complete) {
 					return new Outcome(false,
@@ -416,12 +419,12 @@ public final class UndoHistory {
 		}
 	}
 
-	private Capture capture(List<Box> regions) {
+	private Capture capture(List<Box> regions, int maxVoxels) {
 		long total = 0;
 		for (Box box : regions) {
 			total += box.volume();
-			if (total > MAX_EDIT_VOXELS) {
-				return Capture.failed("it covers more than " + MAX_EDIT_VOXELS + " blocks");
+			if (total > maxVoxels) {
+				return Capture.failed("it covers more than " + maxVoxels + " blocks");
 			}
 		}
 		List<Box> slices = new ArrayList<>();

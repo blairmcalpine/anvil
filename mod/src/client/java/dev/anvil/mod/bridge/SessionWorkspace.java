@@ -193,13 +193,19 @@ public final class SessionWorkspace implements AutoCloseable {
 				return UndoHistory.Outcome.refused(
 						"Stop every running tab before using Undo or Redo: all tabs share one world.");
 			}
-			UndoHistory.Outcome outcome = action.get();
+			UndoHistory.Outcome outcome;
+			try {
+				outcome = action.get();
+			} catch (RuntimeException e) {
+				LOG.log(Level.WARNING, "Undo or redo failed", e);
+				return UndoHistory.Outcome.refused("Undo or redo failed: " + e.getMessage());
+			}
 			if (outcome.modelNote() != null) {
 				for (SessionTabs.Tab<SessionTab> tab : tabs.list()) {
 					SessionTab content = tab.content();
 					AgentSession session = content.session;
 					if (session != null && !session.history().isEmpty()) {
-						content.worldNote += "[Anvil note: " + outcome.modelNote() + "]";
+						content.worldNote += (content.worldNote.isEmpty() ? "" : "\n") + "[Anvil note: " + outcome.modelNote() + "]";
 					}
 				}
 			}

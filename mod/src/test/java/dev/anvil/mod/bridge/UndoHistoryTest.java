@@ -70,6 +70,20 @@ class UndoHistoryTest {
 	}
 
 	@Test
+	void aRequestLargerThanOneEditCanStillBeUndone() {
+		for (int i = 0; i < 3; i++) {
+			UndoHistory.Box box = UndoHistory.Box.of(0, i * 20, 0, 99, i * 20 + 19, 99);
+			UndoHistory.runAs(first, () -> history.apply(
+					"build_blueprint", List.of(box), null, CONTEXT, () -> world.send(List.of(), CONTEXT)));
+		}
+
+		UndoHistory.Outcome outcome = history.undo(CONTEXT);
+
+		assertTrue(outcome.success(), outcome.message());
+		assertTrue(history.redo(CONTEXT).success());
+	}
+
+	@Test
 	void oneUndoRevertsTheWholeRequestInReverseOrder() {
 		fill(first, 0, 1, "dirt");
 		fill(second, 0, 3, "stone");
