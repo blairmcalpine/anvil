@@ -18,6 +18,7 @@ final class TranscriptRows {
 	private static final int IMAGE_PADDING_Y = 4;
 	private static final int IMAGE_INDENT = 18;
 	private static final int DETAIL_INDENT = 18;
+	private static final int GROUP_INDENT = 10;
 	private static final int NO_ENTRY = -1;
 	private static final int COLOR_ASSISTANT = 0xFFE2E8F0;
 	private static final int COLOR_TOOL_ARGS = 0xFF64748B;
@@ -44,22 +45,27 @@ final class TranscriptRows {
 		int maxImgWidth = Math.min(MAX_IMAGE_WIDTH, Math.max(40, safeWidth - IMAGE_INDENT - 8));
 
 		TranscriptStore.EntryKind previous = null;
-		for (TranscriptStore.Entry entry : entries) {
+		for (TranscriptGrouping.Block block : TranscriptGrouping.group(entries)) {
+			TranscriptStore.Entry entry = block.entries().getFirst();
 			int gap = TranscriptLayout.gapBetween(previous, entry.kind());
 			previous = entry.kind();
 			if (gap > 0) {
 				result.add(new GapRow(gap));
+			}
+			if (block.isGroup()) {
+				appendGroupRows(result, font, block, expanded, safeWidth, maxImgWidth);
+				continue;
 			}
 			if (entry.kind() == TranscriptStore.EntryKind.USER) {
 				result.add(bubbleRow(font, entry, contentLeft, safeWidth));
 				continue;
 			}
 			if (entry.kind() == TranscriptStore.EntryKind.REASONING) {
-				appendReasoningRows(result, font, entry, expanded.contains(entry.id()), detailWidth);
+				appendReasoningRows(result, font, entry, expanded.contains(entry.id()), 0, detailWidth);
 				continue;
 			}
 			if (entry.kind() == TranscriptStore.EntryKind.TOOL) {
-				appendToolRows(result, font, entry, expanded.contains(entry.id()), safeWidth, detailWidth, maxImgWidth);
+				appendToolRows(result, font, entry, expanded.contains(entry.id()), 0, safeWidth, maxImgWidth);
 				continue;
 			}
 			if (entry.kind() == TranscriptStore.EntryKind.ERROR) {
@@ -89,9 +95,40 @@ final class TranscriptRows {
 		return result;
 	}
 
+	/** One row for a run of lookups, which opens into the usual row for each. */
+	private static void appendGroupRows(
+			List<RenderRow> out,
+			Font font,
+			TranscriptGrouping.Block group,
+			Set<Long> expanded,
+			int width,
+			int maxImgWidth
+	) {
+		boolean open = expanded.contains(group.key());
+		String header = ScreenText.clip(font, TranscriptGrouping.header(group, open), width);
+		out.add(new TextRow(group.key(), RowAction.TOGGLE, visual(header), COLOR_TOOL, 0));
+		if (!open) {
+			return;
+		}
+		for (TranscriptStore.Entry entry : group.entries()) {
+			boolean entryOpen = expanded.contains(entry.id());
+			if (entry.kind() == TranscriptStore.EntryKind.REASONING) {
+				appendReasoningRows(out, font, entry, entryOpen, GROUP_INDENT, Math.max(40, width - DETAIL_INDENT));
+			} else {
+				appendToolRows(out, font, entry, entryOpen, GROUP_INDENT, width, maxImgWidth);
+			}
+		}
+	}
+
 	/** The last few lines while the model is reasoning, then a "Thought for Ns" row that expands. */
 	private static void appendReasoningRows(
-			List<RenderRow> out, Font font, TranscriptStore.Entry entry, boolean expanded, int detailWidth) {
+			List<RenderRow> out,
+			Font font,
+			TranscriptStore.Entry entry,
+			boolean expanded,
+			int indent,
+			int detailWidth
+	) {
 		String text = TranscriptLayout.reasoningText(entry.detail());
 		if (entry.isStillThinking()) {
 			List<FormattedCharSequence> lines = font.split(Component.literal(text), detailWidth);
@@ -103,7 +140,7 @@ final class TranscriptRows {
 		}
 		String header = TranscriptLayout.thoughtHeader(entry, expanded);
 		RowAction action = text.isEmpty() ? RowAction.NONE : RowAction.TOGGLE;
-		out.add(new TextRow(entry.id(), action, Component.literal(header).getVisualOrderText(), COLOR_MUTED, 0));
+		out.add(new TextRow(entry.id(), action, visual(header), COLOR_MUTED, indent));
 		if (expanded && !text.isEmpty()) {
 			appendDetailRows(out, font, entry.id(), text, COLOR_TOOL_ARGS, detailWidth);
 		}
@@ -154,24 +191,24 @@ final class TranscriptRows {
 			Font font,
 			TranscriptStore.Entry entry,
 			boolean expanded,
-			int headerWidth,
-			int detailWidth,
+			int indent,
+			int width,
 			int maxImgWidth
 	) {
-		String header = TranscriptLayout.toolHeader(entry, expanded);
-		if (font.width(header) > headerWidth) {
-			header = font.plainSubstrByWidth(header, headerWidth - font.width("...")) + "...";
-		}
+		String header = ScreenText.clip(font, TranscriptLayout.toolHeader(entry, expanded), width - indent);
 		int color = entry.tool().status() == TranscriptStore.ToolStatus.ERROR ? COLOR_ERROR : COLOR_TOOL;
-		out.add(new TextRow(entry.id(), RowAction.TOGGLE, Component.literal(header).getVisualOrderText(), color, 0));
+		out.add(new TextRow(entry.id(), RowAction.TOGGLE, visual(header), color, indent));
 		if (!expanded) {
 			return;
 		}
 
+		int detailWidth = Math.max(40, width - DETAIL_INDENT);
 		if (!entry.tool().args().isEmpty()) {
-			appendDetailRows(out, font, entry.id(), "args: " + entry.tool().args(), COLOR_TOOL_ARGS, detailWidth);
+			appendDetailRows(out, font, entry.id(), "Arguments", COLOR_MUTED, detailWidth);
+			appendDetailRows(out, font, entry.id(), entry.tool().args(), COLOR_TOOL_ARGS, detailWidth);
 		}
 		if (!entry.detail().isEmpty()) {
+			appendDetailRows(out, font, entry.id(), "Result", COLOR_MUTED, detailWidth);
 			appendDetailRows(out, font, entry.id(), entry.detail(), COLOR_TOOL_DETAIL, detailWidth);
 		} else if (entry.images().isEmpty()) {
 			boolean running = entry.tool().status() == TranscriptStore.ToolStatus.RUNNING;
@@ -179,6 +216,10 @@ final class TranscriptRows {
 			appendDetailRows(out, font, entry.id(), placeholder, COLOR_MUTED, detailWidth);
 		}
 		appendImageRows(out, font, entry, maxImgWidth);
+	}
+
+	private static FormattedCharSequence visual(String text) {
+		return Component.literal(text).getVisualOrderText();
 	}
 
 	private static void appendDetailRows(

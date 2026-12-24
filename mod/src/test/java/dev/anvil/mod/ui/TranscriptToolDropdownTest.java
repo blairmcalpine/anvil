@@ -37,7 +37,7 @@ class TranscriptToolDropdownTest {
 
 		store.startTool("c2", "get_inventory", new JsonObject());
 		store.finishTool("c2", "get_inventory", ToolResult.error("nope"), 7);
-		assertEquals("▸ ✕ get_inventory · 7ms", header(store, 1, false));
+		assertEquals("▸ ✕ get_inventory  nope · 7ms", header(store, 1, false));
 	}
 
 	@Test
@@ -70,7 +70,7 @@ class TranscriptToolDropdownTest {
 
 		TranscriptStore.Entry first = store.snapshotEntries().get(0);
 		assertEquals(firstId, first.id());
-		assertEquals("{\"x\":1}", first.tool().args());
+		assertEquals("x: 1", first.tool().args());
 		assertEquals(TranscriptStore.ToolStatus.ERROR, first.tool().status());
 		assertEquals(TranscriptStore.ToolStatus.RUNNING, store.snapshotEntries().get(1).tool().status());
 		assertEquals(Set.of(firstId), store.snapshotExpanded());

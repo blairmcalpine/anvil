@@ -96,9 +96,8 @@ public final class TranscriptLayout {
 			case ERROR -> "✕";
 		};
 		StringBuilder header = new StringBuilder(expanded ? "▾ " : "▸ ").append(icon).append(' ').append(entry.text());
-		String summary = argSummary(call.args());
-		if (!summary.isEmpty()) {
-			header.append("  ").append(summary);
+		if (!call.summary().isEmpty()) {
+			header.append("  ").append(call.summary());
 		}
 		if (call.status() != TranscriptStore.ToolStatus.RUNNING) {
 			header.append(" · ").append(formatDuration(call.durationMs()));

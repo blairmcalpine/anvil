@@ -70,7 +70,11 @@ public final class TranscriptStore {
 	}
 
 	/** Call metadata carried by {@link EntryKind#TOOL} entries. */
-	public record ToolCall(String callId, String args, ToolStatus status, long durationMs) {}
+	public record ToolCall(String callId, String args, ToolStatus status, long durationMs, String summary) {
+		public ToolCall(String callId, String args, ToolStatus status, long durationMs) {
+			this(callId, args, status, durationMs, "");
+		}
+	}
 
 	/** {@link Entry#thoughtMs} of reasoning that is still streaming. */
 	public static final long STILL_THINKING = -1;
@@ -128,6 +132,8 @@ public final class TranscriptStore {
 	}
 
 	public static final int MAX_DETAIL_CHARS = 2_000;
+	/** Longer result lists are counted rather than listed. */
+	private static final int MAX_RESULT_ITEMS = 40;
 	public static final int MAX_REASONING_CHARS = 8_000;
 	public static final int MAX_RETAINED_IMAGES = 12;
 	private static final int MAX_TOOL_ARGS_CHARS = 8_000;
@@ -272,7 +278,8 @@ public final class TranscriptStore {
 		if (toolName == null || toolName.isBlank()) {
 			return;
 		}
-		ToolCall call = new ToolCall(callId, boundArgs(args), ToolStatus.RUNNING, 0);
+		String summary = ToolSummary.ofCall(toolName, args);
+		ToolCall call = new ToolCall(callId, boundArgs(args), ToolStatus.RUNNING, 0, summary);
 		synchronized (lock) {
 			streamingAssistant = false;
 			evictIfFull();
@@ -289,7 +296,8 @@ public final class TranscriptStore {
 			return;
 		}
 		ToolResult safeResult = result == null ? ToolResult.ok("") : result;
-		String detail = boundDetail(safeResult.text());
+		// Formatted before clipping, which would leave JSON that no longer parses.
+		String detail = boundDetail(ReadableJson.format(safeResult.text(), MAX_RESULT_ITEMS));
 		List<ContentBlock.Image> images = boundImages(safeResult.images());
 		ToolStatus finished = safeResult.isError() ? ToolStatus.ERROR : ToolStatus.OK;
 		synchronized (lock) {
@@ -299,14 +307,16 @@ public final class TranscriptStore {
 						&& e.tool().status() == ToolStatus.RUNNING
 						&& e.text().equals(toolName)
 						&& Objects.equals(e.tool().callId(), callId)) {
-					ToolCall call = new ToolCall(callId, e.tool().args(), finished, durationMs);
+					String summary = ToolSummary.ofResult(toolName, safeResult, e.tool().summary());
+					ToolCall call = new ToolCall(callId, e.tool().args(), finished, durationMs, summary);
 					entries.set(i, new Entry(e.id(), EntryKind.TOOL, toolName, detail, images, call));
 					pruneOldImages();
 					return;
 				}
 			}
 			evictIfFull();
-			ToolCall call = new ToolCall(callId, "", finished, durationMs);
+			String summary = ToolSummary.ofResult(toolName, safeResult, "");
+			ToolCall call = new ToolCall(callId, "", finished, durationMs, summary);
 			entries.add(new Entry(NEXT_ID.getAndIncrement(), EntryKind.TOOL, toolName, detail, images, call));
 			pruneOldImages();
 		}
@@ -339,7 +349,7 @@ public final class TranscriptStore {
 		if (args == null || args.isEmpty()) {
 			return "";
 		}
-		String raw = args.toString();
+		String raw = ReadableJson.format(args, ReadableJson.ALL_ITEMS);
 		if (raw.length() <= MAX_TOOL_ARGS_CHARS) {
 			return raw;
 		}
