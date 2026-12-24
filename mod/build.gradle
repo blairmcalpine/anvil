@@ -8,6 +8,8 @@ base {
 
 loom {
 	splitEnvironmentSourceSets()
+	// The prompt box needs the cursor position, which the vanilla multi-line widget keeps private.
+	accessWidenerPath = file('src/main/resources/anvil.classtweaker')
 
 	mods {
 		"anvil" {

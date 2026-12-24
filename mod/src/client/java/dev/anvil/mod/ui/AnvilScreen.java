@@ -15,7 +15,6 @@ import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.gui.GuiPipeline;
 import net.minecraft.client.gui.components.Button;
-import net.minecraft.client.gui.components.EditBox;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.input.KeyEvent;
 import net.minecraft.client.input.MouseButtonEvent;
@@ -38,11 +37,7 @@ public final class AnvilScreen extends Screen {
 	private static final int HEADER_HEIGHT = 24;
 	private static final int TAB_BAR_HEIGHT = 16;
 	private static final int TRANSCRIPT_TOP = PADDING + HEADER_HEIGHT + TAB_BAR_HEIGHT + 4;
-	private static final int FOOTER_HEIGHT = 64;
-	private static final int BANNER_HEIGHT = 26;
-	private static final int MAX_APPROVAL_LINES = 10;
-	/** Transcript that stays visible above a long approval prompt. */
-	private static final int MIN_TRANSCRIPT_HEIGHT = 44;
+	private static final int BUTTON_GAP = 4;
 	private static final int IMAGE_INDENT = 18;
 	private static final int NO_ENTRY = -1;
 	private static final int NO_TAB = 0;
@@ -72,7 +67,7 @@ public final class AnvilScreen extends Screen {
 	private int shownTabId = NO_TAB;
 	private int firstVisibleTab = 0;
 	private TranscriptStore.PendingApproval shownApproval;
-	private EditBox inputBox;
+	private PromptBox prompt;
 	private Button sendButton;
 	private Button stopButton;
 	private Button resumeButton;
@@ -102,42 +97,42 @@ public final class AnvilScreen extends Screen {
 	protected void init() {
 		int panelX = PADDING;
 		int panelW = this.width - PADDING * 2;
-		int inputY = this.height - FOOTER_HEIGHT + 6;
-		int btnY = inputY + 24;
+		ComposerLayout.Plan plan = ComposerLayout.plan(this.height, TRANSCRIPT_TOP, 1, -1);
 
 		saveDraft();
-		this.inputBox = new EditBox(this.font, panelX + 6, inputY, panelW - 12, 18, Component.literal("Prompt"));
-		this.inputBox.setMaxLength(1_000);
-		this.inputBox.setHint(Component.literal("Ask Anvil (or type a follow-up while running)..."));
-		addRenderableWidget(this.inputBox);
+		this.prompt = new PromptBox(this.font, panelX + 6, plan.inputY(), panelW - 12, plan.inputHeight(),
+				Component.literal("Ask Anvil (Shift+Enter for a new line)"));
+		addRenderableWidget(this.prompt.widget());
 		this.shownTabId = NO_TAB;
 		syncActiveTab();
-		setInitialFocus(this.inputBox);
+		setInitialFocus(this.prompt.widget());
 
 		int x = panelX + 6;
+		int btnY = plan.buttonsY();
+		int[] widths = ComposerLayout.fitWidths(panelW - 12, BUTTON_GAP, 54, 48, 60, 48, 48, 58);
 		this.sendButton = addRenderableWidget(Button.builder(Component.literal("Send"), b -> submitInput())
-				.bounds(x, btnY, 54, 18).build());
-		x += 58;
+				.bounds(x, btnY, widths[0], 18).build());
+		x += widths[0] + BUTTON_GAP;
 		this.stopButton = addRenderableWidget(Button.builder(Component.literal("Stop"), b -> runtime.stop())
-				.bounds(x, btnY, 48, 18).build());
-		x += 52;
+				.bounds(x, btnY, widths[1], 18).build());
+		x += widths[1] + BUTTON_GAP;
 		this.resumeButton = addRenderableWidget(Button.builder(Component.literal("Resume"), b -> runtime.resume())
-				.bounds(x, btnY, 60, 18).build());
-		x += 64;
+				.bounds(x, btnY, widths[2], 18).build());
+		x += widths[2] + BUTTON_GAP;
 		addRenderableWidget(Button.builder(Component.literal("Undo"), b -> triggerUndo())
-				.bounds(x, btnY, 48, 18).build());
-		x += 52;
+				.bounds(x, btnY, widths[3], 18).build());
+		x += widths[3] + BUTTON_GAP;
 		addRenderableWidget(Button.builder(Component.literal("Clear"), b -> {
 			TranscriptImageCache.clear();
 			runtime.clearHistory();
 			followTail();
-		}).bounds(x, btnY, 48, 18).build());
-		x += 52;
+		}).bounds(x, btnY, widths[4], 18).build());
+		x += widths[4] + BUTTON_GAP;
 		addRenderableWidget(Button.builder(Component.literal("Settings"),
 				b -> Minecraft.getInstance().gui.setScreen(new AnvilSettingsScreen(runtime, this)))
-				.bounds(x, btnY, 58, 18).build());
+				.bounds(x, btnY, widths[5], 18).build());
 
-		int bannerButtonY = bannerTop() + 4;
+		int bannerButtonY = plan.bannerTop() + 4;
 		this.allowButton = addRenderableWidget(Button.builder(Component.literal("Allow"),
 				b -> resolveShownApproval(true))
 				.bounds(panelX + panelW - 176, bannerButtonY, 52, 18).build());
@@ -193,10 +188,17 @@ public final class AnvilScreen extends Screen {
 		this.denyButton.setVisible(hasApproval);
 		this.denyButton.active = hasApproval;
 
+		List<FormattedCharSequence> approvalLines = hasApproval ? approvalLines(approval, panelW) : List.of();
+		ComposerLayout.Plan plan = ComposerLayout.plan(
+				this.height, TRANSCRIPT_TOP, this.prompt.lineCount(), hasApproval ? approvalLines.size() : -1);
+		this.prompt.setBounds(plan.inputY(), plan.inputHeight());
+		this.allowButton.setY(plan.bannerTop() + 4);
+		this.alwaysAllowButton.setY(plan.bannerTop() + 4);
+		this.denyButton.setY(plan.bannerTop() + 4);
 		int transcriptTop = TRANSCRIPT_TOP;
-		int transcriptBottom = this.height - FOOTER_HEIGHT;
+		int transcriptBottom = plan.transcriptBottom();
 		if (hasApproval) {
-			transcriptBottom = drawApprovalBanner(graphics, approval, panelX, panelW) - 2;
+			drawApprovalBanner(graphics, approval, approvalLines, plan, panelX, panelW);
 		}
 		int contentLeft = panelX + 8;
 		int transcriptWidth = panelW - 16;
@@ -388,7 +390,7 @@ public final class AnvilScreen extends Screen {
 			}
 		}
 		syncActiveTab();
-		setFocused(this.inputBox);
+		setFocused(this.prompt.widget());
 		return true;
 	}
 
@@ -400,7 +402,7 @@ public final class AnvilScreen extends Screen {
 		}
 		saveDraft();
 		shownTabId = activeId;
-		this.inputBox.setValue(tabViews.computeIfAbsent(activeId, id -> new TabView()).draft);
+		this.prompt.setValue(tabViews.computeIfAbsent(activeId, id -> new TabView()).draft);
 		toggledEntryId = NO_ENTRY;
 		toolHitBoxes.clear();
 		shownApproval = null;
@@ -411,8 +413,8 @@ public final class AnvilScreen extends Screen {
 
 	private void saveDraft() {
 		TabView view = tabViews.get(shownTabId);
-		if (view != null && this.inputBox != null) {
-			view.draft = this.inputBox.getValue();
+		if (view != null && this.prompt != null) {
+			view.draft = this.prompt.value();
 		}
 	}
 
@@ -430,45 +432,48 @@ public final class AnvilScreen extends Screen {
 		}
 	}
 
-	/** Just above the input, where the player is already looking, like an inline "Run this?" prompt. */
-	private int bannerTop() {
-		return this.height - FOOTER_HEIGHT - BANNER_HEIGHT;
+	private List<FormattedCharSequence> approvalLines(TranscriptStore.PendingApproval approval, int panelW) {
+		List<FormattedCharSequence> lines = new ArrayList<>();
+		for (String detail : approval.details()) {
+			lines.addAll(this.font.split(Component.literal(detail), Math.max(40, panelW - 24)));
+		}
+		return lines;
 	}
 
-	/** Lists what will run above the question and buttons. Returns the top edge of the whole prompt. */
-	private int drawApprovalBanner(
-			GuiGraphicsExtractor graphics, TranscriptStore.PendingApproval approval, int panelX, int panelW) {
-		int questionTop = bannerTop();
+	/** Lists what will run above the question and buttons, just above where the player is typing. */
+	private void drawApprovalBanner(
+			GuiGraphicsExtractor graphics,
+			TranscriptStore.PendingApproval approval,
+			List<FormattedCharSequence> lines,
+			ComposerLayout.Plan plan,
+			int panelX,
+			int panelW
+	) {
+		int questionTop = plan.bannerTop();
+		int questionBottom = questionTop + ComposerLayout.BANNER_HEIGHT;
 		int left = panelX + 4;
 		int right = panelX + panelW - 4;
 
-		List<FormattedCharSequence> lines = new ArrayList<>();
-		for (String detail : approval.details()) {
-			lines.addAll(this.font.split(Component.literal(detail), Math.max(40, right - left - 16)));
-		}
-		int room = (questionTop - TRANSCRIPT_TOP - MIN_TRANSCRIPT_HEIGHT) / TranscriptLayout.LINE_HEIGHT;
-		int limit = Math.max(1, Math.min(MAX_APPROVAL_LINES, room));
-		if (lines.size() > limit) {
-			int hidden = lines.size() - limit + 1;
-			lines = new ArrayList<>(lines.subList(0, limit - 1));
+		if (lines.size() > plan.approvalLines()) {
+			int hidden = lines.size() - plan.approvalLines() + 1;
+			lines = new ArrayList<>(lines.subList(0, Math.max(0, plan.approvalLines() - 1)));
 			lines.add(Component.literal("+" + hidden + " more lines. Click the tool row above to see everything.")
 					.getVisualOrderText());
 		}
 
-		int top = questionTop - (lines.isEmpty() ? 0 : lines.size() * TranscriptLayout.LINE_HEIGHT + 4);
-		graphics.fill(left, top, right, questionTop + BANNER_HEIGHT, COLOR_BANNER);
+		int top = plan.approvalTop();
+		graphics.fill(left, top, right, questionBottom, COLOR_BANNER);
 		graphics.fill(left, top, right, top + 1, COLOR_BANNER_EDGE);
-		graphics.fill(left, top, left + 2, questionTop + BANNER_HEIGHT, COLOR_BANNER_EDGE);
+		graphics.fill(left, top, left + 2, questionBottom, COLOR_BANNER_EDGE);
 		int y = top + 5;
 		for (FormattedCharSequence line : lines) {
 			graphics.text(this.font, line, left + 8, y, COLOR_TOOL_DETAIL, false);
 			y += TranscriptLayout.LINE_HEIGHT;
 		}
 
-		String prompt = "Allow " + approval.toolName() + "?";
-		int maxPromptW = Math.max(40, panelW - 192);
-		graphics.text(this.font, clip(this.font, prompt, maxPromptW), left + 8, questionTop + 9, COLOR_RETRY, false);
-		return top;
+		String question = "Allow " + approval.toolName() + "?";
+		int maxQuestionW = Math.max(40, panelW - 192);
+		graphics.text(this.font, clip(this.font, question, maxQuestionW), left + 8, questionTop + 9, COLOR_RETRY, false);
 	}
 
 	private static String clip(Font font, String text, int maxWidth) {
@@ -522,7 +527,12 @@ public final class AnvilScreen extends Screen {
 				}
 			}
 		}
-		return super.mouseClicked(event, doubleClick);
+		boolean handled = super.mouseClicked(event, doubleClick);
+		// A clicked button must not keep the keyboard, or the next thing typed goes nowhere.
+		if (handled && getFocused() instanceof Button) {
+			setFocused(this.prompt.widget());
+		}
+		return handled;
 	}
 
 	@Override
@@ -559,10 +569,15 @@ public final class AnvilScreen extends Screen {
 
 	@Override
 	public boolean keyPressed(KeyEvent event) {
+		// Before the widget sees it, which would insert a new line.
+		if (getFocused() == this.prompt.widget() && PromptBox.isSend(event)) {
+			submitInput();
+			return true;
+		}
 		if (super.keyPressed(event)) {
 			return true;
 		}
-		if (event.isConfirmation()) {
+		if (PromptBox.isSend(event)) {
 			submitInput();
 			return true;
 		}
@@ -571,6 +586,9 @@ public final class AnvilScreen extends Screen {
 
 	@Override
 	public boolean mouseScrolled(double mouseX, double mouseY, double scrollX, double scrollY) {
+		if (this.prompt.widget().isMouseOver(mouseX, mouseY)) {
+			return this.prompt.widget().mouseScrolled(mouseX, mouseY, scrollX, scrollY);
+		}
 		toggledEntryId = NO_ENTRY;
 		TabView view = tabViews.get(shownTabId);
 		view.scrollOffsetPx += (int) Math.round(scrollY * TranscriptLayout.LINE_HEIGHT * 2.0);
@@ -581,11 +599,11 @@ public final class AnvilScreen extends Screen {
 	}
 
 	private void submitInput() {
-		String value = this.inputBox.getValue().trim();
+		String value = this.prompt.value().strip();
 		if (value.isEmpty()) {
 			return;
 		}
-		this.inputBox.setValue("");
+		this.prompt.setValue("");
 		if (runtime.isRunning()) {
 			runtime.steer(value);
 		} else {
