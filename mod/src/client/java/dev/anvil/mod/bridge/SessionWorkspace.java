@@ -22,6 +22,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import java.util.function.IntFunction;
+import java.util.function.Supplier;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -46,6 +47,8 @@ public final class SessionWorkspace implements AutoCloseable {
 
 	private final Path snapshotPath;
 	private final Object snapshotLock = new Object();
+	/** Held while undo or redo runs, so a run started meanwhile waits and then hears about it. */
+	private final Object revertLock = new Object();
 	private final SessionTabs<SessionTab> tabs = new SessionTabs<>(id -> new SessionTab());
 	private final AtomicInteger threadCount = new AtomicInteger();
 	private final ExecutorService executor = Executors.newCachedThreadPool(r -> {
@@ -144,7 +147,11 @@ public final class SessionWorkspace implements AutoCloseable {
 		}
 		tabs.titleFromPrompt(target.id(), prompt);
 		tab.transcript().add(TranscriptStore.EntryKind.USER, prompt);
-		submit(tab, () -> session.send(prompt));
+		tab.request = new UndoHistory.Request(target.id());
+		submit(tab, () -> {
+			String note = takeWorldNote(tab);
+			session.send(note.isEmpty() ? prompt : note + "\n\n" + prompt);
+		});
 	}
 
 	public void resume() {
@@ -154,7 +161,15 @@ public final class SessionWorkspace implements AutoCloseable {
 			tab.transcript().add(TranscriptStore.EntryKind.SYSTEM, "Nothing to resume.");
 			return;
 		}
-		submit(tab, session::resume);
+		submit(tab, () -> {
+			String note = takeWorldNote(tab);
+			if (note.isEmpty()) {
+				session.resume();
+			} else {
+				// Carrying on without saying so would build on blocks that are no longer there.
+				session.send(note + "\n\nContinue where you left off.");
+			}
+		});
 	}
 
 	/** Queues a follow-up on the active tab's run, or starts a run if it is idle. */
@@ -167,6 +182,38 @@ public final class SessionWorkspace implements AutoCloseable {
 		tab.transcript().add(TranscriptStore.EntryKind.USER, message);
 		tab.session.steer(message);
 		tab.transcript().add(TranscriptStore.EntryKind.SYSTEM, "Queued follow-up message.");
+	}
+
+	/**
+	 * Runs an undo or redo. Refused while any tab runs, because they all edit the same world.
+	 * Call off the game thread: it blocks until the world is restored.
+	 */
+	public UndoHistory.Outcome revert(Supplier<UndoHistory.Outcome> action) {
+		synchronized (revertLock) {
+			if (isAnyRunning()) {
+				return UndoHistory.Outcome.refused(
+						"Stop every running tab before using Undo or Redo: all tabs share one world.");
+			}
+			UndoHistory.Outcome outcome = action.get();
+			if (outcome.modelNote() != null) {
+				for (SessionTabs.Tab<SessionTab> tab : tabs.list()) {
+					SessionTab content = tab.content();
+					AgentSession session = content.session;
+					if (session != null && !session.history().isEmpty()) {
+						content.worldNote += "[Anvil note: " + outcome.modelNote() + "]";
+					}
+				}
+			}
+			return outcome;
+		}
+	}
+
+	private String takeWorldNote(SessionTab tab) {
+		synchronized (revertLock) {
+			String note = tab.worldNote;
+			tab.worldNote = "";
+			return note;
+		}
 	}
 
 	public void stop() {
@@ -190,6 +237,7 @@ public final class SessionWorkspace implements AutoCloseable {
 		}
 		synchronized (snapshotLock) {
 			session.clear();
+			tab.worldNote = "";
 			tab.transcript().clear();
 			tabs.resetTitle(target.id());
 			if (snapshotOwner == target.id() || snapshotOwner == NO_TAB) {
@@ -256,7 +304,7 @@ public final class SessionWorkspace implements AutoCloseable {
 		executor.submit(() -> {
 			try {
 				if (!tab.closed) {
-					run.run();
+					UndoHistory.runAs(tab.request, run);
 				}
 			} catch (RuntimeException e) {
 				LOG.log(Level.SEVERE, "Unexpected error in Anvil agent session", e);

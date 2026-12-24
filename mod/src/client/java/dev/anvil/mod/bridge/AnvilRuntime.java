@@ -10,6 +10,7 @@ import dev.anvil.core.provider.LlmProvider;
 import dev.anvil.core.provider.ProviderConfig;
 import dev.anvil.core.provider.ProviderFactory;
 import dev.anvil.core.session.SessionLog;
+import dev.anvil.core.tool.ToolContext;
 import dev.anvil.core.tool.ToolRegistry;
 import dev.anvil.core.tool.ToolResult;
 import dev.anvil.mod.config.AnvilConfig;
@@ -152,6 +153,16 @@ public final class AnvilRuntime implements AutoCloseable {
 			transcript().add(TranscriptStore.EntryKind.ERROR, "Allowed in memory, failed to save anvil.json: " + e.getMessage());
 		}
 		pending.resolve(true);
+	}
+
+	/** Blocks until done, so call it off the game thread. */
+	public UndoHistory.Outcome undo() {
+		return workspace.revert(() -> UndoHistory.shared().undo(ToolContext.noop()));
+	}
+
+	/** Blocks until done, so call it off the game thread. */
+	public UndoHistory.Outcome redo() {
+		return workspace.revert(() -> UndoHistory.shared().redo(ToolContext.noop()));
 	}
 
 	public void onDisconnect() {

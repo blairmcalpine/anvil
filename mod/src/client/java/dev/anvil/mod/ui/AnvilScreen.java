@@ -22,6 +22,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Supplier;
 
 /**
  * Dedicated in-game chat and control screen for Anvil.
@@ -128,9 +129,12 @@ public final class AnvilScreen extends Screen {
 		this.resumeButton = addRenderableWidget(Button.builder(Component.literal("Resume"), b -> runtime.resume())
 				.bounds(x, btnY, 60, 18).build());
 		x += 64;
-		addRenderableWidget(Button.builder(Component.literal("Undo"), b -> triggerUndo())
-				.bounds(x, btnY, 48, 18).build());
-		x += 52;
+		addRenderableWidget(Button.builder(Component.literal("Undo"), b -> revertWorld(runtime::undo))
+				.bounds(x, btnY, 38, 18).build());
+		x += 42;
+		addRenderableWidget(Button.builder(Component.literal("Redo"), b -> revertWorld(runtime::redo))
+				.bounds(x, btnY, 38, 18).build());
+		x += 42;
 		addRenderableWidget(Button.builder(Component.literal("Clear"), b -> {
 			TranscriptImageCache.clear();
 			runtime.clearHistory();
@@ -603,10 +607,10 @@ public final class AnvilScreen extends Screen {
 		toggledEntryId = NO_ENTRY;
 	}
 
-	private void triggerUndo() {
+	private void revertWorld(Supplier<UndoHistory.Outcome> action) {
 		TranscriptStore store = runtime.activeTab().content().transcript();
 		Thread t = new Thread(() -> {
-			UndoHistory.Outcome outcome = UndoHistory.shared().undo(dev.anvil.core.tool.ToolContext.noop());
+			UndoHistory.Outcome outcome = action.get();
 			store.add(TranscriptStore.EntryKind.SYSTEM, outcome.message());
 		}, "anvil-undo");
 		t.setDaemon(true);
