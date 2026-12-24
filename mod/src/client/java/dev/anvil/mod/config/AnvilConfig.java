@@ -154,13 +154,6 @@ public record AnvilConfig(
 		);
 	}
 
-	/** Switches provider type, base URL, and model. The API key and all other settings are kept. */
-	public AnvilConfig withPreset(dev.anvil.core.provider.ProviderPreset preset) {
-		return new AnvilConfig(preset.providerType(), preset.baseUrl(), apiKey, preset.defaultModel(), maxSteps,
-				contextTokenBudget, maxRetries, maxRetainedImages, llmCompaction, permissions, rules, effort, apiKeys,
-				recentModels);
-	}
-
 	/** What the Model screen owns; every other setting is kept. */
 	public AnvilConfig withModel(
 			String provider,

@@ -118,6 +118,8 @@ public final class AnvilScreen extends Screen {
 		this.shownTabId = NO_TAB;
 		syncActiveTab();
 		setInitialFocus(this.inputBox);
+		addRenderableWidget(ModelScreen.headerButton(this.font, panelX + 16 + this.font.width("Anvil"), PADDING + 3,
+				panelW / 2, runtime, this));
 
 		int x = panelX + 6;
 		this.sendButton = addRenderableWidget(Button.builder(Component.literal("Send"), b -> submitInput())
