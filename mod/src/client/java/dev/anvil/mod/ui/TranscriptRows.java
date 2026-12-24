@@ -122,7 +122,7 @@ final class TranscriptRows {
 				// A streamed reply can open with blank lines, which would stack on top of the entry gap.
 				String body = MarkdownFormatter.toMinecraft(entry.text().stripLeading());
 				int textWidth = Math.max(40, width - CopyChip.GUTTER);
-				for (FormattedCharSequence line : font.split(Component.literal(body), textWidth)) {
+				for (FormattedCharSequence line : font.split(LegacyText.styled(body), textWidth)) {
 					rows.add(new TextRow(entry.id(), RowAction.NONE, line, COLOR_ASSISTANT, 0));
 				}
 				appendImageRows(rows, entry, width);
