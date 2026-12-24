@@ -9,7 +9,7 @@ Anvil is intentionally small and explicit. It borrows core harness patterns from
    - `AgentLoop.run()` does one readable loop: compact if over budget -> call provider -> append message -> if tool calls exist, check permissions, execute, truncate, append results, repeat.
    - History mutations are guarded by a dedicated lock; events are always emitted outside the lock to prevent re-entrant deadlocks.
 2. **Canonical internal message & event model (`pi` / `opencode` style)**
-   - `ContentBlock` (`Text`, `ToolCall`, `ToolResult`) and `AgentEvent` (`TurnStart`, `AssistantText`, `ToolCallStart`, `ToolProgress`, `ToolCallEnd`, `PermissionChecked`, `CompactionPerformed`, `RetryScheduled`, `TurnEnd`, `Error`).
+   - `ContentBlock` (`Text`, `ToolCall`, `ToolResult`) and `AgentEvent` (`TurnStart`, `AssistantText`, `ToolCallStart`, `ToolProgress`, `ToolCallEnd`, `PermissionChecked`, `CompactionPerformed`, `RetryScheduled`, `SteerDelivered`, `TurnEnd`, `Error`).
    - `Error` carries a plain-language `message` for the transcript and a technical `detail` (status, redacted body) the player can expand. `ErrorClassifier` builds the message from the provider's own error text.
    - Provider adapters (`OpenAiCompatibleProvider`, `AnthropicProvider`, `GeminiProvider`) translate at the boundary so vendor JSON never leaks into the rest of the codebase.
    - Adjacent `user` / `tool` messages are merged for Anthropic and Gemini so parallel tool calls stay protocol-compliant.
@@ -36,6 +36,16 @@ Anvil collaborates alongside the player rather than hijacking the player's camer
 - **Direct perception:** `render_region` / `render_camera` (off-screen renders of loaded regions via multimodal `ContentBlock.Image`, independent of the player's view), `read_region` (lossless palette-encoded 3D volume read), and structured state tools (`get_player_state`, `get_target_info`, `get_block_at`, `scan_nearby_blocks`, `scan_nearby_entities`, `get_inventory`).
 - **Feedback loop:** `get_recent_chat` captures incoming chat and server command results so the agent can verify outcomes and self-correct.
 - **Bulk world editing & commands:** `write_region` (run-length encoded to `/fill` and `/setblock`), `fill_box`, `clone_region`, and `run_commands`—all gated by `PermissionKind.COMMAND`.
+
+## The screen
+
+`AnvilScreen` draws and routes input. Layout and text rules live in classes that are tested without starting the game.
+
+- **Prompt box:** the vanilla `MultiLineEditBox`, so wrapping, selection, paste and IME input are not reimplemented. Enter sends and Shift+Enter adds a line. `anvil.classtweaker` widens its private text field, which is the only way to read the cursor line for history recall. `ComposerLayout` shares the space under the transcript between the approval prompt, queued messages, the box and the buttons, so small windows keep some transcript.
+- **Per-tab UI state (`TabUiState`):** draft, input history (as in pi's editor), scroll position and queued messages live on the tab, because the screen is recreated on every open.
+- **Queued follow-ups (`MessageQueue`):** a follow-up stays above the box until `SteerDelivered` says the model has it, then joins the transcript. Until then it can be edited (`AgentSession.unsteer`) or removed. Messages a run never took, after Stop or an error, go back into the box.
+- **Notifications (`Notice`):** finishing, failing and waiting for approval raise a toast and chime unless the player is looking at that tab. Stopped runs do not. An approval waits until it is answered or the run is stopped.
+- **Transcript:** `TranscriptRows` turns entries into rows, cached per block until its content, width or expansion changes. Runs of finished read-only calls fold into one row (`TranscriptGrouping`, after opencode's activity summaries); running and failed calls never do. `ToolSummary` says what a call did in a few words and `ReadableJson` replaces raw JSON when a row is open. `LegacyText` resolves Markdown styles before wrapping so they end where they should.
 
 ## Thread safety & lifecycle
 
