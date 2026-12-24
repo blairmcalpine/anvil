@@ -70,4 +70,11 @@ class WebFetchToolTest {
 		assertTrue(text.contains("Next"));
 		assertEquals("Hello world\n\nNext", text);
 	}
+
+	@Test
+	void longPagesSayWhereToContinue() {
+		assertEquals("abc", WebFetchTool.page("abc", 0, 10));
+		assertTrue(WebFetchTool.page("abcdefgh", 0, 3).contains("offset=3"));
+		assertTrue(WebFetchTool.page("abcdefgh", 6, 3).startsWith("gh"));
+	}
 }

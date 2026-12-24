@@ -100,6 +100,11 @@ public final class WebFetchTool implements Tool {
 		);
 		properties.add("max_chars", maxCharsProp);
 
+		JsonObject offsetProp = new JsonObject();
+		offsetProp.addProperty("type", "integer");
+		offsetProp.addProperty("description", "Character position to start from, to read further into a long page.");
+		properties.add("offset", offsetProp);
+
 		JsonObject schema = new JsonObject();
 		schema.addProperty("type", "object");
 		schema.add("properties", properties);
@@ -107,6 +112,12 @@ public final class WebFetchTool implements Tool {
 		required.add("url");
 		schema.add("required", required);
 		return schema;
+	}
+
+	/** The tool already cuts to {@code max_chars}, so the loop only has to leave room for that plus the header. */
+	@Override
+	public OutputLimit outputLimit() {
+		return new OutputLimit(MAX_CHARS_LIMIT + 1_000, OutputLimit.Keep.HEAD, "Use offset to read further.");
 	}
 
 	@Override
@@ -199,9 +210,9 @@ public final class WebFetchTool implements Tool {
 					out.append("Note: response body capped at ").append(MAX_BODY_BYTES).append(" bytes.\n");
 				}
 				if (!text.isEmpty()) {
-					out.append('\n').append(text);
+					out.append('\n').append(page(text, parseOffset(arguments), maxChars));
 				}
-				return ToolResult.ok(out.toString()).truncateTo(maxChars);
+				return ToolResult.ok(out.toString());
 			}
 			return ToolResult.error("Too many redirects (max " + MAX_REDIRECTS + ").");
 		} catch (InterruptedException e) {
@@ -211,6 +222,31 @@ public final class WebFetchTool implements Tool {
 			return ToolResult.error("Blocked URL: " + e.getMessage());
 		} catch (IOException e) {
 			return ToolResult.error("Fetch failed: " + e.getMessage());
+		}
+	}
+
+	/** At most {@code maxChars} of {@code text} from {@code offset}, saying where to continue. */
+	static String page(String text, int offset, int maxChars) {
+		int start = Math.min(offset, text.length());
+		int end = (int) Math.min(text.length(), (long) start + maxChars);
+		String slice = text.substring(start, end);
+		if (start == 0 && end == text.length()) {
+			return slice;
+		}
+		String next = end < text.length()
+				? " Call web_fetch again with offset=" + end + " for the rest."
+				: " That is the end of the page.";
+		return slice + "\n\n[Showing characters " + start + "-" + end + " of " + text.length() + "." + next + "]";
+	}
+
+	private static int parseOffset(JsonObject arguments) {
+		if (!arguments.has("offset") || !arguments.get("offset").isJsonPrimitive()) {
+			return 0;
+		}
+		try {
+			return Math.max(0, arguments.get("offset").getAsInt());
+		} catch (NumberFormatException e) {
+			return 0;
 		}
 	}
 

@@ -5,6 +5,7 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 
 import dev.anvil.core.permission.PermissionKind;
+import dev.anvil.core.tool.OutputLimit;
 import dev.anvil.core.tool.Tool;
 import dev.anvil.core.tool.ToolContext;
 import dev.anvil.core.tool.ToolRegistry;
@@ -73,6 +74,12 @@ final class WorldEditTools {
 			@Override
 			public String name() {
 				return "get_recent_chat";
+			}
+
+			/** The newest messages are last, and they are the ones that answer "did that command work?". */
+			@Override
+			public OutputLimit outputLimit() {
+				return new OutputLimit(0, OutputLimit.Keep.TAIL, "Use filter or a smaller limit to see older messages.");
 			}
 
 			@Override
