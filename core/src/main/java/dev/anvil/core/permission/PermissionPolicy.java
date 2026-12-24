@@ -22,12 +22,26 @@ public final class PermissionPolicy {
 	public interface ApprovalHandler {
 		boolean approve(PermissionKind kind, String toolName, JsonObject arguments);
 
-		/** @param always the rules that answering "Always" would add, empty if it must not be offered */
-		default boolean approve(
+		/**
+		 * The full answer, for handlers that offer "Always" or let the player say why not.
+		 *
+		 * @param always the rules that answering "Always" would add, empty if it must not be offered
+		 */
+		default Reply reply(
 				PermissionKind kind, String toolName, JsonObject arguments, List<PermissionRule> always) {
-			return approve(kind, toolName, arguments);
+			return new Reply(approve(kind, toolName, arguments), "");
 		}
 	}
+
+	/** @param reason what the player said when declining, or {@code ""} */
+	public record Reply(boolean allowed, String reason) {
+		public Reply {
+			reason = reason == null ? "" : reason.strip();
+		}
+	}
+
+	/** @param message the tool result to give the model when not allowed */
+	public record Verdict(boolean allowed, String message) {}
 
 	/** @param always the ALLOW rules that would stop this call from asking again */
 	public record Evaluation(PermissionDecision decision, List<PermissionRule> always) {}
@@ -137,15 +151,26 @@ public final class PermissionPolicy {
 	}
 
 	public boolean isPermitted(PermissionKind kind, String toolName, JsonObject arguments) {
+		return check(kind, toolName, arguments).allowed();
+	}
+
+	/** Decides a call, prompting the player if the rules say to ask. */
+	public Verdict check(PermissionKind kind, String toolName, JsonObject arguments) {
 		Objects.requireNonNull(kind, "kind must not be null");
 		Objects.requireNonNull(toolName, "toolName must not be null");
 		JsonObject safeArgs = arguments == null ? new JsonObject() : arguments.deepCopy();
 		Evaluation evaluation = evaluate(kind, toolName, safeArgs);
-		return switch (evaluation.decision()) {
-			case ALLOW -> true;
-			case DENY -> false;
-			case ASK -> approvalHandler.approve(kind, toolName, safeArgs, evaluation.always());
+		Reply reply = switch (evaluation.decision()) {
+			case ALLOW -> new Reply(true, "");
+			case DENY -> new Reply(false, "");
+			case ASK -> approvalHandler.reply(kind, toolName, safeArgs, evaluation.always());
 		};
+		if (reply.allowed()) {
+			return new Verdict(true, "");
+		}
+		return new Verdict(false, reply.reason().isEmpty()
+				? "Permission denied for tool '" + toolName + "' (category: " + kind + ")."
+				: "The player declined this " + toolName + " call and said: " + reply.reason());
 	}
 
 	/** Collects the command types in a batch. Returns whether that is everything it can run. */

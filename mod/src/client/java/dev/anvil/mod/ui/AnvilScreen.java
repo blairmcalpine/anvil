@@ -157,7 +157,7 @@ public final class AnvilScreen extends Screen {
 				})
 				.bounds(panelX + panelW - 120, bannerButtonY, 56, 18).build());
 		this.denyButton = addRenderableWidget(Button.builder(Component.literal("Skip"),
-				b -> resolveShownApproval(false))
+				b -> skipShownApproval())
 				.bounds(panelX + panelW - 60, bannerButtonY, 54, 18).build());
 		this.allowButton.setVisible(false);
 		this.allowButton.active = false;
@@ -436,6 +436,14 @@ public final class AnvilScreen extends Screen {
 	private void resolveShownApproval(boolean allowed) {
 		if (shownApproval != null) {
 			shownApproval.resolve(allowed);
+		}
+	}
+
+	/** Anything already typed goes to the model as the reason for skipping. */
+	private void skipShownApproval() {
+		if (shownApproval != null) {
+			shownApproval.deny(this.inputBox.getValue());
+			this.inputBox.setValue("");
 		}
 	}
 

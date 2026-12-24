@@ -20,10 +20,10 @@ class PermissionPolicyTest {
 		}
 
 		@Override
-		public boolean approve(
+		public PermissionPolicy.Reply reply(
 				PermissionKind kind, String toolName, JsonObject arguments, List<PermissionRule> always) {
 			prompts.add(always);
-			return false;
+			return new PermissionPolicy.Reply(false, "");
 		}
 	});
 

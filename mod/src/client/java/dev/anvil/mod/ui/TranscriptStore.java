@@ -125,10 +125,15 @@ public final class TranscriptStore {
 			PermissionKind kind,
 			List<String> details,
 			List<PermissionRule> always,
-			CompletableFuture<Boolean> decision
+			CompletableFuture<PermissionPolicy.Reply> decision
 	) {
 		public void resolve(boolean allowed) {
-			decision.complete(allowed);
+			decision.complete(new PermissionPolicy.Reply(allowed, ""));
+		}
+
+		/** Declines and passes what the player said on to the model. */
+		public void deny(String reason) {
+			decision.complete(new PermissionPolicy.Reply(false, reason));
 		}
 	}
 
@@ -469,7 +474,7 @@ public final class TranscriptStore {
 	 *     {@link #cancelPendingApproval}, so one that ran before the request was published is seen here.
 	 */
 	public boolean awaitApproval(PermissionKind kind, String toolName, JsonObject args, BooleanSupplier cancelled) {
-		return awaitApproval(kind, toolName, args, List.of(), cancelled);
+		return awaitReply(kind, toolName, args, List.of(), cancelled).allowed();
 	}
 
 	/** Prompts through {@link #awaitApproval}, for a tab's permission policy. */
@@ -481,14 +486,14 @@ public final class TranscriptStore {
 			}
 
 			@Override
-			public boolean approve(
+			public PermissionPolicy.Reply reply(
 					PermissionKind kind, String toolName, JsonObject args, List<PermissionRule> always) {
-				return awaitApproval(kind, toolName, args, always, cancelled);
+				return awaitReply(kind, toolName, args, always, cancelled);
 			}
 		};
 	}
 
-	private boolean awaitApproval(
+	private PermissionPolicy.Reply awaitReply(
 			PermissionKind kind,
 			String toolName,
 			JsonObject args,
@@ -511,15 +516,15 @@ public final class TranscriptStore {
 			// Check only after publishing: checking first would let a stop slip in between and orphan the request.
 			if (cancelled.getAsBoolean()) {
 				req.resolve(false);
-				return false;
+				return new PermissionPolicy.Reply(false, "");
 			}
 			return req.decision().get(APPROVAL_TIMEOUT_SECONDS, TimeUnit.SECONDS);
 		} catch (InterruptedException e) {
 			Thread.currentThread().interrupt();
-			return false;
+			return new PermissionPolicy.Reply(false, "");
 		} catch (TimeoutException | ExecutionException e) {
 			add(EntryKind.SYSTEM, "No answer for " + APPROVAL_TIMEOUT_SECONDS + "s, so " + toolName + " was skipped.");
-			return false;
+			return new PermissionPolicy.Reply(false, "");
 		} finally {
 			this.pendingApproval.compareAndSet(req, null);
 			if (activity.kind() == ActivityKind.WAITING_APPROVAL) {

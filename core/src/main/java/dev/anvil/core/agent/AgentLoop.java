@@ -405,12 +405,12 @@ public final class AgentLoop {
 					result = ToolResult.error("Unknown tool: " + call.name());
 				} else {
 					Tool tool = maybeTool.get();
-					boolean allowed = permissions.isPermitted(tool.permissionKind(), tool.name(), call.arguments());
-					emit(new AgentEvent.PermissionChecked(tool.name(), tool.permissionKind(), allowed));
+					PermissionPolicy.Verdict verdict =
+							permissions.check(tool.permissionKind(), tool.name(), call.arguments());
+					emit(new AgentEvent.PermissionChecked(tool.name(), tool.permissionKind(), verdict.allowed()));
 
-					if (!allowed) {
-						result = ToolResult.error("Permission denied for tool '" + tool.name()
-								+ "' (category: " + tool.permissionKind() + ").");
+					if (!verdict.allowed()) {
+						result = ToolResult.error(verdict.message());
 					} else {
 						ToolContext ctx = new ToolContext(
 								abort, msg -> emit(new AgentEvent.ToolProgress(call.id(), call.name(), msg)));
