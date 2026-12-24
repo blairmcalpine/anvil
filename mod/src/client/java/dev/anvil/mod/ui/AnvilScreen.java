@@ -102,6 +102,7 @@ public final class AnvilScreen extends Screen {
 		saveDraft();
 		this.prompt = new PromptBox(this.font, panelX + 6, plan.inputY(), panelW - 12, plan.inputHeight(),
 				Component.literal("Ask Anvil (Shift+Enter for a new line)"));
+		this.prompt.onChange(text -> ui().history().edited(text));
 		addRenderableWidget(this.prompt.widget());
 		this.shownTabId = NO_TAB;
 		syncActiveTab();
@@ -574,6 +575,9 @@ public final class AnvilScreen extends Screen {
 			submitInput();
 			return true;
 		}
+		if (getFocused() == this.prompt.widget() && this.prompt.recall(event, ui().history())) {
+			return true;
+		}
 		if (super.keyPressed(event)) {
 			return true;
 		}
@@ -603,6 +607,7 @@ public final class AnvilScreen extends Screen {
 		if (value.isEmpty()) {
 			return;
 		}
+		ui().history().add(value);
 		this.prompt.setValue("");
 		if (runtime.isRunning()) {
 			runtime.steer(value);
@@ -610,6 +615,10 @@ public final class AnvilScreen extends Screen {
 			runtime.ask(value);
 		}
 		followTail();
+	}
+
+	private TabUiState ui() {
+		return runtime.activeTab().content().ui();
 	}
 
 	private void followTail() {
