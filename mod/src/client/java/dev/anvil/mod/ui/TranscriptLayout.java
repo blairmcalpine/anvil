@@ -100,7 +100,7 @@ public final class TranscriptLayout {
 		if (!summary.isEmpty()) {
 			header.append("  ").append(summary);
 		}
-		if (call.status() != TranscriptStore.ToolStatus.RUNNING) {
+		if (call.status() != TranscriptStore.ToolStatus.RUNNING && call.durationMs() != TranscriptStore.UNTIMED) {
 			header.append(" · ").append(formatDuration(call.durationMs()));
 		}
 		if (!entry.images().isEmpty()) {
@@ -113,6 +113,9 @@ public final class TranscriptLayout {
 	public static String thoughtHeader(TranscriptStore.Entry entry, boolean expanded) {
 		String arrow = entry.detail().isEmpty() ? "" : expanded ? "▾ " : "▸ ";
 		long ms = entry.thoughtMs();
+		if (ms == TranscriptStore.UNTIMED) {
+			return arrow + "Thought";
+		}
 		return arrow + (ms < 1_000 ? "Thought briefly" : "Thought for " + formatThought(ms));
 	}
 
