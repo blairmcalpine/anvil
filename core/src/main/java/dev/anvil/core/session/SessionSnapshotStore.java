@@ -135,6 +135,16 @@ public final class SessionSnapshotStore {
 			case ContentBlock.Text t -> {
 				obj.addProperty("type", "text");
 				obj.addProperty("text", t.text());
+				if (!t.phase().isEmpty()) {
+					obj.addProperty("phase", t.phase());
+				}
+			}
+			case ContentBlock.Thinking t -> {
+				obj.addProperty("type", "thinking");
+				obj.addProperty("text", t.text());
+				obj.addProperty("signature", t.signature());
+				obj.addProperty("redactedData", t.redactedData());
+				obj.addProperty("binding", t.binding());
 			}
 			case ContentBlock.Image img -> {
 				// Strip binary image data so session files stay compact.
@@ -164,7 +174,16 @@ public final class SessionSnapshotStore {
 	private static ContentBlock decodeBlock(JsonObject obj) {
 		String type = obj.get("type").getAsString();
 		return switch (type) {
-			case "text" -> new ContentBlock.Text(obj.has("text") ? obj.get("text").getAsString() : "");
+			case "text" -> new ContentBlock.Text(
+					obj.has("text") ? obj.get("text").getAsString() : "",
+					obj.has("phase") ? obj.get("phase").getAsString() : ""
+			);
+			case "thinking" -> new ContentBlock.Thinking(
+					obj.has("text") ? obj.get("text").getAsString() : "",
+					obj.has("signature") ? obj.get("signature").getAsString() : "",
+					obj.has("redactedData") ? obj.get("redactedData").getAsString() : "",
+					obj.has("binding") ? obj.get("binding").getAsString() : ""
+			);
 			case "tool_call" -> new ContentBlock.ToolCall(
 					obj.get("id").getAsString(),
 					obj.get("name").getAsString(),

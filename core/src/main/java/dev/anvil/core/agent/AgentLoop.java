@@ -8,6 +8,7 @@ import dev.anvil.core.provider.LlmProvider;
 import dev.anvil.core.provider.LlmRequest;
 import dev.anvil.core.provider.LlmResponse;
 import dev.anvil.core.provider.ProviderException;
+import dev.anvil.core.provider.StreamListener;
 import dev.anvil.core.tool.Tool;
 import dev.anvil.core.tool.ToolContext;
 import dev.anvil.core.tool.ToolRegistry;
@@ -17,6 +18,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
 import java.util.List;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
@@ -150,9 +152,10 @@ public final class AgentLoop {
 			// as sending empty content/parts back fails with 400 on Anthropic and Gemini.
 			if (text.isEmpty() && toolCalls.isEmpty()) {
 				emit(new AgentEvent.Error(
-						"Model returned an empty response (finishReason=" + response.stopReason()
+						emptyResponseMessage(response.stopReason()),
+						"finishReason=" + response.stopReason()
 								+ ", in=" + response.usage().inputTokens()
-								+ ", out=" + response.usage().outputTokens() + ")."
+								+ ", out=" + response.usage().outputTokens()
 				));
 				return finish(steps, lastText, AgentEvent.StopReason.ERROR);
 			}
@@ -214,20 +217,17 @@ public final class AgentLoop {
 					config.maxOutputTokens()
 			);
 
+			StreamRelay relay = new StreamRelay();
 			try {
-				boolean[] streamedAny = {false};
-				LlmResponse response = provider.complete(request, abort, delta -> {
-					if (delta != null && !delta.isEmpty()) {
-						streamedAny[0] = true;
-						emit(new AgentEvent.TextDelta(delta));
-					}
-				});
+				LlmResponse response = provider.complete(request, abort, relay);
+				relay.endReasoning();
 				if (response == null) {
 					emit(new AgentEvent.Error("Provider returned null response."));
 					return ProviderCallResult.stopped(AgentEvent.StopReason.ERROR, overflowCompacted);
 				}
-				return ProviderCallResult.ok(response, overflowCompacted, streamedAny[0]);
+				return ProviderCallResult.ok(response, overflowCompacted, relay.streamedText);
 			} catch (Exception e) {
+				relay.endReasoning();
 				if (abort.get()) {
 					return ProviderCallResult.stopped(AgentEvent.StopReason.CANCELLED, overflowCompacted);
 				}
@@ -262,7 +262,7 @@ public final class AgentLoop {
 							classified.suggestedDelayMs(),
 							ThreadLocalRandom.current().nextDouble()
 					);
-					emit(new AgentEvent.RetryScheduled(attempt, policy.maxAttempts(), delayMs, classified.getMessage()));
+					emit(new AgentEvent.RetryScheduled(attempt, policy.maxAttempts(), delayMs, classified.userMessage()));
 					boolean waited = RetryPolicy.sleepInterruptibly(delayMs, abort);
 					if (!waited) {
 						return ProviderCallResult.stopped(AgentEvent.StopReason.CANCELLED, overflowCompacted);
@@ -270,7 +270,11 @@ public final class AgentLoop {
 					continue;
 				}
 
-				emit(new AgentEvent.Error(classified.getMessage()));
+				String message = classified.userMessage();
+				if (classified.isRetryable() && attempt > 0) {
+					message += " Gave up after " + attempt + (attempt == 1 ? " retry." : " retries.");
+				}
+				emit(new AgentEvent.Error(message, classified.getMessage()));
 				return ProviderCallResult.stopped(AgentEvent.StopReason.ERROR, overflowCompacted);
 			}
 		}
@@ -408,7 +412,8 @@ public final class AgentLoop {
 						result = ToolResult.error("Permission denied for tool '" + tool.name()
 								+ "' (category: " + tool.permissionKind() + ").");
 					} else {
-						ToolContext ctx = new ToolContext(abort, msg -> emit(new AgentEvent.AssistantText("[tool] " + msg)));
+						ToolContext ctx = new ToolContext(
+								abort, msg -> emit(new AgentEvent.ToolProgress(call.id(), call.name(), msg)));
 						result = tool.execute(call.arguments(), ctx);
 						if (result == null) {
 							result = ToolResult.ok("");
@@ -430,6 +435,18 @@ public final class AgentLoop {
 		emit(new AgentEvent.ToolCallEnd(call.id(), call.name(), result, elapsed));
 	}
 
+	private static String emptyResponseMessage(String stopReason) {
+		String reason = stopReason == null ? "" : stopReason.toLowerCase(Locale.ROOT);
+		if (reason.contains("max_tokens") || reason.contains("length")) {
+			return "The model ran out of output tokens before replying.";
+		}
+		if (reason.contains("safety") || reason.contains("filter") || reason.contains("refusal")
+				|| reason.contains("recitation") || reason.contains("blocked")) {
+			return "The provider's safety filter blocked the reply.";
+		}
+		return "The model returned an empty response.";
+	}
+
 	private RunResult finish(int steps, String finalText, AgentEvent.StopReason reason) {
 		emit(new AgentEvent.TurnEnd(steps, finalText, reason));
 		return new RunResult(steps, finalText, reason);
@@ -437,6 +454,52 @@ public final class AgentLoop {
 
 	private void emit(AgentEvent event) {
 		listener.accept(event);
+	}
+
+	/** Turns one streamed reply into events and measures how long the model reasoned. */
+	private final class StreamRelay implements StreamListener {
+		/** The first stretch counts from the request, since models often reason before sending anything. */
+		private long reasoningStartNs = System.nanoTime();
+		private long lastReasoningNs;
+		private boolean reasoning;
+		private boolean streamedText;
+
+		@Override
+		public void onText(String delta) {
+			if (delta != null && !delta.isEmpty()) {
+				endReasoning();
+				streamedText = true;
+				emit(new AgentEvent.TextDelta(delta));
+			}
+		}
+
+		@Override
+		public void onReasoning(String delta) {
+			lastReasoningNs = System.nanoTime();
+			if (!reasoning) {
+				reasoning = true;
+				if (reasoningStartNs == 0) {
+					reasoningStartNs = lastReasoningNs;
+				}
+			}
+			if (delta != null && !delta.isEmpty()) {
+				emit(new AgentEvent.ReasoningDelta(delta));
+			}
+		}
+
+		@Override
+		public void onToolCall() {
+			endReasoning();
+		}
+
+		private void endReasoning() {
+			if (reasoning) {
+				reasoning = false;
+				emit(new AgentEvent.ReasoningEnd((lastReasoningNs - reasoningStartNs) / 1_000_000L));
+			}
+			// Output has begun, so any later reasoning is timed from its own start.
+			reasoningStartNs = 0;
+		}
 	}
 
 	public record RunResult(int steps, String finalText, AgentEvent.StopReason reason) {}

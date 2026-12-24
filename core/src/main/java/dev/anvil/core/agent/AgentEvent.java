@@ -14,9 +14,12 @@ import java.util.Objects;
 public sealed interface AgentEvent permits
 		AgentEvent.TurnStart,
 		AgentEvent.TextDelta,
+		AgentEvent.ReasoningDelta,
+		AgentEvent.ReasoningEnd,
 		AgentEvent.AssistantText,
 		AgentEvent.ToolCallStart,
 		AgentEvent.ToolCallEnd,
+		AgentEvent.ToolProgress,
 		AgentEvent.PermissionChecked,
 		AgentEvent.CompactionStarted,
 		AgentEvent.CompactionPerformed,
@@ -43,6 +46,26 @@ public sealed interface AgentEvent permits
 		@Override
 		public String type() {
 			return "text_delta";
+		}
+	}
+
+	/** Streamed reasoning, or a summary of it when that is all the provider shares. */
+	record ReasoningDelta(String delta) implements AgentEvent {
+		public ReasoningDelta {
+			delta = delta == null ? "" : delta;
+		}
+
+		@Override
+		public String type() {
+			return "reasoning_delta";
+		}
+	}
+
+	/** The model stopped reasoning. Also sent when it reasoned without sharing any text. */
+	record ReasoningEnd(long durationMs) implements AgentEvent {
+		@Override
+		public String type() {
+			return "reasoning_end";
 		}
 	}
 
@@ -85,6 +108,20 @@ public sealed interface AgentEvent permits
 		@Override
 		public String type() {
 			return "tool_call_end";
+		}
+	}
+
+	/** A status line a running tool reported through {@link dev.anvil.core.tool.ToolContext#log}. */
+	record ToolProgress(String callId, String toolName, String message) implements AgentEvent {
+		public ToolProgress {
+			Objects.requireNonNull(callId, "callId must not be null");
+			Objects.requireNonNull(toolName, "toolName must not be null");
+			message = message == null ? "" : message;
+		}
+
+		@Override
+		public String type() {
+			return "tool_progress";
 		}
 	}
 
@@ -169,9 +206,18 @@ public sealed interface AgentEvent permits
 		}
 	}
 
-	record Error(String message) implements AgentEvent {
+	/**
+	 * @param message plain-language summary for the player
+	 * @param detail technical detail (status, redacted body) for an expandable section; may be empty
+	 */
+	record Error(String message, String detail) implements AgentEvent {
 		public Error {
 			message = message == null || message.isBlank() ? "Unknown error" : message;
+			detail = detail == null || detail.equals(message) ? "" : detail;
+		}
+
+		public Error(String message) {
+			this(message, "");
 		}
 
 		@Override

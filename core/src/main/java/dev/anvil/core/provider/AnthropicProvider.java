@@ -14,14 +14,19 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.TreeMap;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.function.Consumer;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Adapter for the Anthropic Messages API (Claude).
@@ -30,6 +35,9 @@ public final class AnthropicProvider implements LlmProvider {
 
 	private static final Gson GSON = new Gson();
 	private static final String ANTHROPIC_VERSION = "2023-06-01";
+	/** A one or two digit minor version, so the date in {@code claude-opus-4-20250514} is not taken for one. */
+	private static final Pattern VERSION =
+			Pattern.compile("claude-[a-z]+-(\\d{1,2})(?!\\d)(?:[-.](\\d{1,2})(?!\\d))?");
 	private final ProviderConfig config;
 	private final HttpClient http;
 
@@ -70,10 +78,40 @@ public final class AnthropicProvider implements LlmProvider {
 	}
 
 	@Override
-	public LlmResponse complete(LlmRequest request, AtomicBoolean cancelled, Consumer<String> onTextDelta)
+	public LlmResponse complete(LlmRequest request, AtomicBoolean cancelled, StreamListener listener)
 			throws Exception {
 		Objects.requireNonNull(request, "request must not be null");
-		JsonObject body = buildRequestBody(request);
+		Prepared prepared = prepare(request, true);
+		if (supportsAdaptiveThinking(config.model())) {
+			JsonObject thinking = new JsonObject();
+			thinking.addProperty("type", "adaptive");
+			// Newer models return empty thinking blocks unless a summary is requested.
+			thinking.addProperty("display", "summarized");
+			prepared.body().add("thinking", thinking);
+		}
+		try {
+			return stream(prepared, cancelled, listener);
+		} catch (ProviderException e) {
+			if (!ProviderHttpHelper.isThinkingRejected(e)) {
+				throw e;
+			}
+			return stream(prepare(request, false), cancelled, listener);
+		}
+	}
+
+	/** Claude 4.6 and later. Earlier models, and names that are not recognized, reject the setting. */
+	static boolean supportsAdaptiveThinking(String model) {
+		Matcher version = VERSION.matcher(model);
+		if (!version.find()) {
+			return false;
+		}
+		int major = Integer.parseInt(version.group(1));
+		int minor = version.group(2) == null ? 0 : Integer.parseInt(version.group(2));
+		return major > 4 || (major == 4 && minor >= 6);
+	}
+
+	private LlmResponse stream(Prepared prepared, AtomicBoolean cancelled, StreamListener listener) throws Exception {
+		JsonObject body = prepared.body();
 		body.addProperty("stream", true);
 		String endpoint = config.resolvedBaseUrl() + "/v1/messages";
 
@@ -88,19 +126,27 @@ public final class AnthropicProvider implements LlmProvider {
 			reqBuilder.header("x-api-key", config.apiKey());
 		}
 
-		AnthropicStreamAccumulator acc = new AnthropicStreamAccumulator(onTextDelta);
+		AnthropicStreamAccumulator acc = new AnthropicStreamAccumulator(listener, prepared.prefixHash());
 		ProviderHttpHelper.streamSse(http, reqBuilder.build(), cancelled, "Anthropic", config.apiKey(), acc::accept);
 		return acc.build();
 	}
 
 	static final class AnthropicStreamAccumulator {
-		private final Consumer<String> onTextDelta;
+		private final StreamListener listener;
+		private final String prefixHash;
+		private final Map<Integer, ThinkingFragment> thinkingBlocks = new TreeMap<>();
 		private final Map<Integer, StringBuilder> textBlocks = new TreeMap<>();
 		private final Map<Integer, ToolFragment> toolBlocks = new TreeMap<>();
 		private String stopReason = "end_turn";
 
-		AnthropicStreamAccumulator(Consumer<String> onTextDelta) {
-			this.onTextDelta = onTextDelta != null ? onTextDelta : s -> {};
+		AnthropicStreamAccumulator(StreamListener listener) {
+			this(listener, "");
+		}
+
+		/** @param prefixHash fingerprint of the request being answered, stored on its thinking blocks */
+		AnthropicStreamAccumulator(StreamListener listener, String prefixHash) {
+			this.listener = listener != null ? listener : StreamListener.NONE;
+			this.prefixHash = prefixHash;
 		}
 
 		void accept(String jsonLine) {
@@ -118,7 +164,7 @@ public final class AnthropicProvider implements LlmProvider {
 							StringBuilder sb = textBlocks.computeIfAbsent(idx, k -> new StringBuilder());
 							if (!initial.isEmpty()) {
 								sb.append(initial);
-								onTextDelta.accept(initial);
+								listener.onText(initial);
 							}
 						} else if ("tool_use".equals(bType)) {
 							ToolFragment frag = new ToolFragment();
@@ -131,6 +177,14 @@ public final class AnthropicProvider implements LlmProvider {
 								}
 							}
 							toolBlocks.put(idx, frag);
+							listener.onToolCall();
+						} else if ("thinking".equals(bType) || "redacted_thinking".equals(bType)) {
+							ThinkingFragment frag = new ThinkingFragment();
+							frag.text.append(ProviderHttpHelper.optionalString(block, "thinking", ""));
+							frag.signature.append(ProviderHttpHelper.optionalString(block, "signature", ""));
+							frag.redactedData = ProviderHttpHelper.optionalString(block, "data", "");
+							thinkingBlocks.put(idx, frag);
+							listener.onReasoning(frag.text.toString());
 						}
 					}
 				}
@@ -142,7 +196,7 @@ public final class AnthropicProvider implements LlmProvider {
 							String part = ProviderHttpHelper.optionalString(delta, "text", "");
 							if (!part.isEmpty()) {
 								textBlocks.computeIfAbsent(idx, k -> new StringBuilder()).append(part);
-								onTextDelta.accept(part);
+								listener.onText(part);
 							}
 						} else if ("input_json_delta".equals(dType)) {
 							String partial = ProviderHttpHelper.optionalString(delta, "partial_json", "");
@@ -150,9 +204,28 @@ public final class AnthropicProvider implements LlmProvider {
 							if (frag != null && !partial.isEmpty()) {
 								frag.json.append(partial);
 							}
+						} else if ("thinking_delta".equals(dType)) {
+							String part = ProviderHttpHelper.optionalString(delta, "thinking", "");
+							ThinkingFragment frag = thinkingBlocks.get(idx);
+							if (frag != null) {
+								frag.text.append(part);
+							}
+							listener.onReasoning(part);
+						} else if ("signature_delta".equals(dType)) {
+							ThinkingFragment frag = thinkingBlocks.get(idx);
+							if (frag != null) {
+								frag.signature.append(ProviderHttpHelper.optionalString(delta, "signature", ""));
+							}
 						}
 					}
 				}
+				case "content_block_stop" -> {
+					if (thinkingBlocks.containsKey(idx)) {
+						listener.onReasoning("");
+					}
+				}
+				case "error" -> throw ErrorClassifier.fromStreamError(
+						ProviderHttpHelper.optionalObject(event, "error"), "Anthropic", "");
 				case "message_delta" -> {
 					if (event.has("delta") && event.get("delta").isJsonObject()) {
 						String stop = ProviderHttpHelper.optionalString(event.getAsJsonObject("delta"), "stop_reason", "");
@@ -167,13 +240,22 @@ public final class AnthropicProvider implements LlmProvider {
 		}
 
 		LlmResponse build() {
-			List<ContentBlock> blocks = new ArrayList<>();
-			for (StringBuilder sb : textBlocks.values()) {
-				if (!sb.isEmpty()) {
-					blocks.add(new ContentBlock.Text(sb.toString()));
+			// Thinking has to go back exactly where it was, so keep the order the blocks arrived in.
+			Map<Integer, ContentBlock> blocks = new TreeMap<>();
+			thinkingBlocks.forEach((idx, frag) -> {
+				// A block cut off before its signature cannot be sent back.
+				if (!frag.signature.isEmpty() || !frag.redactedData.isEmpty()) {
+					blocks.put(idx, new ContentBlock.Thinking(
+							frag.text.toString(), frag.signature.toString(), frag.redactedData, prefixHash));
 				}
-			}
-			for (ToolFragment frag : toolBlocks.values()) {
+			});
+			textBlocks.forEach((idx, sb) -> {
+				if (!sb.isEmpty()) {
+					blocks.put(idx, new ContentBlock.Text(sb.toString()));
+				}
+			});
+			for (Map.Entry<Integer, ToolFragment> entry : toolBlocks.entrySet()) {
+				ToolFragment frag = entry.getValue();
 				if (frag.id.isBlank() || frag.name.isBlank()) {
 					continue;
 				}
@@ -181,9 +263,15 @@ public final class AnthropicProvider implements LlmProvider {
 				JsonObject args = !raw.isBlank()
 						? ProviderHttpHelper.parseJsonObject(raw, "Anthropic streamed tool_use input")
 						: (frag.fallbackInput != null ? frag.fallbackInput : new JsonObject());
-				blocks.add(new ContentBlock.ToolCall(frag.id, frag.name, args));
+				blocks.put(entry.getKey(), new ContentBlock.ToolCall(frag.id, frag.name, args));
 			}
-			return new LlmResponse(blocks, stopReason, LlmResponse.Usage.EMPTY);
+			return new LlmResponse(new ArrayList<>(blocks.values()), stopReason, LlmResponse.Usage.EMPTY);
+		}
+
+		private static final class ThinkingFragment {
+			final StringBuilder text = new StringBuilder();
+			final StringBuilder signature = new StringBuilder();
+			String redactedData = "";
 		}
 
 		private static final class ToolFragment {
@@ -194,7 +282,19 @@ public final class AnthropicProvider implements LlmProvider {
 		}
 	}
 
+	/** @param prefixHash fingerprint of the whole conversation in {@code body} */
+	record Prepared(JsonObject body, String prefixHash) {}
+
 	JsonObject buildRequestBody(LlmRequest request) {
+		return prepare(request, true).body();
+	}
+
+	/**
+	 * Builds the request. Thinking goes back only for the turn in progress, where the model still needs
+	 * it, and only if nothing before it changed. Pruned images, compaction, and restored sessions all
+	 * rewrite earlier messages, and current models reject thinking whose conversation was edited.
+	 */
+	Prepared prepare(LlmRequest request, boolean replayThinking) {
 		JsonObject root = new JsonObject();
 		root.addProperty("model", config.model());
 		root.addProperty("max_tokens", request.maxTokens());
@@ -202,6 +302,24 @@ public final class AnthropicProvider implements LlmProvider {
 		if (!request.systemPrompt().isBlank()) {
 			root.addProperty("system", request.systemPrompt());
 		}
+
+		if (!request.tools().isEmpty()) {
+			JsonArray tools = new JsonArray();
+			for (ToolRegistry.ToolSpec spec : request.tools()) {
+				JsonObject toolObj = new JsonObject();
+				toolObj.addProperty("name", spec.name());
+				toolObj.addProperty("description", spec.description());
+				toolObj.add("input_schema", spec.parametersSchema());
+				tools.add(toolObj);
+			}
+			root.add("tools", tools);
+		}
+
+		MessageDigest prefix = sha256();
+		update(prefix, root.get("system"));
+		update(prefix, root.get("tools"));
+		String turnPrefixHash = "";
+		int turnStart = currentTurnStart(request.messages());
 
 		// Anthropic requires strictly alternating user/assistant roles, and requires ALL
 		// tool_result blocks in a user turn to appear BEFORE any sibling text/image blocks.
@@ -211,12 +329,14 @@ public final class AnthropicProvider implements LlmProvider {
 		JsonArray pendingOtherBlocks = null;
 		String previousRole = null;
 
-		for (Message msg : request.messages()) {
+		for (int i = 0; i < request.messages().size(); i++) {
+			Message msg = request.messages().get(i);
 			String role = msg.role() == Role.ASSISTANT ? "assistant" : "user";
 			if (!role.equals(previousRole)) {
 				if (pendingContent != null) {
-					flushAnthropicTurn(messages, previousRole, pendingContent, pendingToolResults, pendingOtherBlocks);
+					flushAnthropicTurn(messages, previousRole, pendingContent, pendingToolResults, pendingOtherBlocks, prefix);
 				}
+				turnPrefixHash = hash(prefix);
 				pendingContent = new JsonArray();
 				pendingToolResults = new JsonArray();
 				pendingOtherBlocks = new JsonArray();
@@ -236,6 +356,11 @@ public final class AnthropicProvider implements LlmProvider {
 							pendingOtherBlocks.add(b);
 						} else {
 							pendingContent.add(b);
+						}
+					}
+					case ContentBlock.Thinking t -> {
+						if (replayThinking && i >= turnStart && t.binding().equals(turnPrefixHash)) {
+							pendingContent.add(thinkingJson(t));
 						}
 					}
 					case ContentBlock.Image img -> {
@@ -270,23 +395,59 @@ public final class AnthropicProvider implements LlmProvider {
 			}
 		}
 		if (pendingContent != null) {
-			flushAnthropicTurn(messages, previousRole, pendingContent, pendingToolResults, pendingOtherBlocks);
+			flushAnthropicTurn(messages, previousRole, pendingContent, pendingToolResults, pendingOtherBlocks, prefix);
 		}
 		root.add("messages", messages);
 
-		if (!request.tools().isEmpty()) {
-			JsonArray tools = new JsonArray();
-			for (ToolRegistry.ToolSpec spec : request.tools()) {
-				JsonObject toolObj = new JsonObject();
-				toolObj.addProperty("name", spec.name());
-				toolObj.addProperty("description", spec.description());
-				toolObj.add("input_schema", spec.parametersSchema());
-				tools.add(toolObj);
-			}
-			root.add("tools", tools);
-		}
+		return new Prepared(root, hash(prefix));
+	}
 
-		return root;
+	/** Index of the player message that began this turn. One right after tool results only steers it. */
+	private static int currentTurnStart(List<Message> messages) {
+		for (int i = messages.size() - 1; i > 0; i--) {
+			if (messages.get(i).role() == Role.USER && messages.get(i - 1).role() != Role.TOOL) {
+				return i;
+			}
+		}
+		return 0;
+	}
+
+	private static JsonObject thinkingJson(ContentBlock.Thinking thinking) {
+		JsonObject b = new JsonObject();
+		if (!thinking.redactedData().isEmpty()) {
+			b.addProperty("type", "redacted_thinking");
+			b.addProperty("data", thinking.redactedData());
+			return b;
+		}
+		b.addProperty("type", "thinking");
+		b.addProperty("thinking", thinking.text());
+		b.addProperty("signature", thinking.signature());
+		return b;
+	}
+
+	private static MessageDigest sha256() {
+		try {
+			return MessageDigest.getInstance("SHA-256");
+		} catch (NoSuchAlgorithmException e) {
+			throw new IllegalStateException("SHA-256 is required by the Java platform", e);
+		}
+	}
+
+	private static void update(MessageDigest digest, JsonElement json) {
+		digest.update((GSON.toJson(json) + "\n").getBytes(StandardCharsets.UTF_8));
+	}
+
+	/** The digest so far, leaving {@code digest} open for more. */
+	private static String hash(MessageDigest digest) {
+		try {
+			return HexFormat.of().formatHex(((MessageDigest) digest.clone()).digest());
+		} catch (CloneNotSupportedException e) {
+			throw new IllegalStateException("SHA-256 digest is not cloneable", e);
+		}
+	}
+
+	private static boolean isThinking(JsonElement block) {
+		return ProviderHttpHelper.optionalString(block.getAsJsonObject(), "type", "").endsWith("thinking");
 	}
 
 	private static void flushAnthropicTurn(
@@ -294,7 +455,8 @@ public final class AnthropicProvider implements LlmProvider {
 			String role,
 			JsonArray assistantBlocks,
 			JsonArray toolResults,
-			JsonArray otherBlocks
+			JsonArray otherBlocks,
+			MessageDigest prefix
 	) {
 		JsonArray content = new JsonArray();
 		if ("user".equals(role)) {
@@ -316,6 +478,16 @@ public final class AnthropicProvider implements LlmProvider {
 		obj.addProperty("role", role);
 		obj.add("content", content);
 		messages.add(obj);
+
+		// Leaving thinking out is not an edit to the API, so it must not change the fingerprint either.
+		JsonArray compared = new JsonArray();
+		content.forEach(block -> {
+			if (!isThinking(block)) {
+				compared.add(block);
+			}
+		});
+		prefix.update(role.getBytes(StandardCharsets.UTF_8));
+		update(prefix, compared);
 	}
 
 	LlmResponse parseResponse(String rawJson) {

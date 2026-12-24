@@ -182,14 +182,7 @@ public final class AnvilRuntime implements AutoCloseable {
 			return;
 		}
 
-		RetryPolicy retryPolicy = new RetryPolicy(
-				loaded.maxRetries(),
-				2_000L,
-				2.0,
-				0.25,
-				30_000L,
-				90_000L
-		);
+		RetryPolicy retryPolicy = RetryPolicy.defaults().withMaxAttempts(loaded.maxRetries());
 		AgentConfig agentConfig = new AgentConfig(
 				AgentConfig.DEFAULT_SYSTEM_PROMPT,
 				loaded.maxSteps(),

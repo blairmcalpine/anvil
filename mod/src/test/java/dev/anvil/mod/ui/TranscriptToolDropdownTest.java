@@ -1,5 +1,6 @@
 package dev.anvil.mod.ui;
 
+import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 
 import dev.anvil.core.message.ContentBlock;
@@ -21,14 +22,37 @@ class TranscriptToolDropdownTest {
 	@Test
 	void headerSummarisesStatusAndImagesWithoutResultText() {
 		TranscriptStore store = new TranscriptStore();
-		store.startTool("c1", "render_region", new JsonObject());
-		assertEquals("▸ render_region · running...", header(store, 0, false));
+		JsonObject args = new JsonObject();
+		args.addProperty("preset", "overview");
+		args.add("hide", new JsonArray());
+		args.addProperty("cutY", 70);
+		store.startTool("c1", "render_region", args);
+		assertEquals("▸ … render_region  preset=overview cutY=70", header(store, 0, false));
 
 		ContentBlock.Image image = new ContentBlock.Image("image/png", "AAAA");
-		store.finishTool("c1", "render_region", ToolResult.okWithImages("secret output", List.of(image)), 12);
+		store.finishTool("c1", "render_region", ToolResult.okWithImages("secret output", List.of(image)), 1_234);
 
-		assertEquals("▸ render_region · ok · 12ms · 1 img", header(store, 0, false));
-		assertEquals("▾ render_region · ok · 12ms · 1 img", header(store, 0, true));
+		assertEquals("▸ ✓ render_region  preset=overview cutY=70 · 1.2s · 1 img", header(store, 0, false));
+		assertEquals("▾ ✓ render_region  preset=overview cutY=70 · 1.2s · 1 img", header(store, 0, true));
+
+		store.startTool("c2", "get_inventory", new JsonObject());
+		store.finishTool("c2", "get_inventory", ToolResult.error("nope"), 7);
+		assertEquals("▸ ✕ get_inventory · 7ms", header(store, 1, false));
+	}
+
+	@Test
+	void argSummaryKeepsTheFirstScalarsAndShortensLongValues() {
+		assertEquals("a=1 b=xyz c=true", TranscriptLayout.argSummary("{\"a\":1,\"b\":\"xyz\",\"c\":true,\"d\":2}"));
+		assertEquals("id=" + "x".repeat(24) + "…", TranscriptLayout.argSummary("{\"id\":\"" + "x".repeat(30) + "\"}"));
+		assertEquals("", TranscriptLayout.argSummary("{\"clipped\":\"abc... [truncated]"));
+		assertEquals("", TranscriptLayout.argSummary(""));
+	}
+
+	@Test
+	void durationsReadLikeElapsedTime() {
+		assertEquals("950ms", TranscriptLayout.formatDuration(950));
+		assertEquals("12.0s", TranscriptLayout.formatDuration(12_000));
+		assertEquals("2m 5s", TranscriptLayout.formatDuration(125_000));
 	}
 
 	@Test

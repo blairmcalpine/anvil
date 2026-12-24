@@ -9,10 +9,15 @@ Anvil is intentionally small and explicit. It borrows core harness patterns from
    - `AgentLoop.run()` does one readable loop: compact if over budget -> call provider -> append message -> if tool calls exist, check permissions, execute, truncate, append results, repeat.
    - History mutations are guarded by a dedicated lock; events are always emitted outside the lock to prevent re-entrant deadlocks.
 2. **Canonical internal message & event model (`pi` / `opencode` style)**
-   - `ContentBlock` (`Text`, `ToolCall`, `ToolResult`) and `AgentEvent` (`TurnStart`, `AssistantText`, `ToolCallStart`, `ToolCallEnd`, `PermissionChecked`, `CompactionPerformed`, `TurnEnd`, `Error`).
+   - `ContentBlock` (`Text`, `ToolCall`, `ToolResult`) and `AgentEvent` (`TurnStart`, `AssistantText`, `ToolCallStart`, `ToolProgress`, `ToolCallEnd`, `PermissionChecked`, `CompactionPerformed`, `RetryScheduled`, `TurnEnd`, `Error`).
+   - `Error` carries a plain-language `message` for the transcript and a technical `detail` (status, redacted body) the player can expand. `ErrorClassifier` builds the message from the provider's own error text.
    - Provider adapters (`OpenAiCompatibleProvider`, `AnthropicProvider`, `GeminiProvider`) translate at the boundary so vendor JSON never leaks into the rest of the codebase.
    - Adjacent `user` / `tool` messages are merged for Anthropic and Gemini so parallel tool calls stay protocol-compliant.
-   - Shared HTTP execution (`ProviderHttpHelper`) handles cancellation polling, error body truncation, and safe JSON parsing.
+   - Adapters stream through `StreamListener`, which keeps reasoning apart from reply text. `AgentLoop` turns it into `ReasoningDelta` and `ReasoningEnd` (with a duration). Reasoning from Gemini and OpenAI-compatible servers is display-only.
+   - Anthropic also needs its thinking blocks back during a tool loop, stored as `ContentBlock.Thinking`. Current models reject a block if anything before it changed, and Anvil rewrites history when it prunes images or compacts. Each block therefore carries a hash of the conversation it was produced from, and `AnthropicProvider` leaves it out once that no longer matches. If the API still rejects the thinking, the request is sent once more without it.
+   - OpenAI itself uses the Responses API (`OpenAiResponsesProvider`), as in pi and opencode: its newer models only accept tools there. Requests are stateless (`store: false`), so encrypted reasoning items and each message's `phase` are kept in history and sent back. Compatible servers, and `openai` with a custom base URL, stay on Chat Completions.
+   - Errors can also arrive inside a stream after a 200 response. Adapters pass them to `ErrorClassifier.fromStreamError`, so they are retried like any other failure.
+   - Shared HTTP execution (`ProviderHttpHelper`) handles cancellation polling, error body truncation, and safe JSON parsing. SSE streams that send nothing for the request timeout are closed and retried as a transient error, since `HttpRequest.timeout` only covers the wait for headers.
 3. **Bounded, schema-driven tools (`pi` style)**
    - Every tool declares a JSON Schema and returns a `ToolResult` that is deterministically truncated (`ToolResult.truncateTo`) so giant world scans cannot overflow the context window.
    - `MinecraftTools` validates arguments with clear error messages instead of throwing raw NPEs, letting the model self-correct.

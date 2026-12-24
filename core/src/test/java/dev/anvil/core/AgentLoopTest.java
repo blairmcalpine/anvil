@@ -286,9 +286,8 @@ class AgentLoopTest {
 				.map(AgentEvent.Error.class::cast)
 				.findFirst()
 				.orElseThrow();
-		assertTrue(error.message().contains("finishReason=MAX_TOKENS"));
-		assertTrue(error.message().contains("in=120"));
-		assertTrue(error.message().contains("out=4096"));
+		assertEquals("The model ran out of output tokens before replying.", error.message());
+		assertEquals("finishReason=MAX_TOKENS, in=120, out=4096", error.detail());
 		assertTrue(loop.history().stream().noneMatch(m -> m.role() == Role.ASSISTANT));
 	}
 

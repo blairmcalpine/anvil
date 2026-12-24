@@ -22,7 +22,8 @@ import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.function.Consumer;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Adapter for the Google Gemini generateContent API.
@@ -30,6 +31,7 @@ import java.util.function.Consumer;
 public final class GeminiProvider implements LlmProvider {
 
 	private static final Gson GSON = new Gson();
+	private static final Pattern VERSION = Pattern.compile("gemini-(\\d+)(?:\\.(\\d+))?");
 	private final ProviderConfig config;
 	private final HttpClient http;
 
@@ -70,10 +72,43 @@ public final class GeminiProvider implements LlmProvider {
 	}
 
 	@Override
-	public LlmResponse complete(LlmRequest request, AtomicBoolean cancelled, Consumer<String> onTextDelta)
+	public LlmResponse complete(LlmRequest request, AtomicBoolean cancelled, StreamListener listener)
 			throws Exception {
 		Objects.requireNonNull(request, "request must not be null");
 		JsonObject body = buildRequestBody(request);
+		if (!supportsThoughts(config.model())) {
+			return stream(body, cancelled, listener);
+		}
+		JsonObject thinkingConfig = new JsonObject();
+		thinkingConfig.addProperty("includeThoughts", true);
+		body.getAsJsonObject("generationConfig").add("thinkingConfig", thinkingConfig);
+		try {
+			return stream(body, cancelled, listener);
+		} catch (ProviderException e) {
+			if (!ProviderHttpHelper.isThinkingRejected(e)) {
+				throw e;
+			}
+			body.getAsJsonObject("generationConfig").remove("thinkingConfig");
+			return stream(body, cancelled, listener);
+		}
+	}
+
+	/** Gemini reasons from 2.5 on, and rejects the thinking settings on models that do not. */
+	static boolean supportsThoughts(String model) {
+		String id = model.startsWith("models/") ? model.substring("models/".length()) : model;
+		if (!id.startsWith("gemini-")) {
+			return false;
+		}
+		Matcher version = VERSION.matcher(id);
+		if (!version.lookingAt()) {
+			return true;
+		}
+		int major = Integer.parseInt(version.group(1));
+		int minor = version.group(2) == null ? 0 : Integer.parseInt(version.group(2));
+		return major > 2 || (major == 2 && minor >= 5);
+	}
+
+	private LlmResponse stream(JsonObject body, AtomicBoolean cancelled, StreamListener listener) throws Exception {
 		String encodedModel = URLEncoder.encode(config.model(), StandardCharsets.UTF_8).replace("+", "%20");
 		URI endpoint = URI.create(
 				config.resolvedBaseUrl() + "/v1beta/models/" + encodedModel + ":streamGenerateContent?alt=sse"
@@ -89,13 +124,13 @@ public final class GeminiProvider implements LlmProvider {
 			reqBuilder.header("x-goog-api-key", config.apiKey());
 		}
 
-		GeminiStreamAccumulator acc = new GeminiStreamAccumulator(onTextDelta);
+		GeminiStreamAccumulator acc = new GeminiStreamAccumulator(listener);
 		ProviderHttpHelper.streamSse(http, reqBuilder.build(), cancelled, "Gemini", config.apiKey(), acc::accept);
 		return acc.build();
 	}
 
 	static final class GeminiStreamAccumulator {
-		private final Consumer<String> onTextDelta;
+		private final StreamListener listener;
 		private final StringBuilder text = new StringBuilder();
 		private final List<ContentBlock.ToolCall> toolCalls = new ArrayList<>();
 		private String stopReason = "STOP";
@@ -105,8 +140,8 @@ public final class GeminiProvider implements LlmProvider {
 		private int thoughtTokens;
 		private int thoughtChars;
 
-		GeminiStreamAccumulator(Consumer<String> onTextDelta) {
-			this.onTextDelta = onTextDelta != null ? onTextDelta : s -> {};
+		GeminiStreamAccumulator(StreamListener listener) {
+			this.listener = listener != null ? listener : StreamListener.NONE;
 		}
 
 		int thoughtChars() {
@@ -163,9 +198,10 @@ public final class GeminiProvider implements LlmProvider {
 					String t = part.get("text").getAsString();
 					if (isThought) {
 						thoughtChars += t.length();
+						listener.onReasoning(t);
 					} else if (!t.isEmpty()) {
 						text.append(t);
-						onTextDelta.accept(t);
+						listener.onText(t);
 					}
 				} else if (part.has("functionCall") && part.get("functionCall").isJsonObject()) {
 					JsonObject fc = part.getAsJsonObject("functionCall");
@@ -173,6 +209,7 @@ public final class GeminiProvider implements LlmProvider {
 					if (name.isBlank()) {
 						continue;
 					}
+					listener.onToolCall();
 					JsonObject args = fc.has("args") && fc.get("args").isJsonObject()
 							? fc.getAsJsonObject("args")
 							: new JsonObject();
@@ -252,6 +289,9 @@ public final class GeminiProvider implements LlmProvider {
 						} else {
 							pendingPrimary.add(p);
 						}
+					}
+					case ContentBlock.Thinking t -> {
+						// Gemini carries its reasoning in the tool call's thoughtSignature instead.
 					}
 					case ContentBlock.Image img -> {
 						JsonObject inlineData = new JsonObject();

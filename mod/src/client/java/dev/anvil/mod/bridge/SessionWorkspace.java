@@ -144,7 +144,6 @@ public final class SessionWorkspace implements AutoCloseable {
 		}
 		tabs.titleFromPrompt(target.id(), prompt);
 		tab.transcript().add(TranscriptStore.EntryKind.USER, prompt);
-		tab.transcript().setStatus("Thinking...");
 		submit(tab, () -> session.send(prompt));
 	}
 
@@ -155,7 +154,6 @@ public final class SessionWorkspace implements AutoCloseable {
 			tab.transcript().add(TranscriptStore.EntryKind.SYSTEM, "Nothing to resume.");
 			return;
 		}
-		tab.transcript().setStatus("Resuming...");
 		submit(tab, session::resume);
 	}
 
@@ -254,6 +252,7 @@ public final class SessionWorkspace implements AutoCloseable {
 		tab.stopRequested = false;
 		tab.finished = false;
 		tab.busy.set(true);
+		tab.transcript().setActivity(TranscriptStore.ActivityKind.THINKING);
 		executor.submit(() -> {
 			try {
 				if (!tab.closed) {
@@ -261,8 +260,13 @@ public final class SessionWorkspace implements AutoCloseable {
 				}
 			} catch (RuntimeException e) {
 				LOG.log(Level.SEVERE, "Unexpected error in Anvil agent session", e);
-				tab.transcript().add(TranscriptStore.EntryKind.ERROR, "Unexpected error: " + e.getMessage());
+				String reason = e.getMessage() == null || e.getMessage().isBlank()
+						? e.getClass().getSimpleName()
+						: e.getMessage();
+				tab.transcript().addError("Something went wrong in Anvil.", reason);
 			} finally {
+				tab.transcript().endAssistantStream();
+				tab.transcript().setActivity(TranscriptStore.ActivityKind.IDLE);
 				tab.busy.set(false);
 			}
 		});
@@ -275,7 +279,7 @@ public final class SessionWorkspace implements AutoCloseable {
 		tab.transcript().cancelPendingApproval();
 		if (running) {
 			tab.session.stop();
-			tab.transcript().setStatus("Stopping...");
+			tab.transcript().setActivity(TranscriptStore.ActivityKind.STOPPING);
 		}
 	}
 
@@ -291,55 +295,71 @@ public final class SessionWorkspace implements AutoCloseable {
 		}
 
 		TranscriptStore transcript = tab.transcript();
+		boolean stopping = tab.stopRequested;
 		switch (event) {
+			case AgentEvent.TurnStart start -> {
+				transcript.endAssistantStream();
+				setActivity(tab, TranscriptStore.ActivityKind.THINKING, "");
+			}
+			case AgentEvent.ReasoningDelta delta -> {
+				transcript.appendReasoningDelta(delta.delta());
+				// A retry goes straight back to the model, so this is what ends its countdown.
+				setActivity(tab, TranscriptStore.ActivityKind.THINKING, "");
+			}
+			case AgentEvent.ReasoningEnd end -> {
+				transcript.finishReasoning(end.durationMs());
+				setActivity(tab, TranscriptStore.ActivityKind.GENERATING, "");
+			}
 			case AgentEvent.TextDelta delta -> {
 				transcript.appendAssistantDelta(delta.delta());
-				transcript.setStatus("Streaming...");
+				setActivity(tab, TranscriptStore.ActivityKind.GENERATING, "");
 			}
 			case AgentEvent.AssistantText text -> {
 				transcript.add(TranscriptStore.EntryKind.ASSISTANT, text.text());
-				transcript.setStatus("Thinking...");
+				setActivity(tab, TranscriptStore.ActivityKind.THINKING, "");
 			}
 			case AgentEvent.ToolCallStart start -> {
 				transcript.startTool(start.callId(), start.toolName(), start.arguments());
-				transcript.setStatus("Running " + start.toolName() + "...");
+				setActivity(tab, TranscriptStore.ActivityKind.RUNNING_TOOL, start.toolName());
 			}
-			case AgentEvent.ToolCallEnd end ->
-					transcript.finishTool(end.callId(), end.toolName(), end.result(), end.durationMs());
+			case AgentEvent.ToolProgress progress when !progress.message().isBlank() ->
+					setActivity(tab, TranscriptStore.ActivityKind.RUNNING_TOOL,
+							progress.toolName() + ": " + progress.message());
+			case AgentEvent.ToolCallEnd end -> {
+				transcript.finishTool(end.callId(), end.toolName(), end.result(), end.durationMs());
+				// The next tool call or model step replaces this right away when there is one.
+				setActivity(tab, TranscriptStore.ActivityKind.THINKING, "");
+			}
 			case AgentEvent.RetryScheduled retry -> {
-				long secs = Math.max(1, (retry.delayMs() + 999) / 1_000);
-				String msg = "Retrying in " + secs + "s (" + retry.attempt() + "/" + retry.maxAttempts() + ")...";
-				transcript.add(TranscriptStore.EntryKind.RETRY, msg);
-				transcript.setStatus(msg);
+				transcript.discardAssistantStream();
+				if (!stopping) {
+					transcript.setRetrying(retry.reason(), retry.delayMs(), retry.attempt(), retry.maxAttempts());
+				}
 			}
-			case AgentEvent.CompactionStarted started -> transcript.setStatus("Summarizing earlier context...");
+			case AgentEvent.CompactionStarted started -> setActivity(tab, TranscriptStore.ActivityKind.COMPACTING, "");
 			// Heuristic-only compaction stays silent; opted-in players see which method ran.
 			case AgentEvent.CompactionPerformed done when done.method() != AgentEvent.CompactionMethod.HEURISTIC -> {
 				transcript.add(TranscriptStore.EntryKind.SYSTEM, done.method() == AgentEvent.CompactionMethod.LLM
 						? "Summarized earlier conversation to save context."
 						: "Summary unavailable; trimmed earlier conversation instead.");
-				transcript.setStatus("Thinking...");
+				setActivity(tab, TranscriptStore.ActivityKind.THINKING, "");
 			}
 			case AgentEvent.DoomLoopDetected loop ->
 					transcript.add(TranscriptStore.EntryKind.SYSTEM, "Breaking repeated loop on " + loop.toolName() + ".");
 			case AgentEvent.Error err -> {
 				transcript.endAssistantStream();
-				transcript.add(TranscriptStore.EntryKind.ERROR, err.message());
-				transcript.setStatus("Error — press Resume");
+				transcript.addError(err.message(), err.detail());
 			}
-			case AgentEvent.TurnEnd end when end.reason() == AgentEvent.StopReason.COMPLETED -> {
+			case AgentEvent.TurnEnd end -> {
 				transcript.endAssistantStream();
-				transcript.setStatus("Idle");
-			}
-			case AgentEvent.TurnEnd end when end.reason() == AgentEvent.StopReason.MAX_STEPS -> {
-				transcript.endAssistantStream();
-				transcript.setStatus("Max steps — press Resume");
-				transcript.add(TranscriptStore.EntryKind.SYSTEM, "Reached max steps (" + end.steps() + "). Press Resume to continue.");
-			}
-			case AgentEvent.TurnEnd end when end.reason() == AgentEvent.StopReason.CANCELLED -> {
-				transcript.endAssistantStream();
-				transcript.setStatus("Stopped — press Resume");
-				transcript.add(TranscriptStore.EntryKind.SYSTEM, "Stopped. Press Resume to continue.");
+				transcript.setActivity(TranscriptStore.ActivityKind.IDLE);
+				switch (end.reason()) {
+					case MAX_STEPS -> transcript.add(TranscriptStore.EntryKind.SYSTEM,
+							"Paused after " + end.steps() + " steps (the step limit).");
+					case CANCELLED -> transcript.add(TranscriptStore.EntryKind.SYSTEM, "Stopped.");
+					case COMPLETED, ERROR -> {
+					}
+				}
 			}
 			default -> {
 			}
@@ -349,6 +369,13 @@ public final class SessionWorkspace implements AutoCloseable {
 		}
 		if (event instanceof AgentEvent.TurnEnd) {
 			persist(tab);
+		}
+	}
+
+	/** Keeps showing "Stopping" once the player pressed Stop, until the run actually ends. */
+	private static void setActivity(SessionTab tab, TranscriptStore.ActivityKind kind, String label) {
+		if (!tab.stopRequested) {
+			tab.transcript().setActivity(kind, label);
 		}
 	}
 
@@ -401,7 +428,7 @@ public final class SessionWorkspace implements AutoCloseable {
 						.ifPresent(m -> tabs.titleFromPrompt(target.id(), m.plainText()));
 				tab.transcript().add(
 						TranscriptStore.EntryKind.SYSTEM,
-						"Restored previous session (" + saved.size() + " messages). Press Resume or send a prompt."
+						"Restored previous session (" + saved.size() + " messages)."
 				);
 			}
 		} catch (Exception e) {

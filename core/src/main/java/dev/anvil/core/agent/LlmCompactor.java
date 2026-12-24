@@ -159,8 +159,12 @@ final class LlmCompactor {
 		for (Message msg : messages) {
 			String role = msg.role().name().toLowerCase(Locale.ROOT);
 			for (ContentBlock block : msg.blocks()) {
+				if (block instanceof ContentBlock.Thinking) {
+					continue;
+				}
 				sb.append(role).append(": ").append(switch (block) {
 					case ContentBlock.Text t -> clip(t.text(), MAX_TEXT_CHARS);
+					case ContentBlock.Thinking t -> "";
 					case ContentBlock.Image img -> "[image]";
 					case ContentBlock.ToolCall c ->
 							"called " + c.name() + " " + clip(c.arguments().toString(), MAX_TOOL_ARGS_CHARS);

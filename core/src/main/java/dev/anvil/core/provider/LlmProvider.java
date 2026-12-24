@@ -1,7 +1,6 @@
 package dev.anvil.core.provider;
 
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.function.Consumer;
 
 /**
  * Provider-agnostic interface for calling an LLM.
@@ -14,10 +13,10 @@ public interface LlmProvider {
 	LlmResponse complete(LlmRequest request, AtomicBoolean cancelled) throws Exception;
 
 	/**
-	 * Optional streaming variant emitting assistant text deltas as they arrive.
+	 * Optional streaming variant reporting reply text and reasoning as they arrive.
 	 * Defaults to the non-streaming {@link #complete(LlmRequest, AtomicBoolean)} call.
 	 */
-	default LlmResponse complete(LlmRequest request, AtomicBoolean cancelled, Consumer<String> onTextDelta)
+	default LlmResponse complete(LlmRequest request, AtomicBoolean cancelled, StreamListener listener)
 			throws Exception {
 		return complete(request, cancelled);
 	}

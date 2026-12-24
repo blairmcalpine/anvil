@@ -43,6 +43,8 @@ public final class ContextManager {
 		for (ContentBlock block : message.blocks()) {
 			total += switch (block) {
 				case ContentBlock.Text t -> estimateTokens(t.text());
+				// Providers drop most earlier thinking themselves, and its encrypted size says little about tokens.
+				case ContentBlock.Thinking t -> 0;
 				case ContentBlock.Image img -> IMAGE_TOKEN_ESTIMATE;
 				case ContentBlock.ToolCall c -> estimateTokens(c.name()) + estimateTokens(c.arguments().toString());
 				case ContentBlock.ToolResult r -> estimateTokens(r.toolName()) + estimateTokens(r.content());
@@ -212,6 +214,8 @@ public final class ContextManager {
 		for (ContentBlock block : msg.blocks()) {
 			switch (block) {
 				case ContentBlock.Text t -> sb.append(clip(t.text(), 120)).append(' ');
+				case ContentBlock.Thinking t -> {
+				}
 				case ContentBlock.Image img -> sb.append("[image ").append(img.mimeType()).append("] ");
 				case ContentBlock.ToolCall c -> sb.append("[called ").append(c.name()).append("] ");
 				case ContentBlock.ToolResult r -> sb.append("[result ").append(r.toolName())

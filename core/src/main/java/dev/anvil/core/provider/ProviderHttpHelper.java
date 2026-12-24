@@ -1,5 +1,6 @@
 package dev.anvil.core.provider;
 
+import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
@@ -12,14 +13,17 @@ import java.io.InputStreamReader;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.net.http.HttpTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.Locale;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 
 /**
@@ -104,6 +108,24 @@ final class ProviderHttpHelper {
 			String apiKey,
 			Consumer<String> onDataLine
 	) throws IOException, InterruptedException {
+		Duration idle = request.timeout().orElse(Duration.ofSeconds(ProviderConfig.DEFAULT_TIMEOUT_SECONDS));
+		streamSse(client, request, cancelled, providerLabel, apiKey, onDataLine, idle.toMillis());
+	}
+
+	/**
+	 * @param idleTimeoutMs how long the body may go without a line before the stream counts as stalled.
+	 *     {@link HttpRequest#timeout} only covers the wait for headers, so without this a provider that
+	 *     stops sending mid-stream would hang the run until the player presses Stop.
+	 */
+	static void streamSse(
+			HttpClient client,
+			HttpRequest request,
+			AtomicBoolean cancelled,
+			String providerLabel,
+			String apiKey,
+			Consumer<String> onDataLine,
+			long idleTimeoutMs
+	) throws IOException, InterruptedException {
 		if (cancelled != null && cancelled.get()) {
 			throw new CancellationException(providerLabel + " request cancelled before sending");
 		}
@@ -152,32 +174,35 @@ final class ProviderHttpHelper {
 
 		InputStream stream = response.body();
 		AtomicBoolean done = new AtomicBoolean(false);
-		AtomicBoolean watcherClosed = new AtomicBoolean(false);
-		Thread cancelWatcher = null;
-		if (cancelled != null) {
-			cancelWatcher = Thread.ofVirtual().name(providerLabel + "-sse-cancel").start(() -> {
-				while (!done.get()) {
-					if (cancelled.get()) {
-						watcherClosed.set(true);
-						try {
-							stream.close();
-						} catch (IOException ignored) {
-							// Closing unblocks reader.readLine().
-						}
-						return;
-					}
+		AtomicBoolean watcherCancelled = new AtomicBoolean(false);
+		AtomicBoolean stalled = new AtomicBoolean(false);
+		AtomicLong lastLineNs = new AtomicLong(System.nanoTime());
+		long idleNs = Math.max(1, idleTimeoutMs) * 1_000_000L;
+		Thread watcher = Thread.ofVirtual().name(providerLabel + "-sse-watch").start(() -> {
+			while (!done.get()) {
+				boolean cancel = cancelled != null && cancelled.get();
+				boolean idle = System.nanoTime() - lastLineNs.get() > idleNs;
+				if (cancel || idle) {
+					(cancel ? watcherCancelled : stalled).set(true);
 					try {
-						Thread.sleep(CANCEL_POLL_MS);
-					} catch (InterruptedException e) {
-						return;
+						stream.close();
+					} catch (IOException ignored) {
+						// Closing unblocks reader.readLine().
 					}
+					return;
 				}
-			});
-		}
+				try {
+					Thread.sleep(CANCEL_POLL_MS);
+				} catch (InterruptedException e) {
+					return;
+				}
+			}
+		});
 
 		try (BufferedReader reader = new BufferedReader(new InputStreamReader(stream, StandardCharsets.UTF_8))) {
 			String line;
 			while ((line = reader.readLine()) != null) {
+				lastLineNs.set(System.nanoTime());
 				if (cancelled != null && cancelled.get()) {
 					throw new CancellationException(providerLabel + " stream cancelled");
 				}
@@ -189,15 +214,19 @@ final class ProviderHttpHelper {
 				}
 			}
 		} catch (IOException e) {
-			if (watcherClosed.get()) {
-				throw new CancellationException(providerLabel + " stream cancelled");
+			if (!watcherCancelled.get() && !stalled.get()) {
+				throw e;
 			}
-			throw e;
 		} finally {
 			done.set(true);
-			if (cancelWatcher != null) {
-				cancelWatcher.interrupt();
-			}
+			watcher.interrupt();
+		}
+		if (watcherCancelled.get()) {
+			throw new CancellationException(providerLabel + " stream cancelled");
+		}
+		if (stalled.get()) {
+			throw new HttpTimeoutException(
+					providerLabel + " stream stalled: no data for " + Math.max(1, idleTimeoutMs / 1000) + "s");
 		}
 	}
 
@@ -239,6 +268,18 @@ final class ProviderHttpHelper {
 		}
 	}
 
+	/**
+	 * Whether a request failed because of its thinking settings or replayed thinking blocks. The adapter
+	 * then sends it once more without either: losing visible reasoning beats failing the run.
+	 */
+	static boolean isThinkingRejected(ProviderException e) {
+		String body = e.redactedBody().toLowerCase(Locale.ROOT);
+		return e.kind() == ProviderException.ErrorKind.BAD_REQUEST
+				&& (body.contains("thinking") || body.contains("thoughts") || body.contains("reasoning")
+						|| body.contains("encrypted_content")
+						|| body.contains("bound to a different conversation"));
+	}
+
 	static String truncateBody(String body) {
 		if (body == null || body.isBlank()) {
 			return "<empty body>";
@@ -271,6 +312,14 @@ final class ProviderHttpHelper {
 		}
 		JsonElement elem = obj.get(key);
 		return elem.isJsonPrimitive() ? elem.getAsString() : fallback;
+	}
+
+	static JsonObject optionalObject(JsonObject obj, String key) {
+		return obj != null && obj.has(key) && obj.get(key).isJsonObject() ? obj.getAsJsonObject(key) : new JsonObject();
+	}
+
+	static JsonArray optionalArray(JsonObject obj, String key) {
+		return obj != null && obj.has(key) && obj.get(key).isJsonArray() ? obj.getAsJsonArray(key) : new JsonArray();
 	}
 
 	static int optionalInt(JsonObject obj, String key, int fallback) {

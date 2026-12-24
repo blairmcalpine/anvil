@@ -104,6 +104,28 @@ class SessionWorkspaceTest {
 	}
 
 	@Test
+	void activityFollowsTheRunInsteadOfStickingOnAFinishedTool() {
+		SessionTab tab = workspace.active().content();
+		// The model call after the tool sees only the tool result, which has no plain text.
+		CountDownLatch afterTool = hold("");
+		workspace.ask("use tool");
+		await(() -> tab.transcript().pendingApproval() != null);
+		assertEquals(TranscriptStore.ActivityKind.WAITING_APPROVAL, tab.transcript().activity().kind());
+
+		tab.transcript().pendingApproval().resolve(true);
+		await(() -> toolRuns.get() == 1 && tab.transcript().activity().kind() == TranscriptStore.ActivityKind.THINKING);
+		TranscriptStore.Entry tool = tab.transcript().snapshotEntries().stream()
+				.filter(e -> e.kind() == TranscriptStore.EntryKind.TOOL)
+				.findFirst()
+				.orElseThrow();
+		assertEquals(TranscriptStore.ToolStatus.OK, tool.tool().status());
+
+		afterTool.countDown();
+		await(() -> !tab.isRunning());
+		assertTrue(tab.transcript().activity().isIdle());
+	}
+
+	@Test
 	void stopAffectsOnlyTheActiveTab() {
 		SessionTab first = workspace.active().content();
 		CountDownLatch release = hold("alpha");

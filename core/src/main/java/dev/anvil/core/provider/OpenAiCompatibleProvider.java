@@ -23,7 +23,6 @@ import java.util.Objects;
 import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.function.Consumer;
 
 /**
  * Adapter for the OpenAI Chat Completions API and compatible endpoints:
@@ -71,7 +70,7 @@ public final class OpenAiCompatibleProvider implements LlmProvider {
 	}
 
 	@Override
-	public LlmResponse complete(LlmRequest request, AtomicBoolean cancelled, Consumer<String> onTextDelta)
+	public LlmResponse complete(LlmRequest request, AtomicBoolean cancelled, StreamListener listener)
 			throws Exception {
 		Objects.requireNonNull(request, "request must not be null");
 		JsonObject body = buildRequestBody(request);
@@ -88,23 +87,26 @@ public final class OpenAiCompatibleProvider implements LlmProvider {
 			reqBuilder.header("Authorization", "Bearer " + config.apiKey());
 		}
 
-		OpenAiStreamAccumulator acc = new OpenAiStreamAccumulator(onTextDelta);
+		OpenAiStreamAccumulator acc = new OpenAiStreamAccumulator(listener);
 		ProviderHttpHelper.streamSse(http, reqBuilder.build(), cancelled, "OpenAI-compatible", config.apiKey(), acc::accept);
 		return acc.build();
 	}
 
 	static final class OpenAiStreamAccumulator {
-		private final Consumer<String> onTextDelta;
+		private final StreamListener listener;
 		private final StringBuilder text = new StringBuilder();
 		private final Map<Integer, ToolFragment> toolFragments = new TreeMap<>();
 		private String stopReason = "stop";
 
-		OpenAiStreamAccumulator(Consumer<String> onTextDelta) {
-			this.onTextDelta = onTextDelta != null ? onTextDelta : s -> {};
+		OpenAiStreamAccumulator(StreamListener listener) {
+			this.listener = listener != null ? listener : StreamListener.NONE;
 		}
 
 		void accept(String jsonLine) {
 			JsonObject chunk = ProviderHttpHelper.parseJsonObject(jsonLine, "OpenAI-compatible stream");
+			if (chunk.has("error") && chunk.get("error").isJsonObject()) {
+				throw ErrorClassifier.fromStreamError(chunk.getAsJsonObject("error"), "OpenAI-compatible", "");
+			}
 			if (!chunk.has("choices") || !chunk.get("choices").isJsonArray()) {
 				return;
 			}
@@ -121,12 +123,17 @@ public final class OpenAiCompatibleProvider implements LlmProvider {
 				return;
 			}
 			JsonObject delta = choice.getAsJsonObject("delta");
+			String reasoning = reasoningText(delta);
+			if (!reasoning.isEmpty()) {
+				listener.onReasoning(reasoning);
+			}
 			String content = ProviderHttpHelper.optionalString(delta, "content", "");
 			if (!content.isEmpty()) {
 				text.append(content);
-				onTextDelta.accept(content);
+				listener.onText(content);
 			}
 			if (delta.has("tool_calls") && delta.get("tool_calls").isJsonArray()) {
+				listener.onToolCall();
 				for (JsonElement elem : delta.getAsJsonArray("tool_calls")) {
 					if (!elem.isJsonObject()) {
 						continue;
@@ -151,6 +158,29 @@ public final class OpenAiCompatibleProvider implements LlmProvider {
 					}
 				}
 			}
+		}
+
+		/**
+		 * Reasoning has no standard field here: OpenRouter, Groq, and Ollama use {@code reasoning}, DeepSeek
+		 * and vLLM {@code reasoning_content}. Some send several at once, so only the first is used.
+		 */
+		private static String reasoningText(JsonObject delta) {
+			String text = ProviderHttpHelper.optionalString(delta, "reasoning", "");
+			if (text.isEmpty()) {
+				text = ProviderHttpHelper.optionalString(delta, "reasoning_content", "");
+			}
+			if (!text.isEmpty() || !delta.has("reasoning_details") || !delta.get("reasoning_details").isJsonArray()) {
+				return text;
+			}
+			StringBuilder details = new StringBuilder();
+			for (JsonElement elem : delta.getAsJsonArray("reasoning_details")) {
+				if (elem.isJsonObject()) {
+					JsonObject detail = elem.getAsJsonObject();
+					details.append(ProviderHttpHelper.optionalString(detail, "text", ""));
+					details.append(ProviderHttpHelper.optionalString(detail, "summary", ""));
+				}
+			}
+			return details.toString();
 		}
 
 		LlmResponse build() {

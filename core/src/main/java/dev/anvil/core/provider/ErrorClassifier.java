@@ -9,6 +9,7 @@ import com.google.gson.JsonSyntaxException;
 import java.io.IOException;
 import java.net.http.HttpHeaders;
 import java.net.http.HttpResponse;
+import java.net.http.HttpTimeoutException;
 import java.time.Instant;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
@@ -34,11 +35,21 @@ public final class ErrorClassifier {
 			Pattern.CASE_INSENSITIVE
 	);
 
+	/**
+	 * Quotas that waiting a minute will not fix. Gemini's free tier says "exceeded your current quota" for
+	 * per-minute limits too, so only per-day, zero, and billing limits count.
+	 */
 	private static final Pattern HARD_QUOTA_PATTERN = Pattern.compile(
-			"insufficient_quota|billing|quota exceeded.*day|daily.*quota|free_tier.*limit.*0|"
-					+ "limit: 0|exceeded your current quota|plan and billing",
+			"insufficient_quota|billing|per.?day|daily|limit: 0(?![0-9])|credit balance",
 			Pattern.CASE_INSENSITIVE
 	);
+
+	private static final Pattern RETRY_IN_PATTERN = Pattern.compile(
+			"(?:retry|try again) in ([0-9]+(?:\\.[0-9]+)?)\\s*(ms|s)\\b",
+			Pattern.CASE_INSENSITIVE
+	);
+
+	private static final int MAX_USER_DETAIL_CHARS = 200;
 
 	private static final Pattern TRANSIENT_MESSAGE_PATTERN = Pattern.compile(
 			"rate.?limit|too many requests|overloaded|service unavailable|resource.?exhausted|"
@@ -56,15 +67,130 @@ public final class ErrorClassifier {
 			String providerLabel,
 			String apiKey
 	) {
-		int status = response.statusCode();
 		String rawBody = response.body() == null ? "" : response.body();
+		Long suggestedDelayMs = parseSuggestedDelayMs(response.headers(), rawBody);
+		return fromStatusAndBody(response.statusCode(), rawBody, suggestedDelayMs, providerLabel, apiKey);
+	}
+
+	/**
+	 * Classifies an error reported inside a stream, after the request itself succeeded with status 200.
+	 *
+	 * @param error the provider's error object, with a {@code message} and a {@code code} or {@code type}
+	 */
+	static ProviderException fromStreamError(JsonObject error, String providerLabel, String apiKey) {
+		JsonObject body = new JsonObject();
+		body.add("error", error);
+		String raw = body.toString();
+		int status = streamErrorStatus(
+				ProviderHttpHelper.optionalString(error, "code", ProviderHttpHelper.optionalString(error, "type", "")));
+		return fromStatusAndBody(status, raw, parseSuggestedDelayMs(null, raw), providerLabel, apiKey);
+	}
+
+	/** The HTTP status the same error has when it is reported up front. Unknown ones count as transient. */
+	private static int streamErrorStatus(String code) {
+		if (code.matches("[45]\\d\\d")) {
+			return Integer.parseInt(code);
+		}
+		return switch (code) {
+			case "rate_limit_exceeded", "rate_limit_error", "insufficient_quota", "billing_error" -> 429;
+			case "overloaded_error" -> 529;
+			case "server_is_overloaded", "slow_down" -> 503;
+			case "timeout_error" -> 504;
+			case "authentication_error", "invalid_api_key" -> 401;
+			case "permission_error" -> 403;
+			case "not_found_error", "model_not_found" -> 404;
+			case "request_too_large" -> 413;
+			case "invalid_request_error", "invalid_prompt", "context_length_exceeded" -> 400;
+			default -> 500;
+		};
+	}
+
+	private static ProviderException fromStatusAndBody(
+			int status, String rawBody, Long suggestedDelayMs, String providerLabel, String apiKey) {
 		String redacted = ProviderHttpHelper.truncateBody(
 				ProviderException.redactSecrets(rawBody, apiKey)
 		);
-		Long suggestedDelayMs = parseSuggestedDelayMs(response.headers(), rawBody);
 		ProviderException.ErrorKind kind = classifyStatusAndBody(status, rawBody);
 		String message = providerLabel + " API error " + status + ": " + redacted;
-		return new ProviderException(kind, status, suggestedDelayMs, providerLabel, message, redacted, null);
+		String providerMessage = ProviderException.redactSecrets(extractErrorMessage(rawBody), apiKey);
+		String userMessage = userMessage(kind, status, providerLabel, providerMessage);
+		return new ProviderException(kind, status, suggestedDelayMs, providerLabel, message, redacted, null, userMessage);
+	}
+
+	/**
+	 * A short headline for the transcript. Transient errors are retried, so their body text is noise; for
+	 * terminal ones the provider's own explanation is usually the actionable part.
+	 */
+	static String userMessage(ProviderException.ErrorKind kind, int status, String providerLabel, String providerMessage) {
+		String who = displayName(providerLabel);
+		String headline = switch (kind) {
+			case TRANSIENT -> switch (status) {
+				case 429 -> "Rate limited by " + who + ".";
+				case 503, 529 -> capitalize(who) + " is overloaded.";
+				case 408, 504, 524 -> capitalize(who) + " timed out.";
+				default -> capitalize(who) + " had a server error (" + status + ").";
+			};
+			case AUTH_OR_QUOTA -> switch (status) {
+				case 401 -> capitalize(who) + " rejected the API key. Check it in Settings.";
+				case 403 -> capitalize(who) + " denied access. Check your API key and model in Settings.";
+				default -> "Out of quota or credits on " + who + ".";
+			};
+			case CONTEXT_OVERFLOW -> "The conversation is too long for this model.";
+			case CANCELLED -> "Request cancelled.";
+			case BAD_REQUEST -> status == 404
+					? capitalize(who) + " could not find that model or endpoint. Check Settings."
+					: capitalize(who) + " rejected the request (" + status + ").";
+		};
+		if (kind == ProviderException.ErrorKind.TRANSIENT || providerMessage.isBlank()) {
+			return headline;
+		}
+		return headline + " " + providerMessage;
+	}
+
+	/**
+	 * Pulls the human-readable message out of an OpenAI, Anthropic, or Gemini error body
+	 * ({@code {"error": {"message": ...}}}, {@code {"error": "..."}}, or {@code {"message": ...}}).
+	 */
+	static String extractErrorMessage(String body) {
+		if (body == null || body.isBlank()) {
+			return "";
+		}
+		String message = "";
+		try {
+			JsonElement root = JsonParser.parseString(body);
+			if (root.isJsonArray() && !root.getAsJsonArray().isEmpty()) {
+				root = root.getAsJsonArray().get(0);
+			}
+			if (root.isJsonObject()) {
+				JsonObject obj = root.getAsJsonObject();
+				JsonElement error = obj.get("error");
+				if (error != null && error.isJsonObject()) {
+					message = ProviderHttpHelper.optionalString(error.getAsJsonObject(), "message", "");
+				} else if (error != null && error.isJsonPrimitive()) {
+					message = error.getAsString();
+				}
+				if (message.isBlank()) {
+					message = ProviderHttpHelper.optionalString(obj, "message", "");
+				}
+			}
+		} catch (JsonSyntaxException | IllegalStateException ignored) {
+			// Not JSON; plain-text bodies are rarely useful to a player.
+		}
+		String firstLine = message.strip().lines().findFirst().orElse("");
+		return firstLine.length() <= MAX_USER_DETAIL_CHARS
+				? firstLine
+				: firstLine.substring(0, MAX_USER_DETAIL_CHARS) + "...";
+	}
+
+	static String displayName(String providerLabel) {
+		if (providerLabel == null || providerLabel.isBlank() || providerLabel.startsWith("OpenAI-compatible")) {
+			return "the provider";
+		}
+		return providerLabel;
+	}
+
+	private static String capitalize(String text) {
+		return text.isEmpty() ? text : Character.toUpperCase(text.charAt(0)) + text.substring(1);
 	}
 
 	public static ProviderException fromThrowable(Throwable throwable, String providerLabel, String apiKey) {
@@ -85,7 +211,11 @@ public final class ErrorClassifier {
 					throwable
 			);
 		}
+		String who = capitalize(displayName(providerLabel));
 		if (throwable instanceof IOException) {
+			String userMessage = throwable instanceof HttpTimeoutException
+					? who + " stopped responding."
+					: "Could not reach " + displayName(providerLabel) + ". Check your connection.";
 			return new ProviderException(
 					ProviderException.ErrorKind.TRANSIENT,
 					null,
@@ -93,13 +223,19 @@ public final class ErrorClassifier {
 					providerLabel,
 					providerLabel + " network error: " + redacted,
 					redacted,
-					throwable
+					throwable,
+					userMessage
 			);
 		}
-		ProviderException.ErrorKind kind = TRANSIENT_MESSAGE_PATTERN.matcher(rawMsg).find()
+		boolean transientMessage = TRANSIENT_MESSAGE_PATTERN.matcher(rawMsg).find();
+		ProviderException.ErrorKind kind = transientMessage
 				? ProviderException.ErrorKind.TRANSIENT
 				: ProviderException.ErrorKind.BAD_REQUEST;
-		return new ProviderException(kind, null, null, providerLabel, providerLabel + ": " + redacted, redacted, throwable);
+		String userMessage = transientMessage
+				? who + " is temporarily unavailable."
+				: who + " returned an unexpected response.";
+		return new ProviderException(
+				kind, null, null, providerLabel, providerLabel + ": " + redacted, redacted, throwable, userMessage);
 	}
 
 	static ProviderException.ErrorKind classifyStatusAndBody(int status, String body) {
@@ -161,7 +297,22 @@ public final class ErrorClassifier {
 				}
 			}
 		}
-		return parseGeminiRetryInfoMs(body);
+		Long retryInfo = parseGeminiRetryInfoMs(body);
+		return retryInfo != null ? retryInfo : parseRetryInMessageMs(body);
+	}
+
+	/** Reads hints like OpenAI's "Please try again in 1.5s" or Gemini's "Please retry in 40.2s". */
+	static Long parseRetryInMessageMs(String body) {
+		if (body == null) {
+			return null;
+		}
+		Matcher m = RETRY_IN_PATTERN.matcher(body);
+		if (!m.find()) {
+			return null;
+		}
+		double value = Double.parseDouble(m.group(1));
+		double ms = "ms".equalsIgnoreCase(m.group(2)) ? value : value * 1000.0;
+		return Double.isFinite(ms) && ms >= 0 ? (long) Math.ceil(ms) : null;
 	}
 
 	static Long parseGeminiRetryInfoMs(String body) {

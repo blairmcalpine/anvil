@@ -7,6 +7,7 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParseException;
 import com.google.gson.JsonParser;
 
+import dev.anvil.core.agent.RetryPolicy;
 import dev.anvil.core.permission.PermissionDecision;
 import dev.anvil.core.permission.PermissionKind;
 import dev.anvil.core.provider.ProviderConfig;
@@ -48,7 +49,7 @@ public record AnvilConfig(
 	public static final String DEFAULT_MODEL = "gpt-4.1";
 	public static final int DEFAULT_MAX_STEPS = 20;
 	public static final int DEFAULT_CONTEXT_TOKEN_BUDGET = 32_000;
-	public static final int DEFAULT_MAX_RETRIES = 5;
+	public static final int DEFAULT_MAX_RETRIES = RetryPolicy.DEFAULT_MAX_ATTEMPTS;
 	public static final int DEFAULT_MAX_RETAINED_IMAGES = 2;
 
 	public AnvilConfig {
