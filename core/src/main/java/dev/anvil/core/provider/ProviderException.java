@@ -26,6 +26,7 @@ public final class ProviderException extends RuntimeException {
 	private final Long suggestedDelayMs;
 	private final String providerLabel;
 	private final String redactedBody;
+	private final String userMessage;
 
 	public ProviderException(
 			ErrorKind kind,
@@ -36,12 +37,34 @@ public final class ProviderException extends RuntimeException {
 			String redactedBody,
 			Throwable cause
 	) {
+		this(kind, statusCode, suggestedDelayMs, providerLabel, message, redactedBody, cause, null);
+	}
+
+	/**
+	 * @param userMessage short plain-language summary for the transcript; {@code message} stays the
+	 *     technical detail for logs. Falls back to {@code message} when blank.
+	 */
+	public ProviderException(
+			ErrorKind kind,
+			Integer statusCode,
+			Long suggestedDelayMs,
+			String providerLabel,
+			String message,
+			String redactedBody,
+			Throwable cause,
+			String userMessage
+	) {
 		super(message, cause);
 		this.kind = Objects.requireNonNull(kind, "kind must not be null");
 		this.statusCode = statusCode;
 		this.suggestedDelayMs = suggestedDelayMs;
 		this.providerLabel = providerLabel == null ? "provider" : providerLabel;
 		this.redactedBody = redactedBody == null ? "" : redactedBody;
+		this.userMessage = userMessage == null || userMessage.isBlank() ? message : userMessage;
+	}
+
+	public String userMessage() {
+		return userMessage == null ? "" : userMessage;
 	}
 
 	public ErrorKind kind() {

@@ -10,7 +10,9 @@ import dev.anvil.core.tool.ToolRegistry;
 import org.junit.jupiter.api.Test;
 
 import java.net.URI;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -97,6 +99,62 @@ class ProviderAdaptersTest {
 
 		assertThrows(IllegalStateException.class, () -> provider.parseResponse("{\"choices\":[]}"));
 		assertThrows(IllegalStateException.class, () -> provider.parseResponse("not-json"));
+	}
+
+	@Test
+	void anthropicAcceptsCallIdsFromOtherProviders() {
+		List<Message> history = List.of(
+				Message.user("look"),
+				Message.assistant(List.of(
+						new ContentBlock.ToolCall("functions.look:0", "look", new JsonObject()),
+						new ContentBlock.ToolCall("functions_look:0", "look", new JsonObject()),
+						new ContentBlock.ToolCall("toolu_01A-b", "look", new JsonObject()))),
+				Message.toolResult("functions.look:0", "look", "a", false),
+				Message.toolResult("functions_look:0", "look", "b", false),
+				Message.toolResult("toolu_01A-b", "look", "c", false));
+		JsonArray messages = new AnthropicProvider(new ProviderConfig("anthropic", "", "k", "claude-sonnet-5-6", 5))
+				.buildRequestBody(new LlmRequest("", history, List.of(), 64)).getAsJsonArray("messages");
+
+		Set<String> ids = new HashSet<>();
+		for (int i = 0; i < 3; i++) {
+			String sent = messages.get(1).getAsJsonObject().getAsJsonArray("content").get(i)
+					.getAsJsonObject().get("id").getAsString();
+			assertTrue(sent.matches("[a-zA-Z0-9_-]+"), sent);
+			assertEquals(sent, messages.get(2).getAsJsonObject().getAsJsonArray("content").get(i)
+					.getAsJsonObject().get("tool_use_id").getAsString());
+			ids.add(sent);
+		}
+		assertEquals(3, ids.size());
+		assertTrue(ids.contains("toolu_01A-b"));
+	}
+
+	@Test
+	void openRouterSendsGeminiItsReasoningBack() {
+		var acc = new OpenAiCompatibleProvider.OpenAiStreamAccumulator(null, "openrouter:google/gemini-3.8-flash");
+		acc.accept("{\"choices\":[{\"delta\":{\"reasoning_details\":[{\"type\":\"reasoning.text\",\"text\":\"Pl\",\"index\":0}]}}]}");
+		acc.accept("{\"choices\":[{\"delta\":{\"reasoning_details\":[{\"type\":\"reasoning.text\",\"text\":\"an\",\"index\":0,"
+				+ "\"signature\":\"S\"},{\"type\":\"reasoning.encrypted\",\"data\":\"E\",\"index\":1}]}}]}");
+		acc.accept("{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"look\"}}]},"
+				+ "\"finish_reason\":\"tool_calls\"}]}");
+		LlmRequest request = new LlmRequest("", List.of(
+				Message.user("look"), Message.assistant(acc.build().blocks()),
+				Message.toolResult("c1", "look", "ok", false)), List.of(), 64);
+
+		assertEquals("[{\"type\":\"reasoning.text\",\"text\":\"Plan\",\"index\":0,\"signature\":\"S\"},"
+						+ "{\"type\":\"reasoning.encrypted\",\"data\":\"E\",\"index\":1}]",
+				openRouter("google/gemini-3.8-flash", request).get("reasoning_details").toString());
+		assertFalse(openRouter("anthropic/claude-sonnet-5.6", request).has("reasoning_details"));
+	}
+
+	private static JsonObject openRouter(String model, LlmRequest request) {
+		return new OpenAiCompatibleProvider(new ProviderConfig("openrouter", "", "k", model, 5))
+				.buildRequestBody(request).getAsJsonArray("messages").get(1).getAsJsonObject();
+	}
+
+	@Test
+	void geminiOverflowIsRecognised() {
+		assertEquals(ProviderException.ErrorKind.CONTEXT_OVERFLOW, ErrorClassifier.classifyStatusAndBody(400,
+				"The input token count (1200000) exceeds the maximum number of tokens allowed (1048576)."));
 	}
 
 	@Test

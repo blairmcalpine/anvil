@@ -1,9 +1,12 @@
 package dev.anvil.core.provider;
 
+import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.google.gson.JsonSyntaxException;
+
+import dev.anvil.core.message.ContentBlock;
 
 import java.io.BufferedReader;
 import java.io.IOException;
@@ -12,14 +15,17 @@ import java.io.InputStreamReader;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.net.http.HttpTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.Locale;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 
 /**
@@ -92,17 +98,64 @@ final class ProviderHttpHelper {
 	}
 
 	/**
+	 * Builds a call from the model's raw argument text. Bad JSON is the model's mistake, so it is kept on
+	 * the call for the loop to report back, rather than thrown: an exception would end the turn, and its
+	 * text could be mistaken for a transient error.
+	 */
+	static ContentBlock.ToolCall toolCall(String id, String name, String rawArgs, String thoughtSignature) {
+		if (rawArgs == null || rawArgs.isBlank()) {
+			return new ContentBlock.ToolCall(id, name, new JsonObject(), thoughtSignature);
+		}
+		try {
+			JsonElement parsed = JsonParser.parseString(rawArgs);
+			if (parsed.isJsonObject()) {
+				return new ContentBlock.ToolCall(id, name, parsed.getAsJsonObject(), thoughtSignature);
+			}
+			// Some models encode the object twice.
+			if (parsed.isJsonPrimitive() && parsed.getAsJsonPrimitive().isString()) {
+				JsonElement inner = JsonParser.parseString(parsed.getAsString());
+				if (inner.isJsonObject()) {
+					return new ContentBlock.ToolCall(id, name, inner.getAsJsonObject(), thoughtSignature);
+				}
+			}
+		} catch (JsonSyntaxException e) {
+			// Reported below.
+		}
+		return new ContentBlock.ToolCall(
+				id, name, new JsonObject(), thoughtSignature, "not a valid JSON object: " + truncateBody(rawArgs));
+	}
+
+	/**
 	 * Executes an HTTP request and invokes {@code onDataLine} for every SSE {@code data: ...} payload.
 	 * Non-2xx responses are buffered and routed through {@link ErrorClassifier#fromHttpResponse} so
 	 * retries, {@code Retry-After}, Gemini {@code RetryInfo}, and secret redaction work identically.
 	 */
-	static void streamSse(
+	static boolean streamSse(
 			HttpClient client,
 			HttpRequest request,
 			AtomicBoolean cancelled,
 			String providerLabel,
 			String apiKey,
 			Consumer<String> onDataLine
+	) throws IOException, InterruptedException {
+		Duration idle = request.timeout().orElse(Duration.ofSeconds(ProviderConfig.DEFAULT_TIMEOUT_SECONDS));
+		return streamSse(client, request, cancelled, providerLabel, apiKey, onDataLine, idle.toMillis());
+	}
+
+	/**
+	 * @param idleTimeoutMs how long the body may go without a line before the stream counts as stalled.
+	 *     {@link HttpRequest#timeout} only covers the wait for headers, so without this a provider that
+	 *     stops sending mid-stream would hang the run until the player presses Stop.
+	 * @return whether the stream ended with the {@code [DONE]} marker some providers send
+	 */
+	static boolean streamSse(
+			HttpClient client,
+			HttpRequest request,
+			AtomicBoolean cancelled,
+			String providerLabel,
+			String apiKey,
+			Consumer<String> onDataLine,
+			long idleTimeoutMs
 	) throws IOException, InterruptedException {
 		if (cancelled != null && cancelled.get()) {
 			throw new CancellationException(providerLabel + " request cancelled before sending");
@@ -152,53 +205,64 @@ final class ProviderHttpHelper {
 
 		InputStream stream = response.body();
 		AtomicBoolean done = new AtomicBoolean(false);
-		AtomicBoolean watcherClosed = new AtomicBoolean(false);
-		Thread cancelWatcher = null;
-		if (cancelled != null) {
-			cancelWatcher = Thread.ofVirtual().name(providerLabel + "-sse-cancel").start(() -> {
-				while (!done.get()) {
-					if (cancelled.get()) {
-						watcherClosed.set(true);
-						try {
-							stream.close();
-						} catch (IOException ignored) {
-							// Closing unblocks reader.readLine().
-						}
-						return;
-					}
+		AtomicBoolean watcherCancelled = new AtomicBoolean(false);
+		AtomicBoolean stalled = new AtomicBoolean(false);
+		AtomicLong lastLineNs = new AtomicLong(System.nanoTime());
+		long idleNs = Math.max(1, idleTimeoutMs) * 1_000_000L;
+		Thread watcher = Thread.ofVirtual().name(providerLabel + "-sse-watch").start(() -> {
+			while (!done.get()) {
+				boolean cancel = cancelled != null && cancelled.get();
+				boolean idle = System.nanoTime() - lastLineNs.get() > idleNs;
+				if (cancel || idle) {
+					(cancel ? watcherCancelled : stalled).set(true);
 					try {
-						Thread.sleep(CANCEL_POLL_MS);
-					} catch (InterruptedException e) {
-						return;
+						stream.close();
+					} catch (IOException ignored) {
+						// Closing unblocks reader.readLine().
 					}
+					return;
 				}
-			});
-		}
+				try {
+					Thread.sleep(CANCEL_POLL_MS);
+				} catch (InterruptedException e) {
+					return;
+				}
+			}
+		});
 
+		boolean sawDone = false;
 		try (BufferedReader reader = new BufferedReader(new InputStreamReader(stream, StandardCharsets.UTF_8))) {
 			String line;
 			while ((line = reader.readLine()) != null) {
+				lastLineNs.set(System.nanoTime());
 				if (cancelled != null && cancelled.get()) {
 					throw new CancellationException(providerLabel + " stream cancelled");
 				}
 				if (line.startsWith("data:")) {
 					String payload = line.substring(5).trim();
-					if (!payload.isEmpty() && !"[DONE]".equals(payload)) {
+					if ("[DONE]".equals(payload)) {
+						sawDone = true;
+					} else if (!payload.isEmpty()) {
 						onDataLine.accept(payload);
 					}
 				}
 			}
 		} catch (IOException e) {
-			if (watcherClosed.get()) {
-				throw new CancellationException(providerLabel + " stream cancelled");
+			if (!watcherCancelled.get() && !stalled.get()) {
+				throw e;
 			}
-			throw e;
 		} finally {
 			done.set(true);
-			if (cancelWatcher != null) {
-				cancelWatcher.interrupt();
-			}
+			watcher.interrupt();
 		}
+		if (watcherCancelled.get()) {
+			throw new CancellationException(providerLabel + " stream cancelled");
+		}
+		if (stalled.get()) {
+			throw new HttpTimeoutException(
+					providerLabel + " stream stalled: no data for " + Math.max(1, idleTimeoutMs / 1000) + "s");
+		}
+		return sawDone;
 	}
 
 	private record StringBodyResponse(HttpResponse<InputStream> delegate, String body)
@@ -239,6 +303,24 @@ final class ProviderHttpHelper {
 		}
 	}
 
+	/**
+	 * Whether a request failed because of its thinking settings or replayed thinking blocks. The adapter
+	 * then sends it once more without either: losing visible reasoning beats failing the run.
+	 */
+	static boolean isThinkingRejected(ProviderException e) {
+		String body = e.redactedBody().toLowerCase(Locale.ROOT);
+		return e.kind() == ProviderException.ErrorKind.BAD_REQUEST
+				&& (body.contains("thinking") || body.contains("thoughts") || body.contains("reasoning")
+						|| body.contains("encrypted_content")
+						|| body.contains("bound to a different conversation"));
+	}
+
+	/** Whether a request failed because of its effort setting, which not every server words as "reasoning". */
+	static boolean isEffortRejected(ProviderException e) {
+		return e.kind() == ProviderException.ErrorKind.BAD_REQUEST
+				&& e.redactedBody().toLowerCase(Locale.ROOT).contains("effort");
+	}
+
 	static String truncateBody(String body) {
 		if (body == null || body.isBlank()) {
 			return "<empty body>";
@@ -271,6 +353,14 @@ final class ProviderHttpHelper {
 		}
 		JsonElement elem = obj.get(key);
 		return elem.isJsonPrimitive() ? elem.getAsString() : fallback;
+	}
+
+	static JsonObject optionalObject(JsonObject obj, String key) {
+		return obj != null && obj.has(key) && obj.get(key).isJsonObject() ? obj.getAsJsonObject(key) : new JsonObject();
+	}
+
+	static JsonArray optionalArray(JsonObject obj, String key) {
+		return obj != null && obj.has(key) && obj.get(key).isJsonArray() ? obj.getAsJsonArray(key) : new JsonArray();
 	}
 
 	static int optionalInt(JsonObject obj, String key, int fallback) {

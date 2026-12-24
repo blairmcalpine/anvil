@@ -1,16 +1,21 @@
 package dev.anvil.mod.ui;
 
-import dev.anvil.core.message.ContentBlock;
 import dev.anvil.mod.bridge.AnvilRuntime;
 import dev.anvil.mod.bridge.SessionTab;
 import dev.anvil.mod.bridge.UndoHistory;
+import dev.anvil.mod.ui.TranscriptRows.BubbleRow;
+import dev.anvil.mod.ui.TranscriptRows.ChipRow;
+import dev.anvil.mod.ui.TranscriptRows.GapRow;
+import dev.anvil.mod.ui.TranscriptRows.ImageRow;
+import dev.anvil.mod.ui.TranscriptRows.ImageSlot;
+import dev.anvil.mod.ui.TranscriptRows.RenderRow;
+import dev.anvil.mod.ui.TranscriptRows.RowAction;
+import dev.anvil.mod.ui.TranscriptRows.TextRow;
 
 import net.minecraft.client.Minecraft;
-import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.gui.GuiPipeline;
 import net.minecraft.client.gui.components.Button;
-import net.minecraft.client.gui.components.EditBox;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.input.KeyEvent;
 import net.minecraft.client.input.MouseButtonEvent;
@@ -18,10 +23,9 @@ import net.minecraft.network.chat.Component;
 import net.minecraft.util.FormattedCharSequence;
 
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.Set;
+import java.util.function.Supplier;
 
 /**
  * Dedicated in-game chat and control screen for Anvil.
@@ -32,13 +36,9 @@ public final class AnvilScreen extends Screen {
 	private static final int PADDING = 10;
 	private static final int HEADER_HEIGHT = 24;
 	private static final int TAB_BAR_HEIGHT = 16;
-	private static final int BANNER_TOP = PADDING + HEADER_HEIGHT + TAB_BAR_HEIGHT + 4;
-	private static final int FOOTER_HEIGHT = 64;
-	private static final int MAX_IMAGE_WIDTH = 260;
-	private static final int MAX_IMAGE_HEIGHT = 195;
-	private static final int IMAGE_PADDING_Y = 4;
+	private static final int TRANSCRIPT_TOP = PADDING + HEADER_HEIGHT + TAB_BAR_HEIGHT + 4;
+	private static final int BUTTON_GAP = 4;
 	private static final int IMAGE_INDENT = 18;
-	private static final int DETAIL_INDENT = 18;
 	private static final int NO_ENTRY = -1;
 	private static final int NO_TAB = 0;
 
@@ -50,24 +50,31 @@ public final class AnvilScreen extends Screen {
 	private static final int COLOR_USER_TEXT = 0xFFF1F5F9;
 	private static final int COLOR_USER_BUBBLE = 0xFF1E3A4F;
 	private static final int COLOR_USER_BUBBLE_BORDER = 0xFF3B6E8F;
-	private static final int COLOR_ASSISTANT = 0xFFE2E8F0;
-	private static final int COLOR_TOOL = 0xFF94A3B8;
-	private static final int COLOR_TOOL_ARGS = 0xFF64748B;
 	private static final int COLOR_TOOL_HOVER = 0x33FFFFFF;
 	private static final int COLOR_TOOL_DETAIL = 0xFFCBD5E1;
 	private static final int COLOR_RETRY = 0xFFFDE047;
 	private static final int COLOR_ERROR = 0xFFF87171;
-	private static final int COLOR_SYSTEM = 0xFFC4B5FD;
+	private static final int COLOR_ERROR_BG = 0x332A0F12;
+	private static final int COLOR_ERROR_EDGE = 0xFFB91C1C;
+	private static final int COLOR_LINK = 0xFF60A5FA;
+	private static final int COLOR_BANNER = 0xF02A2414;
+	private static final int COLOR_BANNER_EDGE = 0xFFCA8A04;
 	private static final int COLOR_TAB = 0xFF252B34;
 	private static final int COLOR_TAB_ACTIVE = 0xFF1E3A4F;
 	private static final int COLOR_TAB_ACCENT = 0xFF60A5FA;
 
 	private final AnvilRuntime runtime;
-	private final Map<Integer, TabView> tabViews = new HashMap<>();
 	private int shownTabId = NO_TAB;
 	private int firstVisibleTab = 0;
 	private TranscriptStore.PendingApproval shownApproval;
-	private EditBox inputBox;
+	/** First line of a long approval prompt that is in view. */
+	private int approvalScroll;
+	private int approvalTop;
+	private int approvalBottom;
+	private PromptBox prompt;
+	private final QueuedMessagesPanel queuedPanel = new QueuedMessagesPanel();
+	private final CopyChip copyChip = new CopyChip();
+	private TranscriptRows transcriptRows;
 	private Button sendButton;
 	private Button stopButton;
 	private Button resumeButton;
@@ -97,54 +104,69 @@ public final class AnvilScreen extends Screen {
 	protected void init() {
 		int panelX = PADDING;
 		int panelW = this.width - PADDING * 2;
-		int inputY = this.height - FOOTER_HEIGHT + 6;
-		int btnY = inputY + 24;
+		ComposerLayout.Plan plan = ComposerLayout.plan(this.height, TRANSCRIPT_TOP, 1, -1, 0);
+		// The window or font may have changed, so wrap from scratch.
+		this.transcriptRows = new TranscriptRows();
 
-		saveDraft();
-		this.inputBox = new EditBox(this.font, panelX + 6, inputY, panelW - 12, 18, Component.literal("Prompt"));
-		this.inputBox.setMaxLength(1_000);
-		this.inputBox.setHint(Component.literal("Ask Anvil (or type a follow-up while running)..."));
-		addRenderableWidget(this.inputBox);
+		this.prompt = new PromptBox(this.font, panelX + 6, plan.inputY(), panelW - 12, plan.inputHeight(),
+				Component.literal("Ask Anvil (Shift+Enter for a new line)"));
+		this.prompt.onChange(text -> {
+			ui().setDraft(text);
+			ui().history().edited(text);
+		});
+		addRenderableWidget(this.prompt.widget());
 		this.shownTabId = NO_TAB;
 		syncActiveTab();
-		setInitialFocus(this.inputBox);
+		setInitialFocus(this.prompt.widget());
+		addRenderableWidget(ModelScreen.headerButton(this.font, panelX + 16 + this.font.width("Anvil"), PADDING + 3,
+				panelW / 2, runtime, this));
 
 		int x = panelX + 6;
+		int btnY = plan.buttonsY();
+		int[] widths = ComposerLayout.fitWidths(panelW - 12, BUTTON_GAP, 54, 48, 60, 38, 38, 48, 58, 52);
 		this.sendButton = addRenderableWidget(Button.builder(Component.literal("Send"), b -> submitInput())
-				.bounds(x, btnY, 54, 18).build());
-		x += 58;
+				.bounds(x, btnY, widths[0], 18).build());
+		x += widths[0] + BUTTON_GAP;
 		this.stopButton = addRenderableWidget(Button.builder(Component.literal("Stop"), b -> runtime.stop())
-				.bounds(x, btnY, 48, 18).build());
-		x += 52;
+				.bounds(x, btnY, widths[1], 18).build());
+		x += widths[1] + BUTTON_GAP;
 		this.resumeButton = addRenderableWidget(Button.builder(Component.literal("Resume"), b -> runtime.resume())
-				.bounds(x, btnY, 60, 18).build());
-		x += 64;
-		addRenderableWidget(Button.builder(Component.literal("Undo"), b -> triggerUndo())
-				.bounds(x, btnY, 48, 18).build());
-		x += 52;
+				.bounds(x, btnY, widths[2], 18).build());
+		x += widths[2] + BUTTON_GAP;
+		addRenderableWidget(Button.builder(Component.literal("Undo"), b -> revertWorld(runtime::undo))
+				.bounds(x, btnY, widths[3], 18).build());
+		x += widths[3] + BUTTON_GAP;
+		addRenderableWidget(Button.builder(Component.literal("Redo"), b -> revertWorld(runtime::redo))
+				.bounds(x, btnY, widths[4], 18).build());
+		x += widths[4] + BUTTON_GAP;
 		addRenderableWidget(Button.builder(Component.literal("Clear"), b -> {
 			TranscriptImageCache.clear();
 			runtime.clearHistory();
 			followTail();
-		}).bounds(x, btnY, 48, 18).build());
-		x += 52;
+		}).bounds(x, btnY, widths[5], 18).build());
+		x += widths[5] + BUTTON_GAP;
 		addRenderableWidget(Button.builder(Component.literal("Settings"),
-				b -> Minecraft.getInstance().gui.setScreen(new AnvilSettingsScreen(runtime, this)))
-				.bounds(x, btnY, 58, 18).build());
+				b -> openSettings())
+				.bounds(x, btnY, widths[6], 18).build());
+		x += widths[6] + BUTTON_GAP;
+		addRenderableWidget(Button.builder(Component.literal("History"),
+				b -> Minecraft.getInstance().gui.setScreen(new AnvilSessionsScreen(runtime, this)))
+				.bounds(x, btnY, widths[7], 18).build());
 
+		int bannerButtonY = plan.bannerTop() + 4;
 		this.allowButton = addRenderableWidget(Button.builder(Component.literal("Allow"),
 				b -> resolveShownApproval(true))
-				.bounds(panelX + panelW - 176, BANNER_TOP + 4, 52, 18).build());
+				.bounds(panelX + panelW - 176, bannerButtonY, 52, 18).build());
 		this.alwaysAllowButton = addRenderableWidget(Button.builder(Component.literal("Always"),
 				b -> {
 					if (shownApproval != null) {
-						runtime.allowCategoryPermanently(shownApproval);
+						runtime.allowAlways(shownApproval);
 					}
 				})
-				.bounds(panelX + panelW - 120, BANNER_TOP + 4, 56, 18).build());
-		this.denyButton = addRenderableWidget(Button.builder(Component.literal("Deny"),
-				b -> resolveShownApproval(false))
-				.bounds(panelX + panelW - 60, BANNER_TOP + 4, 54, 18).build());
+				.bounds(panelX + panelW - 120, bannerButtonY, 56, 18).build());
+		this.denyButton = addRenderableWidget(Button.builder(Component.literal("Skip"),
+				b -> skipShownApproval())
+				.bounds(panelX + panelW - 60, bannerButtonY, 54, 18).build());
 		this.allowButton.setVisible(false);
 		this.allowButton.active = false;
 		this.alwaysAllowButton.setVisible(false);
@@ -161,70 +183,92 @@ public final class AnvilScreen extends Screen {
 		int panelH = this.height - PADDING * 2;
 		syncActiveTab();
 		TranscriptStore store = runtime.activeTab().content().transcript();
-		TabView view = tabViews.get(shownTabId);
 
 		graphics.fill(panelX, panelY, panelX + panelW, panelY + panelH, COLOR_BG);
 		graphics.fill(panelX, panelY, panelX + panelW, panelY + HEADER_HEIGHT, COLOR_PANEL);
 		graphics.fill(panelX, panelY + HEADER_HEIGHT - 1, panelX + panelW, panelY + HEADER_HEIGHT, COLOR_BORDER);
 
-		// Header: title + live status + token count.
+		// Header: title + context size. What the agent is doing lives at the bottom of the transcript.
 		graphics.text(this.font, "Anvil", panelX + 8, panelY + 8, COLOR_HEADER_TEXT, false);
-		String statusText = store.status();
 		int tokens = store.estimatedTokens();
-		String meta = tokens > 0 ? statusText + "  |  ~" + tokens + " tok" : statusText;
-		graphics.text(
-				this.font,
-				meta,
-				panelX + panelW - 8 - this.font.width(meta),
-				panelY + 8,
-				COLOR_MUTED,
-				false
-		);
+		if (tokens > 0) {
+			String meta = TranscriptLayout.contextLabel(tokens, runtime.contextTokenBudget());
+			graphics.text(this.font, meta, panelX + panelW - 8 - this.font.width(meta), panelY + 8, COLOR_MUTED, false);
+		}
 
 		drawTabBar(graphics);
 
 		TranscriptStore.PendingApproval approval = store.pendingApproval();
+		if (approval != this.shownApproval) {
+			this.approvalScroll = 0;
+		}
 		this.shownApproval = approval;
 		boolean hasApproval = approval != null;
 		this.allowButton.setVisible(hasApproval);
 		this.allowButton.active = hasApproval;
-		this.alwaysAllowButton.setVisible(hasApproval);
-		this.alwaysAllowButton.active = hasApproval;
+		boolean offerAlways = hasApproval && !approval.always().isEmpty();
+		this.alwaysAllowButton.setVisible(offerAlways);
+		this.alwaysAllowButton.active = offerAlways;
 		this.denyButton.setVisible(hasApproval);
 		this.denyButton.active = hasApproval;
 
-		int transcriptTop = BANNER_TOP;
+		ui().queue().mergeReturned(this.prompt.value()).ifPresent(this.prompt::setValue);
+		List<MessageQueue.Queued> queued = ui().queue().pending();
+		List<FormattedCharSequence> approvalLines = hasApproval ? approvalLines(approval, panelW) : List.of();
+		ComposerLayout.Plan plan = ComposerLayout.plan(
+				this.height,
+				TRANSCRIPT_TOP,
+				this.prompt.lineCount(),
+				hasApproval ? approvalLines.size() : -1,
+				queued.size());
+		this.prompt.setBounds(plan.inputY(), plan.inputHeight());
+		this.allowButton.setY(plan.bannerTop() + 4);
+		this.alwaysAllowButton.setY(plan.bannerTop() + 4);
+		this.denyButton.setY(plan.bannerTop() + 4);
+		int transcriptTop = TRANSCRIPT_TOP;
+		int transcriptBottom = plan.transcriptBottom();
 		if (hasApproval) {
-			int bannerH = 26;
-			graphics.fill(panelX + 4, transcriptTop, panelX + panelW - 4, transcriptTop + bannerH, 0xE63B2F12);
-			String prompt = "Approve " + approval.toolName() + " (" + approval.kind() + ")?";
-			int maxPromptW = Math.max(40, panelW - 192);
-			String clipped = this.font.plainSubstrByWidth(prompt, maxPromptW);
-			graphics.text(this.font, clipped, panelX + 10, transcriptTop + 9, COLOR_RETRY, false);
-			transcriptTop += bannerH + 4;
+			drawApprovalBanner(graphics, approval, approvalLines, plan, panelX, panelW);
 		}
-
-		int transcriptBottom = this.height - FOOTER_HEIGHT;
+		this.queuedPanel.draw(graphics, this.font, queued, plan.queueRows(), panelX + 8, panelX + panelW - 6,
+				plan.queueTop(), mouseX, mouseY);
 		int contentLeft = panelX + 8;
 		int transcriptWidth = panelW - 16;
 
 		// Build wrapped rows (text + inline images) from transcript entries.
 		List<TranscriptStore.Entry> entries = store.snapshotEntries();
 		Set<Long> expanded = store.snapshotExpanded();
+		boolean running = runtime.isRunning();
+		RowAction resumeAction = !running && runtime.canResume() ? RowAction.RESUME : RowAction.NONE;
 
-		List<RenderRow> rows = buildRows(this.font, entries, expanded, contentLeft, transcriptWidth);
+		List<RenderRow> rows = this.transcriptRows.build(
+				this.font, entries, expanded, contentLeft, transcriptWidth, resumeAction);
+		if (Welcome.isShown(entries, running, runtime.canResume())) {
+			rows.addAll(TranscriptRows.welcome(this.font, transcriptWidth, runtime.needsApiKey()));
+		}
+		String activity = TranscriptLayout.activityLine(store.activity(), System.currentTimeMillis());
+		if (!activity.isEmpty()) {
+			int color = store.activity().kind() == TranscriptStore.ActivityKind.RETRYING ? COLOR_RETRY : COLOR_MUTED;
+			rows.add(new GapRow(TranscriptLayout.activityGap(entries.isEmpty() ? null : entries.getLast().kind())));
+			String clipped = ScreenText.clip(this.font, activity, transcriptWidth);
+			rows.add(new TextRow(NO_ENTRY, RowAction.NONE, Component.literal(clipped).getVisualOrderText(), color, 0));
+		}
 		int totalHeight = 0;
 		for (RenderRow row : rows) {
 			totalHeight += row.height();
 		}
 		int viewHeight = Math.max(1, transcriptBottom - transcriptTop - 4);
 		int maxScrollPx = Math.max(0, totalHeight - viewHeight);
+		ScrollPosition scroll = ui().scroll();
+		// Read before resolving, which moves a following view to the new tail.
+		boolean wasFollowing = scroll.isFollowing();
+		int wasTopPx = scroll.top();
+		scroll.resolve(maxScrollPx);
 		if (toggledEntryId != NO_ENTRY) {
-			view.scrollOffsetPx = offsetAfterToggle(view, rows, toggledEntryId, viewHeight, maxScrollPx);
+			revealToggled(scroll, rows, toggledEntryId, wasFollowing, wasTopPx, viewHeight, maxScrollPx);
 			toggledEntryId = NO_ENTRY;
 		}
-		view.scrollOffsetPx = Math.max(0, Math.min(view.scrollOffsetPx, maxScrollPx));
-		view.lastScrollTopPx = maxScrollPx - view.scrollOffsetPx;
+		int scrollTopPx = scroll.top();
 
 		lastTranscriptLeft = panelX + 6;
 		lastTranscriptRight = panelX + panelW - 6;
@@ -232,20 +276,36 @@ public final class AnvilScreen extends Screen {
 		lastTranscriptBottom = transcriptBottom;
 		toolHitBoxes.clear();
 
-		int y = totalHeight > viewHeight
-				? transcriptTop + 2 - (maxScrollPx - view.scrollOffsetPx)
-				: transcriptTop + 2;
+		int y = transcriptTop + 2 - scrollTopPx;
 
 		graphics.enableScissor(lastTranscriptLeft, transcriptTop, lastTranscriptRight, transcriptBottom);
+		long runningId = NO_ENTRY;
+		int runningTop = 0;
+		long hoveredId = NO_ENTRY;
+		int hoveredTop = 0;
 		for (RenderRow row : rows) {
 			int rowH = row.height();
 			int rowBottom = y + rowH;
+			if (row.entryId() != runningId) {
+				runningId = row.entryId();
+				runningTop = y;
+			}
+			if (isOverTranscript(mouseX, mouseY) && mouseY >= y && mouseY < rowBottom) {
+				hoveredId = runningId;
+				// Stays in view while the top of a long reply is scrolled off.
+				hoveredTop = Math.max(transcriptTop + 2, runningTop);
+			}
 			if (rowBottom >= transcriptTop && y <= transcriptBottom) {
 				switch (row) {
 					case TextRow textRow -> {
-						if (textRow.clickable()) {
+						if (textRow.card()) {
+							graphics.fill(contentLeft - 3, y, lastTranscriptRight - 2, rowBottom, COLOR_ERROR_BG);
+							graphics.fill(contentLeft - 3, y, contentLeft - 1, rowBottom, COLOR_ERROR_EDGE);
+						}
+						if (textRow.action() != RowAction.NONE) {
 							ToolHitBox hit = new ToolHitBox(
 									textRow.entryId(),
+									textRow.action(),
 									Math.max(transcriptTop, y),
 									Math.min(transcriptBottom, rowBottom)
 							);
@@ -257,7 +317,21 @@ public final class AnvilScreen extends Screen {
 						graphics.text(this.font, textRow.text(), contentLeft + textRow.indent(), y, textRow.color(), false);
 					}
 					case BubbleRow bubbleRow -> drawBubble(graphics, bubbleRow, y);
+					case ChipRow chip -> {
+						ToolHitBox hit = new ToolHitBox(
+								chip.entryId(),
+								chip.action(),
+								Math.max(transcriptTop, y),
+								Math.min(transcriptBottom, rowBottom - 3));
+						toolHitBoxes.add(hit);
+						boolean over = isOverTranscript(mouseX, mouseY) && hit.contains(mouseY);
+						graphics.fill(contentLeft, y, contentLeft + chip.width(), rowBottom - 3,
+								over ? COLOR_TAB_ACTIVE : COLOR_TAB);
+						graphics.text(this.font, chip.text(), contentLeft + 7, y + 4, COLOR_LINK, false);
+					}
 					case GapRow gap -> {
+					}
+					case ImageSlot slot -> {
 					}
 					case ImageRow imgRow -> {
 						int imgX = contentLeft + IMAGE_INDENT;
@@ -286,15 +360,26 @@ public final class AnvilScreen extends Screen {
 			}
 			y = rowBottom;
 		}
+		drawCopyChip(graphics, entries, hoveredId, hoveredTop);
 		graphics.disableScissor();
 
 		// Update button enabled states dynamically.
-		boolean running = runtime.isRunning();
 		this.stopButton.active = running;
 		this.resumeButton.active = runtime.canResume();
-		this.sendButton.setMessage(Component.literal(running ? "Steer" : "Send"));
+		this.sendButton.setMessage(Component.literal(running ? "Queue" : "Send"));
 
 		super.extractRenderState(graphics);
+	}
+
+	private void drawCopyChip(
+			GuiGraphicsExtractor graphics, List<TranscriptStore.Entry> entries, long hoveredId, int hoveredTop) {
+		this.copyChip.reset();
+		entries.stream()
+				.filter(entry -> entry.id() == hoveredId)
+				.findFirst()
+				.flatMap(TranscriptLayout::copyText)
+				.ifPresent(text -> this.copyChip.draw(
+						graphics, this.font, hoveredId, text, lastTranscriptRight - 2, hoveredTop, mouseX, mouseY));
 	}
 
 	private TabBarLayout tabBarLayout(int tabCount) {
@@ -372,7 +457,6 @@ public final class AnvilScreen extends Screen {
 			case CLOSE -> {
 				int closedId = tabs.get(hit.index()).id();
 				runtime.closeTab(closedId);
-				tabViews.remove(closedId);
 			}
 			case PREVIOUS -> runtime.switchTab(tabs.get(Math.max(0, activeIndex - 1)).id());
 			case NEXT -> runtime.switchTab(tabs.get(Math.min(tabs.size() - 1, activeIndex + 1)).id());
@@ -382,7 +466,7 @@ public final class AnvilScreen extends Screen {
 			}
 		}
 		syncActiveTab();
-		setFocused(this.inputBox);
+		setFocused(this.prompt.widget());
 		return true;
 	}
 
@@ -392,22 +476,15 @@ public final class AnvilScreen extends Screen {
 		if (activeId == shownTabId) {
 			return;
 		}
-		saveDraft();
 		shownTabId = activeId;
-		this.inputBox.setValue(tabViews.computeIfAbsent(activeId, id -> new TabView()).draft);
+		this.prompt.setValue(ui().draft());
 		toggledEntryId = NO_ENTRY;
 		toolHitBoxes.clear();
+		queuedPanel.clear();
 		shownApproval = null;
 		this.allowButton = hide(this.allowButton);
 		this.alwaysAllowButton = hide(this.alwaysAllowButton);
 		this.denyButton = hide(this.denyButton);
-	}
-
-	private void saveDraft() {
-		TabView view = tabViews.get(shownTabId);
-		if (view != null && this.inputBox != null) {
-			view.draft = this.inputBox.getValue();
-		}
 	}
 
 	private static Button hide(Button button) {
@@ -421,6 +498,66 @@ public final class AnvilScreen extends Screen {
 	private void resolveShownApproval(boolean allowed) {
 		if (shownApproval != null) {
 			shownApproval.resolve(allowed);
+		}
+	}
+
+	/** Anything already typed goes to the model as the reason for skipping. */
+	private void skipShownApproval() {
+		if (shownApproval != null) {
+			shownApproval.deny(ui().draft());
+			this.prompt.setValue("");
+			ui().setDraft("");
+		}
+	}
+
+	private List<FormattedCharSequence> approvalLines(TranscriptStore.PendingApproval approval, int panelW) {
+		List<FormattedCharSequence> lines = new ArrayList<>();
+		for (String detail : approval.details()) {
+			lines.addAll(this.font.split(Component.literal(detail), Math.max(40, panelW - 24)));
+		}
+		return lines;
+	}
+
+	/** Lists what will run above the question and buttons, just above where the player is typing. */
+	private void drawApprovalBanner(
+			GuiGraphicsExtractor graphics,
+			TranscriptStore.PendingApproval approval,
+			List<FormattedCharSequence> lines,
+			ComposerLayout.Plan plan,
+			int panelX,
+			int panelW
+	) {
+		int questionTop = plan.bannerTop();
+		int questionBottom = questionTop + ComposerLayout.BANNER_HEIGHT;
+		int left = panelX + 4;
+		int right = panelX + panelW - 4;
+
+		int total = lines.size();
+		int shown = Math.min(total, plan.approvalLines());
+		this.approvalScroll = Math.max(0, Math.min(this.approvalScroll, total - shown));
+		lines = lines.subList(this.approvalScroll, this.approvalScroll + shown);
+
+		int top = plan.approvalTop();
+		this.approvalTop = top;
+		this.approvalBottom = questionBottom;
+		graphics.fill(left, top, right, questionBottom, COLOR_BANNER);
+		graphics.fill(left, top, right, top + 1, COLOR_BANNER_EDGE);
+		graphics.fill(left, top, left + 2, questionBottom, COLOR_BANNER_EDGE);
+		int y = top + 5;
+		for (FormattedCharSequence line : lines) {
+			graphics.text(this.font, line, left + 8, y, COLOR_TOOL_DETAIL, false);
+			y += TranscriptLayout.LINE_HEIGHT;
+		}
+
+		String question = "Allow " + approval.toolName() + "?";
+		int maxQuestionW = Math.max(40, panelW - 192);
+		boolean scrolls = shown < total;
+		graphics.text(this.font, ScreenText.clip(this.font, question, maxQuestionW), left + 8,
+				questionTop + (scrolls ? 4 : 9), COLOR_RETRY, false);
+		if (scrolls) {
+			String range = TranscriptLayout.scrollRange(this.approvalScroll, shown, total);
+			graphics.text(this.font, ScreenText.clip(this.font, range, maxQuestionW), left + 8, questionTop + 15,
+					COLOR_TOOL_DETAIL, false);
 		}
 	}
 
@@ -448,17 +585,58 @@ public final class AnvilScreen extends Screen {
 		if (event.isLeftMouse() && clickTabBar(event.x(), event.y())) {
 			return true;
 		}
+		if (event.isLeftMouse() && clickQueued(event.x(), event.y())) {
+			return true;
+		}
 		if (event.isLeftMouse() && isOverTranscript(event.x(), event.y())) {
+			if (this.copyChip.click(event.x(), event.y())) {
+				return true;
+			}
 			for (int i = toolHitBoxes.size() - 1; i >= 0; i--) {
 				ToolHitBox hit = toolHitBoxes.get(i);
 				if (hit.contains(event.y())) {
-					runtime.activeTab().content().transcript().toggleExpanded(hit.entryId());
-					toggledEntryId = hit.entryId();
+					switch (hit.action()) {
+						case TOGGLE -> {
+							runtime.activeTab().content().transcript().toggleExpanded(hit.entryId());
+							toggledEntryId = hit.entryId();
+						}
+						case RESUME -> {
+							runtime.resume();
+							followTail();
+						}
+						case EXAMPLE -> {
+							this.prompt.setValue(Welcome.EXAMPLES.get((int) hit.entryId()));
+							setFocused(this.prompt.widget());
+						}
+						case SETTINGS -> Minecraft.getInstance().gui.setScreen(new ModelScreen(runtime, this));
+						case NONE -> {
+						}
+					}
 					return true;
 				}
 			}
 		}
-		return super.mouseClicked(event, doubleClick);
+		boolean handled = super.mouseClicked(event, doubleClick);
+		// A clicked button must not keep the keyboard, or the next thing typed goes nowhere.
+		if (handled && getFocused() instanceof Button && Minecraft.getInstance().gui.screen() == this) {
+			setFocused(this.prompt.widget());
+		}
+		return handled;
+	}
+
+	private boolean clickQueued(double x, double y) {
+		QueuedMessagesPanel.Hit hit = this.queuedPanel.hit(x, y).orElse(null);
+		if (hit == null) {
+			return false;
+		}
+		runtime.withdraw(hit.id()).ifPresent(message -> {
+			if (hit.action() == QueuedMessagesPanel.Action.EDIT) {
+				String draft = this.prompt.value();
+				this.prompt.setValue(draft.isBlank() ? message : message + "\n\n" + draft);
+				setFocused(this.prompt.widget());
+			}
+		});
+		return true;
 	}
 
 	@Override
@@ -475,7 +653,15 @@ public final class AnvilScreen extends Screen {
 				&& y <= lastTranscriptBottom;
 	}
 
-	private static int offsetAfterToggle(TabView view, List<RenderRow> rows, long entryId, int viewHeight, int maxScrollPx) {
+	private static void revealToggled(
+			ScrollPosition scroll,
+			List<RenderRow> rows,
+			long entryId,
+			boolean wasFollowing,
+			int wasTopPx,
+			int viewHeight,
+			int maxScrollPx
+	) {
 		int headerTop = -1;
 		int entryBottom = 0;
 		int y = 0;
@@ -487,18 +673,26 @@ public final class AnvilScreen extends Screen {
 			y += row.height();
 		}
 		if (headerTop < 0) {
-			return view.scrollOffsetPx;
+			return;
 		}
-		return TranscriptLayout.offsetAfterToggle(
-				view.scrollOffsetPx == 0, view.lastScrollTopPx, headerTop, entryBottom, viewHeight, maxScrollPx);
+		scroll.setOffsetFromBottom(TranscriptLayout.offsetAfterToggle(
+				wasFollowing, wasTopPx, headerTop, entryBottom, viewHeight, maxScrollPx));
 	}
 
 	@Override
 	public boolean keyPressed(KeyEvent event) {
+		// Before the widget sees it, which would insert a new line.
+		if (getFocused() == this.prompt.widget() && PromptBox.isSend(event)) {
+			submitInput();
+			return true;
+		}
+		if (getFocused() == this.prompt.widget() && this.prompt.recall(event, ui().history())) {
+			return true;
+		}
 		if (super.keyPressed(event)) {
 			return true;
 		}
-		if (event.isConfirmation()) {
+		if (PromptBox.isSend(event)) {
 			submitInput();
 			return true;
 		}
@@ -507,21 +701,34 @@ public final class AnvilScreen extends Screen {
 
 	@Override
 	public boolean mouseScrolled(double mouseX, double mouseY, double scrollX, double scrollY) {
-		toggledEntryId = NO_ENTRY;
-		TabView view = tabViews.get(shownTabId);
-		view.scrollOffsetPx += (int) Math.round(scrollY * TranscriptLayout.LINE_HEIGHT * 2.0);
-		if (view.scrollOffsetPx < 0) {
-			view.scrollOffsetPx = 0;
+		if (this.prompt.widget().isMouseOver(mouseX, mouseY)) {
+			return this.prompt.widget().mouseScrolled(mouseX, mouseY, scrollX, scrollY);
 		}
+		if (this.shownApproval != null && mouseY >= this.approvalTop && mouseY < this.approvalBottom) {
+			// Clamped when drawn, where the number of lines is known.
+			this.approvalScroll -= (int) Math.signum(scrollY) * 3;
+			return true;
+		}
+		toggledEntryId = NO_ENTRY;
+		ui().scroll().scrollBy(-(int) Math.round(scrollY * TranscriptLayout.LINE_HEIGHT * 2.0));
 		return true;
 	}
 
+	private void openSettings() {
+		Minecraft.getInstance().gui.setScreen(new AnvilSettingsScreen(runtime, this));
+	}
+
 	private void submitInput() {
-		String value = this.inputBox.getValue().trim();
-		if (value.isEmpty()) {
+		String value = this.prompt.value().strip();
+		List<TranscriptStore.Entry> entries = runtime.activeTab().content().transcript().snapshotEntries();
+		// The setup prompt is already on screen, so keep the message until there is a key to send it with.
+		boolean awaitingSetup = runtime.needsApiKey()
+				&& Welcome.isShown(entries, runtime.isRunning(), runtime.canResume());
+		if (value.isEmpty() || awaitingSetup) {
 			return;
 		}
-		this.inputBox.setValue("");
+		ui().history().add(value);
+		this.prompt.setValue("");
 		if (runtime.isRunning()) {
 			runtime.steer(value);
 		} else {
@@ -530,208 +737,26 @@ public final class AnvilScreen extends Screen {
 		followTail();
 	}
 
+	private TabUiState ui() {
+		return runtime.activeTab().content().ui();
+	}
+
 	private void followTail() {
-		tabViews.get(shownTabId).scrollOffsetPx = 0;
+		ui().scroll().follow();
 		toggledEntryId = NO_ENTRY;
 	}
 
-	private void triggerUndo() {
+	private void revertWorld(Supplier<UndoHistory.Outcome> action) {
 		TranscriptStore store = runtime.activeTab().content().transcript();
 		Thread t = new Thread(() -> {
-			UndoHistory.UndoOutcome outcome = UndoHistory.undoLatest(dev.anvil.core.tool.ToolContext.noop());
+			UndoHistory.Outcome outcome = action.get();
 			store.add(TranscriptStore.EntryKind.SYSTEM, outcome.message());
 		}, "anvil-undo");
 		t.setDaemon(true);
 		t.start();
 	}
 
-	private static List<RenderRow> buildRows(
-			Font font,
-			List<TranscriptStore.Entry> entries,
-			Set<Long> expanded,
-			int contentLeft,
-			int maxWidth
-	) {
-		List<RenderRow> result = new ArrayList<>();
-		int safeWidth = Math.max(40, maxWidth);
-		int detailWidth = Math.max(40, safeWidth - DETAIL_INDENT);
-		int maxImgWidth = Math.min(MAX_IMAGE_WIDTH, Math.max(40, safeWidth - IMAGE_INDENT - 8));
-
-		TranscriptStore.EntryKind previous = null;
-		for (TranscriptStore.Entry entry : entries) {
-			int gap = TranscriptLayout.gapBetween(previous, entry.kind());
-			previous = entry.kind();
-			if (gap > 0) {
-				result.add(new GapRow(gap));
-			}
-			if (entry.kind() == TranscriptStore.EntryKind.USER) {
-				result.add(bubbleRow(font, entry, contentLeft, safeWidth));
-				continue;
-			}
-			if (entry.kind() == TranscriptStore.EntryKind.TOOL) {
-				appendToolRows(result, font, entry, expanded.contains(entry.id()), safeWidth, detailWidth, maxImgWidth);
-				continue;
-			}
-
-			// USER and TOOL entries never reach these switches; they only share a branch to stay exhaustive.
-			String prefix = switch (entry.kind()) {
-				case USER, ASSISTANT, TOOL -> "";
-				case RETRY -> "  ↻ ";
-				case ERROR -> "Error: ";
-				case SYSTEM -> "• ";
-			};
-			int color = switch (entry.kind()) {
-				case USER, ASSISTANT, TOOL -> COLOR_ASSISTANT;
-				case RETRY -> COLOR_RETRY;
-				case ERROR -> COLOR_ERROR;
-				case SYSTEM -> COLOR_SYSTEM;
-			};
-
-			// A streamed reply can open with blank lines, which would stack on top of the entry gap.
-			String body = entry.kind() == TranscriptStore.EntryKind.ASSISTANT
-					? MarkdownFormatter.toMinecraft(entry.text().stripLeading())
-					: entry.text();
-			for (FormattedCharSequence seq : font.split(Component.literal(prefix + body), safeWidth)) {
-				result.add(new TextRow(entry.id(), false, seq, color, 0));
-			}
-			appendImageRows(result, font, entry, maxImgWidth);
-		}
-		return result;
-	}
-
-	private static BubbleRow bubbleRow(Font font, TranscriptStore.Entry entry, int contentLeft, int contentWidth) {
-		List<FormattedCharSequence> lines =
-				font.split(Component.literal(entry.text()), TranscriptLayout.bubbleWrapWidth(contentWidth));
-		int longest = 0;
-		for (FormattedCharSequence line : lines) {
-			longest = Math.max(longest, font.width(line));
-		}
-		return new BubbleRow(
-				entry.id(), lines, TranscriptLayout.userBubble(contentLeft, contentWidth, longest, lines.size()));
-	}
-
-	private static void appendToolRows(
-			List<RenderRow> out,
-			Font font,
-			TranscriptStore.Entry entry,
-			boolean expanded,
-			int headerWidth,
-			int detailWidth,
-			int maxImgWidth
-	) {
-		String header = TranscriptLayout.toolHeader(entry, expanded);
-		if (font.width(header) > headerWidth) {
-			header = font.plainSubstrByWidth(header, headerWidth - font.width("...")) + "...";
-		}
-		int color = entry.tool().status() == TranscriptStore.ToolStatus.ERROR ? COLOR_ERROR : COLOR_TOOL;
-		out.add(new TextRow(entry.id(), true, Component.literal(header).getVisualOrderText(), color, 0));
-		if (!expanded) {
-			return;
-		}
-
-		if (!entry.tool().args().isEmpty()) {
-			appendDetailRows(out, font, entry.id(), "args: " + entry.tool().args(), COLOR_TOOL_ARGS, detailWidth);
-		}
-		if (!entry.detail().isEmpty()) {
-			appendDetailRows(out, font, entry.id(), entry.detail(), COLOR_TOOL_DETAIL, detailWidth);
-		} else if (entry.images().isEmpty()) {
-			boolean running = entry.tool().status() == TranscriptStore.ToolStatus.RUNNING;
-			String placeholder = running ? "(waiting for result)" : "(no output)";
-			appendDetailRows(out, font, entry.id(), placeholder, COLOR_MUTED, detailWidth);
-		}
-		appendImageRows(out, font, entry, maxImgWidth);
-	}
-
-	private static void appendDetailRows(
-			List<RenderRow> out,
-			Font font,
-			long entryId,
-			String text,
-			int color,
-			int maxWidth
-	) {
-		for (String rawLine : text.split("\\R", -1)) {
-			String line = rawLine.isEmpty() ? " " : rawLine;
-			for (FormattedCharSequence seq : font.split(Component.literal(line), maxWidth)) {
-				out.add(new TextRow(entryId, false, seq, color, DETAIL_INDENT));
-			}
-		}
-	}
-
-	private static void appendImageRows(
-			List<RenderRow> out,
-			Font font,
-			TranscriptStore.Entry entry,
-			int maxImgWidth
-	) {
-		List<ContentBlock.Image> images = entry.images();
-		for (int i = 0; i < images.size(); i++) {
-			TranscriptImageCache.CachedTexture texture = TranscriptImageCache.getOrCreate(entry.id(), i, images.get(i));
-			if (texture == null) {
-				out.add(new TextRow(
-						entry.id(),
-						false,
-						Component.literal("[image unavailable]").getVisualOrderText(),
-						COLOR_MUTED,
-						DETAIL_INDENT
-				));
-				continue;
-			}
-			double scaleW = (double) maxImgWidth / texture.width();
-			double scaleH = (double) MAX_IMAGE_HEIGHT / texture.height();
-			double scale = Math.min(1.0, Math.min(scaleW, scaleH));
-			int drawW = Math.max(1, (int) Math.round(texture.width() * scale));
-			int drawH = Math.max(1, (int) Math.round(texture.height() * scale));
-			out.add(new ImageRow(entry.id(), texture, drawW, drawH));
-		}
-	}
-
-	private sealed interface RenderRow permits TextRow, BubbleRow, ImageRow, GapRow {
-		long entryId();
-
-		int height();
-	}
-
-	private record TextRow(long entryId, boolean clickable, FormattedCharSequence text, int color, int indent)
-			implements RenderRow {
-		@Override
-		public int height() {
-			return TranscriptLayout.LINE_HEIGHT;
-		}
-	}
-
-	private record BubbleRow(long entryId, List<FormattedCharSequence> lines, TranscriptLayout.Bubble bubble)
-			implements RenderRow {
-		@Override
-		public int height() {
-			return bubble.height();
-		}
-	}
-
-	/** Spacing between entries. It belongs to no entry, so scroll-on-toggle lands on the header itself. */
-	private record GapRow(int height) implements RenderRow {
-		@Override
-		public long entryId() {
-			return NO_ENTRY;
-		}
-	}
-
-	private record ImageRow(long entryId, TranscriptImageCache.CachedTexture texture, int drawWidth, int drawHeight)
-			implements RenderRow {
-		@Override
-		public int height() {
-			return drawHeight + IMAGE_PADDING_Y;
-		}
-	}
-
-	/** What the screen remembers per tab while it is open. */
-	private static final class TabView {
-		int scrollOffsetPx;
-		int lastScrollTopPx;
-		String draft = "";
-	}
-
-	private record ToolHitBox(long entryId, int top, int bottom) {
+	private record ToolHitBox(long entryId, RowAction action, int top, int bottom) {
 		boolean contains(double y) {
 			return y >= top && y < bottom;
 		}

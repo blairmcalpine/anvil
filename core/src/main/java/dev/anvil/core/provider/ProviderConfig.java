@@ -1,5 +1,6 @@
 package dev.anvil.core.provider;
 
+import java.net.URI;
 import java.util.Locale;
 
 /**
@@ -19,7 +20,8 @@ public record ProviderConfig(
 		String baseUrl,
 		String apiKey,
 		String model,
-		int timeoutSeconds
+		int timeoutSeconds,
+		Effort effort
 ) {
 	public static final int DEFAULT_TIMEOUT_SECONDS = 90;
 
@@ -29,6 +31,35 @@ public record ProviderConfig(
 		apiKey = apiKey == null ? "" : apiKey.trim();
 		model = model == null ? "" : model.trim();
 		timeoutSeconds = timeoutSeconds <= 0 ? DEFAULT_TIMEOUT_SECONDS : timeoutSeconds;
+		effort = effort == null ? Effort.DEFAULT : effort;
+	}
+
+	public ProviderConfig(String type, String baseUrl, String apiKey, String model, int timeoutSeconds) {
+		this(type, baseUrl, apiKey, model, timeoutSeconds, Effort.DEFAULT);
+	}
+
+	/**
+	 * What an API key belongs to. A key is only ever sent with the provider type and exact address it was
+	 * entered for; scheme and host case, default ports, and trailing slashes do not matter.
+	 */
+	public String endpoint() {
+		return type + "|" + normalize(resolvedBaseUrl());
+	}
+
+	private static String normalize(String url) {
+		try {
+			URI uri = URI.create(url);
+			if (uri.getScheme() == null || uri.getHost() == null || uri.getRawUserInfo() != null) {
+				return url;
+			}
+			String scheme = uri.getScheme().toLowerCase(Locale.ROOT);
+			int port = uri.getPort();
+			boolean standard = (port == 443 && "https".equals(scheme)) || (port == 80 && "http".equals(scheme));
+			return scheme + "://" + uri.getHost().toLowerCase(Locale.ROOT) + (port < 0 || standard ? "" : ":" + port)
+					+ uri.getRawPath() + (uri.getRawQuery() == null ? "" : "?" + uri.getRawQuery());
+		} catch (IllegalArgumentException e) {
+			return url;
+		}
 	}
 
 	public String resolvedBaseUrl() {

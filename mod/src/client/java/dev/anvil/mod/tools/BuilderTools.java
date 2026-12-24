@@ -77,7 +77,7 @@ final class BuilderTools {
 
 			@Override
 			public PermissionKind permissionKind() {
-				return PermissionKind.COMMAND;
+				return PermissionKind.WORLD_ACTION;
 			}
 
 			@Override
@@ -129,19 +129,15 @@ final class BuilderTools {
 	}
 
 	private static ToolResult executeBuild(String label, StructureCompiler.CompiledBuild build, ToolContext context) {
-		UndoHistory.CaptureOutcome cap = UndoHistory.capture(
+		UndoHistory.Applied applied = UndoHistory.shared().apply(
 				label,
-				build.minX(),
-				build.minY(),
-				build.minZ(),
-				build.maxX(),
-				build.maxY(),
-				build.maxZ()
+				List.of(UndoHistory.Box.of(
+						build.minX(), build.minY(), build.minZ(), build.maxX(), build.maxY(), build.maxZ())),
+				null,
+				context,
+				() -> CommandDispatcher.dispatchGroupsAndAwait(build.commandGroups(), context)
 		);
-		CommandDispatcher.DispatchResult result = CommandDispatcher.dispatchGroupsAndAwait(
-				build.commandGroups(),
-				context
-		);
+		CommandDispatcher.DispatchResult result = applied.result();
 		if (result.cancelled()) {
 			return ToolResult.error(
 					"Cancelled " + label + " after " + result.dispatched() + "/" + result.total() + " commands."
@@ -151,8 +147,8 @@ final class BuilderTools {
 		out.addProperty("dispatched", result.dispatched());
 		out.addProperty("min", build.minX() + "," + build.minY() + "," + build.minZ());
 		out.addProperty("max", build.maxX() + "," + build.maxY() + "," + build.maxZ());
-		if (cap.warning() != null && !cap.warning().isBlank()) {
-			out.addProperty("undoNote", cap.warning());
+		if (!applied.note().isEmpty()) {
+			out.addProperty("undoNote", applied.note());
 		}
 		return ToolResult.ok(out.toString());
 	}

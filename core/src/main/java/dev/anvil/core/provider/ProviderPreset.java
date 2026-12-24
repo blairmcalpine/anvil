@@ -10,8 +10,7 @@ import java.util.Optional;
  * Presets never carry credentials.
  *
  * <p>Every default model has to accept tool calls through Anvil's adapter as is, and should accept
- * images because the render tools return them. For OpenAI that means a model whose reasoning effort
- * defaults to {@code none}: Chat Completions rejects tools on models that reason by default.
+ * images because the render tools return them.
  */
 public enum ProviderPreset {
 	OPENAI("openai", "OpenAI", "openai", "https://api.openai.com/v1", "gpt-5.4-mini", true),

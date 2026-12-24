@@ -6,8 +6,10 @@ import dev.anvil.mod.bridge.AnvilRuntime;
 import dev.anvil.mod.bridge.ChatHistory;
 import dev.anvil.mod.bridge.CommandDispatcher;
 import dev.anvil.mod.bridge.UndoHistory;
+import dev.anvil.mod.bridge.WorldId;
 import dev.anvil.mod.render.RegionGpuRenderer;
 import dev.anvil.mod.ui.AnvilScreen;
+import dev.anvil.mod.ui.ToastNotifier;
 import dev.anvil.mod.ui.TranscriptImageCache;
 
 import net.fabricmc.api.ClientModInitializer;
@@ -20,6 +22,12 @@ import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.multiplayer.ClientPacketListener;
+import net.minecraft.client.multiplayer.ServerData;
+import net.minecraft.client.server.IntegratedServer;
+import net.minecraft.world.level.storage.LevelResource;
+
+import java.nio.file.Path;
 
 /**
  * Fabric client entrypoint for Anvil.
@@ -31,6 +39,8 @@ public final class AnvilClientMod implements ClientModInitializer {
 
 	private AnvilRuntime runtime;
 	private KeyMapping openUiKey;
+	/** The connection whose world is on screen. Guarded by this. */
+	private ClientPacketListener joined;
 
 	@Override
 	public void onInitializeClient() {
@@ -38,6 +48,7 @@ public final class AnvilClientMod implements ClientModInitializer {
 		CommandDispatcher.register();
 		UndoHistory.register();
 		this.runtime = new AnvilRuntime(FabricLoader.getInstance().getConfigDir().resolve("anvil"));
+		this.runtime.setNotifier(new ToastNotifier(runtime));
 
 		this.openUiKey = KeyMappingHelper.registerKeyMapping(new KeyMapping(
 				"key.anvil.open_ui",
@@ -60,11 +71,9 @@ public final class AnvilClientMod implements ClientModInitializer {
 				this.runtime.close();
 			}
 		});
-		ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> {
-			if (this.runtime != null) {
-				this.runtime.onDisconnect();
-			}
-		});
+		ClientPlayConnectionEvents.JOIN.register((handler, sender, client) -> client.execute(() -> join(handler, client)));
+		// Not queued: Minecraft throws away queued tasks when it disconnects, and the run would carry on.
+		ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> leave(handler));
 
 		ClientCommandRegistrationCallback.EVENT.register((dispatcher, registryAccess) ->
 				dispatcher.register(ClientCommands.literal("anvil")
@@ -75,5 +84,33 @@ public final class AnvilClientMod implements ClientModInitializer {
 						})
 				)
 		);
+	}
+
+	private synchronized void join(ClientPacketListener handler, Minecraft client) {
+		// It may already have been left by the time this queued task runs.
+		if (handler.getConnection().isConnected()) {
+			joined = handler;
+			runtime.onJoin(worldId(handler, client));
+		}
+	}
+
+	/** Runs on the network thread, and can arrive after the next world was joined. */
+	private synchronized void leave(ClientPacketListener handler) {
+		if (joined == handler) {
+			joined = null;
+			runtime.onDisconnect();
+		}
+	}
+
+	private static WorldId worldId(ClientPacketListener handler, Minecraft client) {
+		IntegratedServer local = client.getSingleplayerServer();
+		if (local != null) {
+			Path save = local.getWorldPath(LevelResource.ROOT).toAbsolutePath().normalize();
+			return WorldId.singleplayer(save.getFileName().toString());
+		}
+		ServerData server = handler.getServerData();
+		return WorldId.multiplayer(server != null
+				? server.ip
+				: String.valueOf(handler.getConnection().getRemoteAddress()));
 	}
 }

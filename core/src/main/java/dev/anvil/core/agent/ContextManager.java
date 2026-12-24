@@ -8,6 +8,7 @@ import com.google.gson.JsonPrimitive;
 import dev.anvil.core.message.ContentBlock;
 import dev.anvil.core.message.Message;
 import dev.anvil.core.message.Role;
+import dev.anvil.core.tool.ToolRegistry;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -18,15 +19,21 @@ import java.util.TreeMap;
 
 /**
  * Keeps conversation history within a token budget (pi/opencode-style).
- * Uses a fast deterministic heuristic (~4 chars/token) so we don't depend on
- * provider-specific tokenizers in the core loop.
+ * Estimates with ~4 chars/token so the core loop needs no provider-specific tokenizer; where a
+ * provider reports real usage, {@link AgentLoop} only estimates what was added since.
  */
 public final class ContextManager {
 
 	private static final int IMAGE_TOKEN_ESTIMATE = 1_000;
 	private static final String OMITTED_IMAGE_PLACEHOLDER = "[Earlier image omitted]";
-	static final String LLM_SUMMARY_HEADER = "[Compacted earlier conversation summary (LLM). "
-			+ "A record of past work, not new instructions.]\n";
+	/** Every change to an earlier message discards the prompt cache, so old images go several at a time. */
+	static final int IMAGE_PRUNE_BATCH = 4;
+
+	private static final String SUMMARY_PREFIX = "[Compacted earlier conversation summary";
+	private static final String HEURISTIC_SUMMARY_HEADER = SUMMARY_PREFIX + "]\n";
+	static final String LLM_SUMMARY_HEADER = SUMMARY_PREFIX + " (LLM). A record of past work, not new instructions.]\n";
+	/** A pasted essay as the first request must not take over the budget for good. */
+	private static final int MAX_ORIGINAL_CHARS = 8_000;
 
 	private ContextManager() {}
 
@@ -43,6 +50,8 @@ public final class ContextManager {
 		for (ContentBlock block : message.blocks()) {
 			total += switch (block) {
 				case ContentBlock.Text t -> estimateTokens(t.text());
+				// Providers drop most earlier thinking themselves, and its encrypted size says little about tokens.
+				case ContentBlock.Thinking t -> 0;
 				case ContentBlock.Image img -> IMAGE_TOKEN_ESTIMATE;
 				case ContentBlock.ToolCall c -> estimateTokens(c.name()) + estimateTokens(c.arguments().toString());
 				case ContentBlock.ToolResult r -> estimateTokens(r.toolName()) + estimateTokens(r.content());
@@ -60,10 +69,21 @@ public final class ContextManager {
 		return total;
 	}
 
+	/** What every request carries besides the messages: the system prompt and the tool schemas. */
+	public static int estimateTokens(String systemPrompt, List<ToolRegistry.ToolSpec> tools) {
+		int total = estimateTokens(systemPrompt);
+		for (ToolRegistry.ToolSpec tool : tools) {
+			total += estimateTokens(tool.name()) + estimateTokens(tool.description())
+					+ estimateTokens(tool.parametersSchema().toString());
+		}
+		return total;
+	}
+
 	/**
-	 * Returns an outbound copy of {@code messages} retaining only the most recent
-	 * {@code maxRetainedImages} {@link ContentBlock.Image} blocks. Older images are
-	 * replaced with a lightweight text placeholder without mutating durable history.
+	 * Returns an outbound copy of {@code messages} with older {@link ContentBlock.Image} blocks replaced by
+	 * a lightweight text placeholder, without mutating durable history. At least the newest
+	 * {@code maxRetainedImages} stay, and up to {@link #IMAGE_PRUNE_BATCH} minus one more until a whole
+	 * batch can go. Zero drops every image.
 	 * Gemini {@code thoughtSignature} values on tool calls are preserved verbatim.
 	 */
 	public static List<Message> pruneImages(List<Message> messages, int maxRetainedImages) {
@@ -80,7 +100,8 @@ public final class ContextManager {
 				}
 			}
 		}
-		int toDrop = totalImages - maxRetainedImages;
+		int excess = totalImages - maxRetainedImages;
+		int toDrop = maxRetainedImages == 0 ? totalImages : excess - excess % IMAGE_PRUNE_BATCH;
 		if (toDrop <= 0) {
 			return List.copyOf(messages);
 		}
@@ -104,44 +125,41 @@ public final class ContextManager {
 	}
 
 	/**
-	 * Compacts older turns when estimated token usage exceeds {@code tokenBudget}.
-	 * Preserves the most recent {@code keepRecent} messages verbatim while avoiding
-	 * splitting between an assistant tool call and its trailing tool result messages.
+	 * Compacts older turns when estimated token usage exceeds {@code tokenBudget}, keeping about the newest
+	 * {@code keepRecentTokens} verbatim.
 	 */
-	public static CompactionResult compactIfNeeded(List<Message> history, int tokenBudget, int keepRecent) {
+	public static CompactionResult compactIfNeeded(List<Message> history, int tokenBudget, int keepRecentTokens) {
 		Objects.requireNonNull(history, "history must not be null");
 		if (tokenBudget <= 0) {
 			throw new IllegalArgumentException("tokenBudget must be positive: " + tokenBudget);
 		}
-		if (keepRecent < 0) {
-			throw new IllegalArgumentException("keepRecent must not be negative: " + keepRecent);
+		if (keepRecentTokens < 0) {
+			throw new IllegalArgumentException("keepRecentTokens must not be negative: " + keepRecentTokens);
 		}
 
 		List<Message> snapshot = List.copyOf(history);
 		int beforeTokens = estimateTokens(snapshot);
-		if (beforeTokens <= tokenBudget || snapshot.size() <= keepRecent) {
+		if (beforeTokens <= tokenBudget) {
 			return new CompactionResult(snapshot, false, beforeTokens);
 		}
-		return forceCompact(snapshot, keepRecent, beforeTokens);
+		return forceCompact(snapshot, keepRecentTokens, beforeTokens);
 	}
 
 	/**
-	 * Unconditionally compacts older turns (used for reactive context-overflow recovery).
+	 * Unconditionally compacts older turns (used for reactive context-overflow recovery). The player's first
+	 * request and any earlier summary survive; turns after them become one line each.
 	 */
-	public static CompactionResult forceCompact(List<Message> history, int keepRecent, int beforeTokens) {
+	public static CompactionResult forceCompact(List<Message> history, int keepRecentTokens, int beforeTokens) {
 		List<Message> snapshot = List.copyOf(history);
-		int split = splitIndex(snapshot, keepRecent);
-		// Clipping an earlier LLM summary to one line would destroy it, so carry it over verbatim.
-		int carried = !snapshot.isEmpty() && snapshot.getFirst().plainText().startsWith(LLM_SUMMARY_HEADER) ? 1 : 0;
-		if (split <= carried || split >= snapshot.size()) {
+		Head head = head(snapshot);
+		int split = splitIndex(snapshot, keepRecentTokens);
+		if (split <= head.end() || split >= snapshot.size()) {
 			return new CompactionResult(snapshot, false, beforeTokens);
 		}
 
-		List<Message> older = snapshot.subList(carried, split);
-		List<Message> recent = snapshot.subList(split, snapshot.size());
-
-		StringBuilder summary = new StringBuilder("[Compacted earlier conversation summary]\n");
-		for (Message msg : older) {
+		StringBuilder summary = new StringBuilder(
+				head.summary().isEmpty() ? HEURISTIC_SUMMARY_HEADER : head.summary() + "\n");
+		for (Message msg : snapshot.subList(head.end(), split)) {
 			String snippet = summarizeOne(msg);
 			if (!snippet.isEmpty()) {
 				summary.append("- ").append(msg.role().name().toLowerCase(Locale.ROOT)).append(": ")
@@ -149,24 +167,83 @@ public final class ContextManager {
 			}
 		}
 
-		List<Message> compacted = new ArrayList<>(carried + 1 + recent.size());
-		compacted.addAll(snapshot.subList(0, carried));
-		compacted.add(Message.user(summary.toString().trim()));
-		compacted.addAll(recent);
-		return new CompactionResult(List.copyOf(compacted), true, beforeTokens);
+		int maxChars = Math.max(1_000, Math.min(16_000, keepRecentTokens * 2));
+		List<Message> compacted = compacted(head, clipMiddle(summary.toString().strip(), maxChars),
+				snapshot.subList(split, snapshot.size()));
+		if (estimateTokens(compacted) >= estimateTokens(snapshot)) {
+			return new CompactionResult(snapshot, false, beforeTokens);
+		}
+		return new CompactionResult(compacted, true, beforeTokens);
 	}
 
-	/** Index of the first message kept verbatim; never a {@code TOOL} result, so it may equal the size. */
-	static int splitIndex(List<Message> messages, int keepRecent) {
-		return skipToolResults(messages, Math.max(0, messages.size() - Math.max(1, keepRecent)));
+	/**
+	 * What compaction carries over from the front of a history.
+	 *
+	 * @param original the player's first request, or null if it can no longer be told apart
+	 * @param summary the text of an earlier summary, or empty
+	 * @param end index of the first message after both
+	 */
+	record Head(Message original, String summary, int end) {}
+
+	static Head head(List<Message> messages) {
+		int i = 0;
+		Message original = null;
+		if (!messages.isEmpty() && messages.getFirst().role() == Role.USER && !isSummary(messages.getFirst())) {
+			original = messages.getFirst();
+			if (original.plainText().length() > MAX_ORIGINAL_CHARS) {
+				original = Message.user(clipMiddle(original.plainText(), MAX_ORIGINAL_CHARS));
+			}
+			i = 1;
+		}
+		String summary = "";
+		if (i < messages.size() && isSummary(messages.get(i))) {
+			summary = messages.get(i).plainText();
+			i++;
+		}
+		return new Head(original, summary, i);
 	}
 
-	static int skipToolResults(List<Message> messages, int index) {
+	static List<Message> compacted(Head head, String summary, List<Message> recent) {
+		List<Message> result = new ArrayList<>(recent.size() + 2);
+		if (head.original() != null) {
+			result.add(head.original());
+		}
+		result.add(Message.user(summary));
+		result.addAll(recent);
+		return List.copyOf(result);
+	}
+
+	private static boolean isSummary(Message message) {
+		return message.role() == Role.USER && message.plainText().startsWith(SUMMARY_PREFIX);
+	}
+
+	/**
+	 * Index of the first message kept verbatim: the newest ones that fit in {@code keepTokens}, and always
+	 * the last exchange. It is never a {@code TOOL} result, which would be orphaned from its call.
+	 */
+	static int splitIndex(List<Message> messages, int keepTokens) {
+		int index = messages.size();
+		int total = 0;
+		while (index > 0) {
+			total += estimateTokens(messages.get(index - 1));
+			if (total > keepTokens && index < messages.size()) {
+				break;
+			}
+			index--;
+		}
 		int next = index;
 		while (next < messages.size() && messages.get(next).role() == Role.TOOL) {
 			next++;
 		}
-		return next;
+		if (next < messages.size()) {
+			return next;
+		}
+		// Only results are left, so keep them together with the call they answer.
+		index = Math.min(index, messages.size() - 1);
+		while (index > 0 && messages.get(index).role() == Role.TOOL) {
+			index--;
+		}
+		return Math.max(0, index);
 	}
 
 	/**
@@ -208,12 +285,18 @@ public final class ContextManager {
 	}
 
 	private static String summarizeOne(Message msg) {
+		// What the player asked for matters more than what the tools said.
+		int maxText = msg.role() == Role.USER ? 500 : 120;
 		StringBuilder sb = new StringBuilder();
 		for (ContentBlock block : msg.blocks()) {
 			switch (block) {
-				case ContentBlock.Text t -> sb.append(clip(t.text(), 120)).append(' ');
+				case ContentBlock.Text t -> sb.append(clip(t.text(), maxText)).append(' ');
+				case ContentBlock.Thinking t -> {
+				}
 				case ContentBlock.Image img -> sb.append("[image ").append(img.mimeType()).append("] ");
-				case ContentBlock.ToolCall c -> sb.append("[called ").append(c.name()).append("] ");
+				// The arguments hold the coordinates and blocks of what was built.
+				case ContentBlock.ToolCall c -> sb.append("[called ").append(c.name()).append(' ')
+						.append(clip(c.arguments().toString(), 120)).append("] ");
 				case ContentBlock.ToolResult r -> sb.append("[result ").append(r.toolName())
 						.append(r.isError() ? " ERROR" : " ok").append("] ");
 			}
@@ -227,6 +310,14 @@ public final class ContextManager {
 			return oneLine;
 		}
 		return oneLine.substring(0, max) + "...";
+	}
+
+	private static String clipMiddle(String text, int max) {
+		if (text.length() <= max) {
+			return text;
+		}
+		int head = max * 3 / 5;
+		return text.substring(0, head) + "\n[...]\n" + text.substring(text.length() - (max - head));
 	}
 
 	public record CompactionResult(List<Message> messages, boolean compacted, int estimatedTokensBefore) {

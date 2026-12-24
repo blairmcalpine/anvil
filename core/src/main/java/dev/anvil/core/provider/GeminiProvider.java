@@ -22,7 +22,8 @@ import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.function.Consumer;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Adapter for the Google Gemini generateContent API.
@@ -30,6 +31,7 @@ import java.util.function.Consumer;
 public final class GeminiProvider implements LlmProvider {
 
 	private static final Gson GSON = new Gson();
+	private static final Pattern VERSION = Pattern.compile("gemini-(\\d+)(?:\\.(\\d+))?");
 	private final ProviderConfig config;
 	private final HttpClient http;
 
@@ -70,10 +72,70 @@ public final class GeminiProvider implements LlmProvider {
 	}
 
 	@Override
-	public LlmResponse complete(LlmRequest request, AtomicBoolean cancelled, Consumer<String> onTextDelta)
+	public LlmResponse complete(LlmRequest request, AtomicBoolean cancelled, StreamListener listener)
 			throws Exception {
 		Objects.requireNonNull(request, "request must not be null");
 		JsonObject body = buildRequestBody(request);
+		if (!supportsThoughts(config.model())) {
+			return stream(body, cancelled, listener);
+		}
+		JsonObject thinkingConfig = new JsonObject();
+		thinkingConfig.addProperty("includeThoughts", config.effort() != Effort.NONE);
+		addEffort(thinkingConfig);
+		body.getAsJsonObject("generationConfig").add("thinkingConfig", thinkingConfig);
+		try {
+			return stream(body, cancelled, listener);
+		} catch (ProviderException e) {
+			boolean effortRejected = config.effort() != Effort.DEFAULT && ProviderHttpHelper.isEffortRejected(e);
+			if (!ProviderHttpHelper.isThinkingRejected(e) && !effortRejected) {
+				throw e;
+			}
+			body.getAsJsonObject("generationConfig").remove("thinkingConfig");
+			return stream(body, cancelled, listener);
+		}
+	}
+
+	/** Gemini 2.5 takes a token budget; 3 and later take a level. */
+	private void addEffort(JsonObject thinkingConfig) {
+		Effort effort = config.effort();
+		if (effort == Effort.DEFAULT) {
+			return;
+		}
+		if (majorVersion(config.model()) == 2) {
+			// The budgets Google uses for these levels in its OpenAI-compatible API.
+			thinkingConfig.addProperty("thinkingBudget", switch (effort) {
+				case NONE -> 0;
+				case MINIMAL, LOW -> 1_024;
+				case MEDIUM -> 8_192;
+				default -> 24_576;
+			});
+		} else if (effort != Effort.NONE) {
+			thinkingConfig.addProperty("thinkingLevel", effort.id());
+		}
+	}
+
+	/** The number after {@code gemini-}, or 0 for names without one. */
+	private static int majorVersion(String model) {
+		Matcher version = VERSION.matcher(model);
+		return version.find() ? Integer.parseInt(version.group(1)) : 0;
+	}
+
+	/** Gemini reasons from 2.5 on, and rejects the thinking settings on models that do not. */
+	static boolean supportsThoughts(String model) {
+		String id = model.startsWith("models/") ? model.substring("models/".length()) : model;
+		if (!id.startsWith("gemini-")) {
+			return false;
+		}
+		Matcher version = VERSION.matcher(id);
+		if (!version.lookingAt()) {
+			return true;
+		}
+		int major = Integer.parseInt(version.group(1));
+		int minor = version.group(2) == null ? 0 : Integer.parseInt(version.group(2));
+		return major > 2 || (major == 2 && minor >= 5);
+	}
+
+	private LlmResponse stream(JsonObject body, AtomicBoolean cancelled, StreamListener listener) throws Exception {
 		String encodedModel = URLEncoder.encode(config.model(), StandardCharsets.UTF_8).replace("+", "%20");
 		URI endpoint = URI.create(
 				config.resolvedBaseUrl() + "/v1beta/models/" + encodedModel + ":streamGenerateContent?alt=sse"
@@ -89,24 +151,34 @@ public final class GeminiProvider implements LlmProvider {
 			reqBuilder.header("x-goog-api-key", config.apiKey());
 		}
 
-		GeminiStreamAccumulator acc = new GeminiStreamAccumulator(onTextDelta);
+		GeminiStreamAccumulator acc = new GeminiStreamAccumulator(listener, config.model());
 		ProviderHttpHelper.streamSse(http, reqBuilder.build(), cancelled, "Gemini", config.apiKey(), acc::accept);
 		return acc.build();
 	}
 
 	static final class GeminiStreamAccumulator {
-		private final Consumer<String> onTextDelta;
+		private final StreamListener listener;
 		private final StringBuilder text = new StringBuilder();
 		private final List<ContentBlock.ToolCall> toolCalls = new ArrayList<>();
 		private String stopReason = "STOP";
 		private boolean sawCandidate;
+		private boolean finished;
+		private int cachedTokens;
 		private int inputTokens;
 		private int outputTokens;
 		private int thoughtTokens;
 		private int thoughtChars;
 
-		GeminiStreamAccumulator(Consumer<String> onTextDelta) {
-			this.onTextDelta = onTextDelta != null ? onTextDelta : s -> {};
+		/** The model being read, stored with its thought signatures. */
+		private final String model;
+
+		GeminiStreamAccumulator(StreamListener listener) {
+			this(listener, "");
+		}
+
+		GeminiStreamAccumulator(StreamListener listener, String model) {
+			this.listener = listener != null ? listener : StreamListener.NONE;
+			this.model = model;
 		}
 
 		int thoughtChars() {
@@ -122,6 +194,7 @@ public final class GeminiProvider implements LlmProvider {
 			if (chunk.has("usageMetadata") && chunk.get("usageMetadata").isJsonObject()) {
 				JsonObject u = chunk.getAsJsonObject("usageMetadata");
 				inputTokens = ProviderHttpHelper.optionalInt(u, "promptTokenCount", inputTokens);
+				cachedTokens = ProviderHttpHelper.optionalInt(u, "cachedContentTokenCount", cachedTokens);
 				outputTokens = ProviderHttpHelper.optionalInt(u, "candidatesTokenCount", outputTokens);
 				thoughtTokens = ProviderHttpHelper.optionalInt(u, "thoughtsTokenCount", thoughtTokens);
 			}
@@ -130,6 +203,7 @@ public final class GeminiProvider implements LlmProvider {
 						chunk.getAsJsonObject("promptFeedback"), "blockReason", "");
 				if (!blockReason.isEmpty()) {
 					stopReason = "BLOCKED:" + blockReason;
+					finished = true;
 				}
 			}
 			if (!chunk.has("candidates") || !chunk.get("candidates").isJsonArray()) {
@@ -144,6 +218,7 @@ public final class GeminiProvider implements LlmProvider {
 			String finish = ProviderHttpHelper.optionalString(candidate, "finishReason", "");
 			if (!finish.isEmpty()) {
 				stopReason = finish;
+				finished = true;
 			}
 			JsonObject content = candidate.has("content") && candidate.get("content").isJsonObject()
 					? candidate.getAsJsonObject("content")
@@ -163,9 +238,10 @@ public final class GeminiProvider implements LlmProvider {
 					String t = part.get("text").getAsString();
 					if (isThought) {
 						thoughtChars += t.length();
+						listener.onReasoning(t);
 					} else if (!t.isEmpty()) {
 						text.append(t);
-						onTextDelta.accept(t);
+						listener.onText(t);
 					}
 				} else if (part.has("functionCall") && part.get("functionCall").isJsonObject()) {
 					JsonObject fc = part.getAsJsonObject("functionCall");
@@ -173,16 +249,16 @@ public final class GeminiProvider implements LlmProvider {
 					if (name.isBlank()) {
 						continue;
 					}
-					JsonObject args = fc.has("args") && fc.get("args").isJsonObject()
-							? fc.getAsJsonObject("args")
-							: new JsonObject();
-					String thoughtSignature = ProviderHttpHelper.optionalString(part, "thoughtSignature", "");
-					toolCalls.add(new ContentBlock.ToolCall(UUID.randomUUID().toString(), name, args, thoughtSignature));
+					listener.onToolCall();
+					toolCalls.add(toolCall(name, fc, part, model));
 				}
 			}
 		}
 
 		LlmResponse build() {
+			if (!finished) {
+				throw ErrorClassifier.truncatedStream("Gemini");
+			}
 			List<ContentBlock> blocks = new ArrayList<>();
 			if (!text.isEmpty()) {
 				blocks.add(new ContentBlock.Text(text.toString()));
@@ -195,8 +271,34 @@ public final class GeminiProvider implements LlmProvider {
 			if (blocks.isEmpty() && (thoughtChars > 0 || thoughtTokens > 0)) {
 				finalStopReason += " (thoughtChars=" + thoughtChars + ", thoughtTokens=" + thoughtTokens + ")";
 			}
-			return new LlmResponse(blocks, finalStopReason, new LlmResponse.Usage(inputTokens, outputTokens));
+			// promptTokenCount includes the cached ones.
+			return new LlmResponse(blocks, finalStopReason, new LlmResponse.Usage(
+					Math.max(0, inputTokens - cachedTokens), outputTokens, cachedTokens, 0));
 		}
+	}
+
+	/**
+	 * A thought signature is the model's reasoning, so it is stored as {@code model|signature} and only
+	 * goes back to that model. {@code |} is not a base64 character.
+	 */
+	private static ContentBlock.ToolCall toolCall(
+			String name, JsonObject functionCall, JsonObject part, String model) {
+		JsonElement args = functionCall.get("args");
+		String signature = ProviderHttpHelper.optionalString(part, "thoughtSignature", "");
+		return ProviderHttpHelper.toolCall(
+				UUID.randomUUID().toString(),
+				name,
+				args == null || args.isJsonNull() ? "" : args.toString(),
+				signature.isEmpty() || model.isEmpty() ? signature : model + "|" + signature);
+	}
+
+	/** The signature to send, or empty if another model wrote it. Ones saved without a model are kept. */
+	private String ownSignature(String stored) {
+		int split = stored.indexOf('|');
+		if (split < 0) {
+			return stored;
+		}
+		return stored.substring(0, split).equals(config.model()) ? stored.substring(split + 1) : "";
 	}
 
 	URI buildEndpointUri() {
@@ -253,6 +355,9 @@ public final class GeminiProvider implements LlmProvider {
 							pendingPrimary.add(p);
 						}
 					}
+					case ContentBlock.Thinking t -> {
+						// Gemini carries its reasoning in the tool call's thoughtSignature instead.
+					}
 					case ContentBlock.Image img -> {
 						JsonObject inlineData = new JsonObject();
 						inlineData.addProperty("mimeType", img.mimeType());
@@ -267,8 +372,14 @@ public final class GeminiProvider implements LlmProvider {
 						fc.add("args", c.arguments());
 						JsonObject p = new JsonObject();
 						p.add("functionCall", fc);
-						if (!c.thoughtSignature().isEmpty()) {
-							p.addProperty("thoughtSignature", c.thoughtSignature());
+						String signature = ownSignature(c.thoughtSignature());
+						if (signature.isEmpty() && majorVersion(config.model()) >= 3 && !hasFunctionCall(pendingPrimary)) {
+							// Gemini 3 rejects a step whose first call has no signature; this is Google's
+							// documented stand-in for calls another model made.
+							signature = "skip_thought_signature_validator";
+						}
+						if (!signature.isEmpty()) {
+							p.addProperty("thoughtSignature", signature);
 						}
 						pendingPrimary.add(p);
 					}
@@ -311,6 +422,10 @@ public final class GeminiProvider implements LlmProvider {
 		}
 
 		return root;
+	}
+
+	private static boolean hasFunctionCall(JsonArray parts) {
+		return parts.asList().stream().anyMatch(part -> part.getAsJsonObject().has("functionCall"));
 	}
 
 	private static void flushGeminiTurn(
@@ -386,13 +501,10 @@ public final class GeminiProvider implements LlmProvider {
 					JsonObject fc = part.getAsJsonObject("functionCall");
 					String name = ProviderHttpHelper.optionalString(fc, "name", "");
 					if (name.isBlank()) {
-						throw new IllegalStateException("Gemini functionCall missing name: " + fc);
+						throw new IllegalStateException("Gemini functionCall missing name");
 					}
-					JsonObject args = fc.has("args") && fc.get("args").isJsonObject()
-							? fc.getAsJsonObject("args")
-							: new JsonObject();
-					String thoughtSignature = ProviderHttpHelper.optionalString(part, "thoughtSignature", "");
-					blocks.add(new ContentBlock.ToolCall(UUID.randomUUID().toString(), name, args, thoughtSignature));
+					// Only compaction comes this way, and it offers no tools.
+					blocks.add(toolCall(name, fc, part, ""));
 				}
 			}
 		}
@@ -405,8 +517,9 @@ public final class GeminiProvider implements LlmProvider {
 		if (root.has("usageMetadata") && root.get("usageMetadata").isJsonObject()) {
 			JsonObject u = root.getAsJsonObject("usageMetadata");
 			int in = ProviderHttpHelper.optionalInt(u, "promptTokenCount", 0);
+			int cached = ProviderHttpHelper.optionalInt(u, "cachedContentTokenCount", 0);
 			int out = ProviderHttpHelper.optionalInt(u, "candidatesTokenCount", 0);
-			return new LlmResponse.Usage(in, out);
+			return new LlmResponse.Usage(Math.max(0, in - cached), out, cached, 0);
 		}
 		return LlmResponse.Usage.EMPTY;
 	}

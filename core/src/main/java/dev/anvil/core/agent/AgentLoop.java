@@ -1,14 +1,21 @@
 package dev.anvil.core.agent;
 
+import com.google.gson.JsonObject;
+
 import dev.anvil.core.message.ContentBlock;
 import dev.anvil.core.message.Message;
+import dev.anvil.core.message.Role;
 import dev.anvil.core.permission.PermissionPolicy;
 import dev.anvil.core.provider.ErrorClassifier;
 import dev.anvil.core.provider.LlmProvider;
 import dev.anvil.core.provider.LlmRequest;
 import dev.anvil.core.provider.LlmResponse;
 import dev.anvil.core.provider.ProviderException;
+import dev.anvil.core.provider.StreamListener;
+import dev.anvil.core.session.SessionHistory;
+import dev.anvil.core.tool.OutputLimit;
 import dev.anvil.core.tool.Tool;
+import dev.anvil.core.tool.ToolArguments;
 import dev.anvil.core.tool.ToolContext;
 import dev.anvil.core.tool.ToolRegistry;
 import dev.anvil.core.tool.ToolResult;
@@ -17,9 +24,11 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
 import java.util.List;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
@@ -33,25 +42,57 @@ import java.util.function.Supplier;
  *     1. compact history if over budget + prune old outbound images
  *     2. call LLM provider with bounded retry on transient errors (429/5xx/529)
  *        and single compact-and-retry on context overflow
- *     3. emit assistant text and append message
- *     4. if no tool calls -&gt; drain any queued steer messages, else done
- *     5. for each tool call: doom-loop check -&gt; permission -&gt; execute -&gt; truncate -&gt; append result
- *     6. drain any queued steer messages before next step
+ *     3. if the reply is empty -&gt; nudge the model, a limited number of times
+ *     4. emit assistant text and append message
+ *     5. if the output limit cut it off -&gt; fail its tool calls unrun and ask it to continue
+ *     6. if no tool calls -&gt; drain any queued steer messages, else done
+ *     7. for each tool call: repair and validate -&gt; doom-loop check -&gt; permission -&gt; execute -&gt;
+ *        truncate -&gt; append result
+ *     8. drain any queued steer messages before next step
  * </pre>
  */
 public final class AgentLoop {
 
 	private static final Set<String> POLLING_TOOLS = Set.of("get_recent_chat");
 
-	private final LlmProvider provider;
+	/** Most recent conversation compaction keeps verbatim, as in opencode and pi. */
+	private static final int MAX_KEEP_RECENT_TOKENS = 15_000;
+	/** Continuations in a row after a cut-off or blank reply before giving up, as in opencode. */
+	private static final int MAX_OUTPUT_CONTINUATIONS = 2;
+	private static final int MAX_EMPTY_NUDGES = 2;
+	/** Gemini's stop reason for a call it could not parse. */
+	private static final String MALFORMED_CALL = "MALFORMED_FUNCTION_CALL";
+
+	/** Marks messages Anvil adds itself, so the model does not take them for the player's words. */
+	private static final String NOTICE = SessionHistory.AUTOMATIC_NOTICE;
+	private static final String CONTINUE_AFTER_OUTPUT_LIMIT = NOTICE
+			+ "Your last response hit the output token limit. Do not apologize, recap, or repeat yourself. "
+			+ "Break the remaining work into smaller pieces.";
+	private static final String CONTINUE_AFTER_EMPTY_RESPONSE = NOTICE
+			+ "Your previous response had no visible output. Continue and produce a visible response.";
+	private static final String CONTINUE_AFTER_MALFORMED_CALL = NOTICE
+			+ "Your tool call could not be parsed, so nothing ran. Call it again with valid JSON arguments.";
+	private static final String LAST_STEP = NOTICE
+			+ "This is your last step: tools won't run. Reply with what you did, what's left, and what to do next.";
+	private static final String CONTINUE_AFTER_PAUSE = NOTICE + SessionHistory.CONTINUE;
+
+	private final Supplier<AgentSetup> setups;
+	/** Replaced only between steps, so one request is built and sent with a single setup. */
+	private volatile AgentSetup setup;
+	private volatile LlmProvider provider;
+	private volatile AgentConfig config;
+	private LlmCompactor compactor;
 	private final ToolRegistry tools;
 	private final PermissionPolicy permissions;
-	private final AgentConfig config;
 	private final Consumer<AgentEvent> listener;
-	private final LlmCompactor compactor;
 	private final Object historyLock = new Object();
 	private final List<Message> history = new ArrayList<>();
 	private final Deque<String> recentCallSignatures = new ArrayDeque<>();
+	/** Lets the provider route this conversation's requests to the same prompt cache. */
+	private final String sessionId = UUID.randomUUID().toString();
+	/** The last reply the provider gave a size for, and that size. Guarded by {@code historyLock}. */
+	private Message measuredReply;
+	private int measuredTokens;
 	/** Set by a failed summary call, so a slow or broken provider costs at most one timeout per run. */
 	private boolean summaryFailed;
 
@@ -62,12 +103,37 @@ public final class AgentLoop {
 			AgentConfig config,
 			Consumer<AgentEvent> listener
 	) {
-		this.provider = Objects.requireNonNull(provider, "provider must not be null");
+		this(fixed(new AgentSetup(provider, config)), tools, permissions, listener);
+	}
+
+	public AgentLoop(
+			Supplier<AgentSetup> setups,
+			ToolRegistry tools,
+			PermissionPolicy permissions,
+			Consumer<AgentEvent> listener
+	) {
+		this.setups = Objects.requireNonNull(setups, "setups must not be null");
 		this.tools = Objects.requireNonNull(tools, "tools must not be null");
 		this.permissions = Objects.requireNonNull(permissions, "permissions must not be null");
-		this.config = Objects.requireNonNull(config, "config must not be null");
 		this.listener = listener != null ? listener : e -> {};
-		this.compactor = new LlmCompactor(provider, config);
+		adoptSetup();
+	}
+
+	private static Supplier<AgentSetup> fixed(AgentSetup setup) {
+		return () -> setup;
+	}
+
+	private void adoptSetup() {
+		AgentSetup next = Objects.requireNonNull(setups.get(), "setup must not be null");
+		if (next == setup) {
+			return;
+		}
+		setup = next;
+		provider = next.provider();
+		config = next.config();
+		compactor = new LlmCompactor(provider, config);
+		// A failure to summarize was the previous model's.
+		summaryFailed = false;
 	}
 
 	public List<Message> history() {
@@ -80,6 +146,7 @@ public final class AgentLoop {
 		synchronized (historyLock) {
 			history.clear();
 			recentCallSignatures.clear();
+			measuredReply = null;
 		}
 	}
 
@@ -89,7 +156,14 @@ public final class AgentLoop {
 			history.clear();
 			history.addAll(messages);
 			recentCallSignatures.clear();
+			measuredReply = null;
 		}
+	}
+
+	/** How large the next request is: the provider's last count plus an estimate of what was added since. */
+	public int contextTokens() {
+		List<Message> source = history();
+		return contextTokens(source, ContextManager.pruneImages(source, config.maxRetainedImages()));
 	}
 
 	public RunResult run(String userPrompt, AtomicBoolean cancelled) {
@@ -120,8 +194,13 @@ public final class AgentLoop {
 		String lastText = "";
 		boolean overflowRecoveryAttempted = false;
 		summaryFailed = false;
+		int cutOffReplies = 0;
+		int emptyReplies = 0;
+		resumeWithUserMessage();
+		adoptSetup();
 
 		while (steps < config.maxSteps()) {
+			adoptSetup();
 			if (abort.get()) {
 				return finish(steps, lastText, AgentEvent.StopReason.CANCELLED);
 			}
@@ -131,9 +210,11 @@ public final class AgentLoop {
 				return finish(steps, lastText, AgentEvent.StopReason.CANCELLED);
 			}
 			steps++;
+			// A one-step limit would otherwise never run a tool at all.
+			boolean lastStep = steps == config.maxSteps() && steps > 1;
 			emit(new AgentEvent.TurnStart(steps, requestMessages.size()));
 
-			ProviderCallResult callResult = callWithRetry(requestMessages, abort, overflowRecoveryAttempted);
+			ProviderCallResult callResult = callWithRetry(requestMessages, abort, overflowRecoveryAttempted, lastStep);
 			if (callResult.overflowCompacted) {
 				overflowRecoveryAttempted = true;
 			}
@@ -145,19 +226,31 @@ public final class AgentLoop {
 			Message assistantMsg = Message.assistant(response.blocks());
 			String text = assistantMsg.plainText();
 			List<ContentBlock.ToolCall> toolCalls = assistantMsg.toolCalls();
+			boolean cutOff = isOutputLimit(response.stopReason());
 
-			// Do not persist completely empty assistant messages (e.g. SAFETY / content_filter blocks),
-			// as sending empty content/parts back fails with 400 on Anthropic and Gemini.
-			if (text.isEmpty() && toolCalls.isEmpty()) {
-				emit(new AgentEvent.Error(
-						"Model returned an empty response (finishReason=" + response.stopReason()
-								+ ", in=" + response.usage().inputTokens()
-								+ ", out=" + response.usage().outputTokens() + ")."
-				));
-				return finish(steps, lastText, AgentEvent.StopReason.ERROR);
+			// Never persist a reply with nothing to show: sending empty content back fails with 400 on
+			// Anthropic and Gemini.
+			if (text.isBlank() && toolCalls.isEmpty()) {
+				boolean retry = cutOff
+						? cutOffReplies++ < MAX_OUTPUT_CONTINUATIONS
+						: !isBlocked(response.stopReason()) && emptyReplies++ < MAX_EMPTY_NUDGES;
+				if (!retry) {
+					emit(new AgentEvent.Error(emptyResponseMessage(response.stopReason()), detail(response)));
+					return finish(steps, lastText, AgentEvent.StopReason.ERROR);
+				}
+				if (steps < config.maxSteps() && !appendSteers(drainSteers)) {
+					appendHistory(Message.user(cutOff ? CONTINUE_AFTER_OUTPUT_LIMIT : emptyReplyNudge(response.stopReason())));
+				}
+				continue;
+			}
+			// The provider dropped a call it could not parse, leaving only the text that introduced it.
+			boolean lostCall = toolCalls.isEmpty() && response.stopReason().startsWith(MALFORMED_CALL);
+			if (!lostCall) {
+				emptyReplies = 0;
 			}
 
 			appendHistory(assistantMsg);
+			recordUsage(assistantMsg, response.usage());
 
 			if (!text.isEmpty()) {
 				lastText = text;
@@ -166,7 +259,41 @@ public final class AgentLoop {
 				}
 			}
 
+			if (cutOff) {
+				// Its arguments may be half written even where they parse, so none of the calls can run.
+				for (ContentBlock.ToolCall call : toolCalls) {
+					skipToolCall(call, "Not executed: the reply hit the output token limit, so the arguments may be "
+							+ "truncated. Call it again with complete arguments, in smaller pieces if needed.");
+				}
+				if (cutOffReplies++ >= MAX_OUTPUT_CONTINUATIONS) {
+					emit(new AgentEvent.Error(
+							"The model kept running out of output tokens, so its reply is incomplete.", detail(response)));
+					return finish(steps, lastText, AgentEvent.StopReason.ERROR);
+				}
+				if (steps < config.maxSteps() && !appendSteers(drainSteers) && toolCalls.isEmpty()) {
+					appendHistory(Message.user(CONTINUE_AFTER_OUTPUT_LIMIT));
+				}
+				continue;
+			}
+			cutOffReplies = 0;
+
+			if (lostCall && emptyReplies++ < MAX_EMPTY_NUDGES) {
+				if (steps < config.maxSteps() && !appendSteers(drainSteers)) {
+					appendHistory(Message.user(CONTINUE_AFTER_MALFORMED_CALL));
+				}
+				continue;
+			}
+			if (toolCalls.isEmpty() && (lostCall || isBlocked(response.stopReason()))) {
+				emit(new AgentEvent.Error(lostCall
+						? "The model kept sending a tool call that could not be read."
+						: "The provider's safety filter cut the reply short.", detail(response)));
+				return finish(steps, lastText, AgentEvent.StopReason.ERROR);
+			}
+
 			if (toolCalls.isEmpty()) {
+				if (lastStep) {
+					return finish(steps, lastText, AgentEvent.StopReason.MAX_STEPS);
+				}
 				if (appendSteers(drainSteers)) {
 					continue;
 				}
@@ -183,19 +310,64 @@ public final class AgentLoop {
 					}
 					return finish(steps, lastText, AgentEvent.StopReason.CANCELLED);
 				}
-				executeToolCall(toolCalls.get(i), abort);
+				if (lastStep) {
+					skipToolCall(toolCalls.get(i), "Not executed: tools are disabled on the last step.");
+				} else {
+					executeToolCall(toolCalls.get(i), abort);
+				}
 			}
 
-			appendSteers(drainSteers);
+			if (!lastStep) {
+				appendSteers(drainSteers);
+			}
 		}
 
 		return finish(steps, lastText, AgentEvent.StopReason.MAX_STEPS);
 	}
 
+	/** A wrap-up or cut-off reply ends the history, and current Claude models will not continue their own. */
+	private void resumeWithUserMessage() {
+		synchronized (historyLock) {
+			if (!history.isEmpty() && history.getLast().role() == Role.ASSISTANT && history.getLast().toolCalls().isEmpty()) {
+				history.add(Message.user(CONTINUE_AFTER_PAUSE));
+			}
+		}
+	}
+
+	private void recordUsage(Message reply, LlmResponse.Usage usage) {
+		// A server that reports only the output side says nothing about the context size.
+		if (usage.inputTokens() + usage.cacheReadTokens() + usage.cacheWriteTokens() == 0) {
+			return;
+		}
+		synchronized (historyLock) {
+			measuredReply = reply;
+			measuredTokens = usage.contextTokens();
+		}
+	}
+
+	/** As in pi: the last real usage, plus an estimate for the messages after that reply. */
+	private int contextTokens(List<Message> source, List<Message> outbound) {
+		synchronized (historyLock) {
+			if (measuredReply != null) {
+				for (int i = source.size() - 1; i >= 0; i--) {
+					if (source.get(i) == measuredReply) {
+						return measuredTokens + ContextManager.estimateTokens(outbound.subList(i + 1, outbound.size()));
+					}
+				}
+			}
+		}
+		return overheadTokens() + ContextManager.estimateTokens(outbound);
+	}
+
+	private int overheadTokens() {
+		return ContextManager.estimateTokens(config.systemPrompt(), tools.specs());
+	}
+
 	private ProviderCallResult callWithRetry(
 			List<Message> initialMessages,
 			AtomicBoolean abort,
-			boolean overflowRecoveryAlreadyAttempted
+			boolean overflowRecoveryAlreadyAttempted,
+			boolean lastStep
 	) {
 		List<Message> currentMessages = initialMessages;
 		boolean overflowCompacted = false;
@@ -209,25 +381,23 @@ public final class AgentLoop {
 
 			LlmRequest request = new LlmRequest(
 					config.systemPrompt(),
-					currentMessages,
+					lastStep ? withLastStepNotice(currentMessages) : currentMessages,
 					tools.specs(),
-					config.maxOutputTokens()
+					config.maxOutputTokens(),
+					sessionId
 			);
 
+			StreamRelay relay = new StreamRelay();
 			try {
-				boolean[] streamedAny = {false};
-				LlmResponse response = provider.complete(request, abort, delta -> {
-					if (delta != null && !delta.isEmpty()) {
-						streamedAny[0] = true;
-						emit(new AgentEvent.TextDelta(delta));
-					}
-				});
+				LlmResponse response = provider.complete(request, abort, relay);
+				relay.endReasoning();
 				if (response == null) {
 					emit(new AgentEvent.Error("Provider returned null response."));
 					return ProviderCallResult.stopped(AgentEvent.StopReason.ERROR, overflowCompacted);
 				}
-				return ProviderCallResult.ok(response, overflowCompacted, streamedAny[0]);
+				return ProviderCallResult.ok(response, overflowCompacted, relay.streamedText);
 			} catch (Exception e) {
+				relay.endReasoning();
 				if (abort.get()) {
 					return ProviderCallResult.stopped(AgentEvent.StopReason.CANCELLED, overflowCompacted);
 				}
@@ -262,7 +432,7 @@ public final class AgentLoop {
 							classified.suggestedDelayMs(),
 							ThreadLocalRandom.current().nextDouble()
 					);
-					emit(new AgentEvent.RetryScheduled(attempt, policy.maxAttempts(), delayMs, classified.getMessage()));
+					emit(new AgentEvent.RetryScheduled(attempt, policy.maxAttempts(), delayMs, classified.userMessage()));
 					boolean waited = RetryPolicy.sleepInterruptibly(delayMs, abort);
 					if (!waited) {
 						return ProviderCallResult.stopped(AgentEvent.StopReason.CANCELLED, overflowCompacted);
@@ -270,10 +440,21 @@ public final class AgentLoop {
 					continue;
 				}
 
-				emit(new AgentEvent.Error(classified.getMessage()));
+				String message = classified.userMessage();
+				if (classified.isRetryable() && attempt > 0) {
+					message += " Gave up after " + attempt + (attempt == 1 ? " retry." : " retries.");
+				}
+				emit(new AgentEvent.Error(message, classified.getMessage()));
 				return ProviderCallResult.stopped(AgentEvent.StopReason.ERROR, overflowCompacted);
 			}
 		}
+	}
+
+	/** Sent with the last request only, so it does not linger in the history of a resumed run. */
+	private static List<Message> withLastStepNotice(List<Message> messages) {
+		List<Message> result = new ArrayList<>(messages);
+		result.add(Message.user(LAST_STEP));
+		return result;
 	}
 
 	private boolean appendSteers(Supplier<List<String>> steerSupplier) {
@@ -285,6 +466,7 @@ public final class AgentLoop {
 		for (String msg : steers) {
 			if (msg != null && !msg.isBlank()) {
 				appendHistory(Message.user(msg));
+				emit(new AgentEvent.SteerDelivered(msg));
 				added = true;
 			}
 		}
@@ -295,18 +477,29 @@ public final class AgentLoop {
 		List<Message> source = history();
 		// Prune old images before estimating tokens so omitted images don't trigger needless compaction.
 		List<Message> pruned = ContextManager.pruneImages(source, config.maxRetainedImages());
-		int tokens = ContextManager.estimateTokens(pruned);
-		if (tokens > config.contextTokenBudget() && pruned.size() > config.keepRecentMessages()) {
-			compact(source, pruned, config.keepRecentMessages(), tokens, abort);
+		int tokens = contextTokens(source, pruned);
+		if (tokens > config.contextTokenBudget()) {
+			compact(source, pruned, keepRecentTokens(), tokens, abort);
 		}
 		return ContextManager.pruneImages(history(), config.maxRetainedImages());
 	}
 
 	private List<Message> forceCompactAndSnapshot(AtomicBoolean abort) {
 		List<Message> source = history();
-		int keep = Math.max(2, config.keepRecentMessages() / 2);
-		boolean compacted = compact(source, source, keep, ContextManager.estimateTokens(source), abort);
-		return compacted ? history() : null;
+		int tokens = contextTokens(source, source);
+		return compact(source, source, keepRecentTokens() / 2, tokens, abort) ? history() : null;
+	}
+
+	/** The budget left for messages once the system prompt and tools are paid for. */
+	private int messageBudget() {
+		// A budget set smaller than the fixed overhead still has to leave something to work with.
+		return Math.max(config.contextTokenBudget() - overheadTokens(), config.contextTokenBudget() / 4);
+	}
+
+	private int keepRecentTokens() {
+		return config.keepRecentTokens() > 0
+				? config.keepRecentTokens()
+				: Math.min(MAX_KEEP_RECENT_TOKENS, messageBudget() / 3);
 	}
 
 	/**
@@ -316,7 +509,7 @@ public final class AgentLoop {
 	private boolean compact(
 			List<Message> source,
 			List<Message> input,
-			int keepRecent,
+			int keepRecentTokens,
 			int tokensBefore,
 			AtomicBoolean abort
 	) {
@@ -324,7 +517,7 @@ public final class AgentLoop {
 		AgentEvent.CompactionMethod method = AgentEvent.CompactionMethod.HEURISTIC;
 		if (config.llmCompaction() && !summaryFailed) {
 			boolean[] called = {false};
-			replacement = compactor.compact(input, keepRecent, abort, () -> {
+			replacement = compactor.compact(input, keepRecentTokens, messageBudget(), abort, () -> {
 				called[0] = true;
 				emit(new AgentEvent.CompactionStarted(tokensBefore));
 			});
@@ -337,7 +530,7 @@ public final class AgentLoop {
 					: AgentEvent.CompactionMethod.HEURISTIC_FALLBACK;
 		}
 		if (replacement == null) {
-			ContextManager.CompactionResult result = ContextManager.forceCompact(input, keepRecent, tokensBefore);
+			ContextManager.CompactionResult result = ContextManager.forceCompact(input, keepRecentTokens, tokensBefore);
 			if (!result.compacted()) {
 				return false;
 			}
@@ -349,6 +542,8 @@ public final class AgentLoop {
 			}
 			history.clear();
 			history.addAll(replacement);
+			// The provider's count described the history before this.
+			measuredReply = null;
 		}
 		emit(new AgentEvent.CompactionPerformed(source.size(), replacement.size(), tokensBefore, method));
 		return true;
@@ -360,12 +555,12 @@ public final class AgentLoop {
 		}
 	}
 
-	private boolean isDoomLoop(ContentBlock.ToolCall call) {
+	private boolean isDoomLoop(ContentBlock.ToolCall call, JsonObject arguments) {
 		int threshold = config.doomLoopThreshold();
 		if (threshold <= 1 || POLLING_TOOLS.contains(call.name())) {
 			return false;
 		}
-		String sig = call.name() + ":" + ContextManager.canonicalJson(call.arguments());
+		String sig = call.name() + ":" + ContextManager.canonicalJson(arguments) + call.argumentsError();
 		synchronized (historyLock) {
 			recentCallSignatures.addLast(sig);
 			while (recentCallSignatures.size() > threshold) {
@@ -383,36 +578,52 @@ public final class AgentLoop {
 		}
 	}
 
-	private void executeToolCall(ContentBlock.ToolCall call, AtomicBoolean abort) {
+	/** Answers a call that must not run, so the history stays valid and the player sees what happened. */
+	private void skipToolCall(ContentBlock.ToolCall call, String reason) {
 		emit(new AgentEvent.ToolCallStart(call.id(), call.name(), call.arguments()));
+		ToolResult result = ToolResult.error(reason);
+		appendHistory(Message.toolResult(call.id(), call.name(), result.text(), true));
+		emit(new AgentEvent.ToolCallEnd(call.id(), call.name(), result, 0));
+	}
+
+	private void executeToolCall(ContentBlock.ToolCall call, AtomicBoolean abort) {
+		Optional<Tool> maybeTool = tools.get(call.name());
+		ToolArguments.Checked checked = !call.argumentsError().isEmpty()
+				? new ToolArguments.Checked(call.arguments(), "Invalid arguments for tool '" + call.name() + "': "
+						+ call.argumentsError() + ". Call it again with a valid JSON object.")
+				: maybeTool.map(tool -> ToolArguments.check(tool.name(), call.arguments(), tool.parametersSchema()))
+						.orElseGet(() -> new ToolArguments.Checked(call.arguments(), ""));
+		JsonObject arguments = checked.arguments();
+
+		emit(new AgentEvent.ToolCallStart(call.id(), call.name(), arguments));
 		long start = System.currentTimeMillis();
 
 		ToolResult result;
 		try {
-			if (isDoomLoop(call)) {
+			if (isDoomLoop(call, arguments)) {
 				emit(new AgentEvent.DoomLoopDetected(call.name(), config.doomLoopThreshold()));
 				result = ToolResult.error(
 						"Repeated identical tool call '" + call.name() + "' " + config.doomLoopThreshold()
 								+ " times in a row. Stop repeating it and try a different approach or explain the blocker."
 				);
+			} else if (maybeTool.isEmpty()) {
+				result = ToolResult.error("Unknown tool: " + call.name());
+			} else if (!checked.error().isEmpty()) {
+				result = ToolResult.error(checked.error());
 			} else {
-				Optional<Tool> maybeTool = tools.get(call.name());
-				if (maybeTool.isEmpty()) {
-					result = ToolResult.error("Unknown tool: " + call.name());
-				} else {
-					Tool tool = maybeTool.get();
-					boolean allowed = permissions.isPermitted(tool.permissionKind(), tool.name(), call.arguments());
-					emit(new AgentEvent.PermissionChecked(tool.name(), tool.permissionKind(), allowed));
+				Tool tool = maybeTool.get();
+				// Checked with the repaired arguments, since those are what will run.
+				PermissionPolicy.Verdict verdict = permissions.check(tool.permissionKind(), tool.name(), arguments);
+				emit(new AgentEvent.PermissionChecked(tool.name(), tool.permissionKind(), verdict.allowed()));
 
-					if (!allowed) {
-						result = ToolResult.error("Permission denied for tool '" + tool.name()
-								+ "' (category: " + tool.permissionKind() + ").");
-					} else {
-						ToolContext ctx = new ToolContext(abort, msg -> emit(new AgentEvent.AssistantText("[tool] " + msg)));
-						result = tool.execute(call.arguments(), ctx);
-						if (result == null) {
-							result = ToolResult.ok("");
-						}
+				if (!verdict.allowed()) {
+					result = ToolResult.error(verdict.message());
+				} else {
+					ToolContext ctx = new ToolContext(
+							abort, msg -> emit(new AgentEvent.ToolProgress(call.id(), call.name(), msg)));
+					result = tool.execute(arguments, ctx);
+					if (result == null) {
+						result = ToolResult.ok("");
 					}
 				}
 			}
@@ -423,11 +634,47 @@ public final class AgentLoop {
 			result = ToolResult.error("Tool failed: " + err);
 		}
 
-		result = result.truncateTo(config.maxToolOutputChars());
+		OutputLimit limit = maybeTool.map(Tool::outputLimit).orElse(OutputLimit.DEFAULT);
+		result = result.truncateTo(
+				limit.maxChars() > 0 ? limit.maxChars() : config.maxToolOutputChars(), limit.keep(), limit.hint());
 		long elapsed = System.currentTimeMillis() - start;
 
 		appendHistory(Message.toolResult(call.id(), call.name(), result.text(), result.isError(), result.images()));
 		emit(new AgentEvent.ToolCallEnd(call.id(), call.name(), result, elapsed));
+	}
+
+	/** Gemini drops a call it cannot parse and reports only why it stopped. */
+	private static String emptyReplyNudge(String stopReason) {
+		return stopReason.startsWith(MALFORMED_CALL)
+				? CONTINUE_AFTER_MALFORMED_CALL
+				: CONTINUE_AFTER_EMPTY_RESPONSE;
+	}
+
+	private static boolean isOutputLimit(String stopReason) {
+		String reason = stopReason.toLowerCase(Locale.ROOT);
+		return reason.equals("length") || reason.contains("max_tokens") || reason.contains("context_window_exceeded");
+	}
+
+	private static boolean isBlocked(String stopReason) {
+		String reason = stopReason.toLowerCase(Locale.ROOT);
+		return reason.contains("safety") || reason.contains("filter") || reason.contains("refusal")
+				|| reason.contains("recitation") || reason.contains("blocked") || reason.contains("prohibited");
+	}
+
+	private static String detail(LlmResponse response) {
+		return "finishReason=" + response.stopReason()
+				+ ", in=" + response.usage().inputTokens()
+				+ ", out=" + response.usage().outputTokens();
+	}
+
+	private static String emptyResponseMessage(String stopReason) {
+		if (isOutputLimit(stopReason)) {
+			return "The model ran out of output tokens before replying.";
+		}
+		if (isBlocked(stopReason)) {
+			return "The provider's safety filter blocked the reply.";
+		}
+		return "The model returned an empty response.";
 	}
 
 	private RunResult finish(int steps, String finalText, AgentEvent.StopReason reason) {
@@ -437,6 +684,52 @@ public final class AgentLoop {
 
 	private void emit(AgentEvent event) {
 		listener.accept(event);
+	}
+
+	/** Turns one streamed reply into events and measures how long the model reasoned. */
+	private final class StreamRelay implements StreamListener {
+		/** The first stretch counts from the request, since models often reason before sending anything. */
+		private long reasoningStartNs = System.nanoTime();
+		private long lastReasoningNs;
+		private boolean reasoning;
+		private boolean streamedText;
+
+		@Override
+		public void onText(String delta) {
+			if (delta != null && !delta.isEmpty()) {
+				endReasoning();
+				streamedText = true;
+				emit(new AgentEvent.TextDelta(delta));
+			}
+		}
+
+		@Override
+		public void onReasoning(String delta) {
+			lastReasoningNs = System.nanoTime();
+			if (!reasoning) {
+				reasoning = true;
+				if (reasoningStartNs == 0) {
+					reasoningStartNs = lastReasoningNs;
+				}
+			}
+			if (delta != null && !delta.isEmpty()) {
+				emit(new AgentEvent.ReasoningDelta(delta));
+			}
+		}
+
+		@Override
+		public void onToolCall() {
+			endReasoning();
+		}
+
+		private void endReasoning() {
+			if (reasoning) {
+				reasoning = false;
+				emit(new AgentEvent.ReasoningEnd((lastReasoningNs - reasoningStartNs) / 1_000_000L));
+			}
+			// Output has begun, so any later reasoning is timed from its own start.
+			reasoningStartNs = 0;
+		}
 	}
 
 	public record RunResult(int steps, String finalText, AgentEvent.StopReason reason) {}

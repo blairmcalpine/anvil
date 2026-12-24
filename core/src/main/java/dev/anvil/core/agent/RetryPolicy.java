@@ -37,8 +37,15 @@ public record RetryPolicy(
 		}
 	}
 
+	public static final int DEFAULT_MAX_ATTEMPTS = 8;
+
+	/** Backs off 2s, 4s, 8s, 16s, then 30s per attempt: about two and a half minutes before giving up. */
 	public static RetryPolicy defaults() {
-		return new RetryPolicy(5, 2_000L, 2.0, 0.25, 30_000L, 90_000L);
+		return new RetryPolicy(DEFAULT_MAX_ATTEMPTS, 2_000L, 2.0, 0.25, 30_000L, 90_000L);
+	}
+
+	public RetryPolicy withMaxAttempts(int attempts) {
+		return new RetryPolicy(attempts, initialDelayMs, backoffFactor, jitterFactor, maxDelayNoHeaderMs, maxRetryAfterMs);
 	}
 
 	public static RetryPolicy none() {

@@ -40,6 +40,11 @@ public record ToolResult(String text, boolean isError, boolean truncated, List<C
 	}
 
 	public ToolResult truncateTo(int maxChars) {
+		return truncateTo(maxChars, OutputLimit.Keep.HEAD_TAIL, "");
+	}
+
+	/** Cuts to {@code maxChars} of the original text, adding a note that says how much is missing. */
+	public ToolResult truncateTo(int maxChars, OutputLimit.Keep keep, String hint) {
 		if (maxChars < 0) {
 			throw new IllegalArgumentException("maxChars must not be negative: " + maxChars);
 		}
@@ -47,8 +52,14 @@ public record ToolResult(String text, boolean isError, boolean truncated, List<C
 			return this;
 		}
 		int omitted = text.length() - maxChars;
-		String bounded = text.substring(0, maxChars)
-				+ "\n\n[truncated: omitted " + omitted + " characters to fit context budget]";
+		String note = "[truncated: omitted " + omitted + " characters to fit context budget"
+				+ (hint.isEmpty() ? "" : ". " + hint) + "]";
+		String bounded = switch (keep) {
+			case HEAD -> text.substring(0, maxChars) + "\n\n" + note;
+			case TAIL -> note + "\n\n" + text.substring(text.length() - maxChars);
+			case HEAD_TAIL -> text.substring(0, maxChars - maxChars / 2) + "\n\n" + note + "\n\n"
+					+ text.substring(text.length() - maxChars / 2);
+		};
 		return new ToolResult(bounded, isError, true, images);
 	}
 }

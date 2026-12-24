@@ -22,6 +22,11 @@ public interface Tool {
 	/** Risk tier used by {@link dev.anvil.core.permission.PermissionPolicy}. */
 	PermissionKind permissionKind();
 
+	/** How much output reaches the model. Override for tools whose useful output is larger or ends with it. */
+	default OutputLimit outputLimit() {
+		return OutputLimit.DEFAULT;
+	}
+
 	/** Execute the tool with validated/parsed JSON arguments. */
 	ToolResult execute(JsonObject arguments, ToolContext context);
 }

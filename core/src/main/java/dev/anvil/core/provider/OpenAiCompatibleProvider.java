@@ -4,6 +4,7 @@ import com.google.gson.Gson;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 
 import dev.anvil.core.message.ContentBlock;
 import dev.anvil.core.message.Message;
@@ -23,7 +24,6 @@ import java.util.Objects;
 import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.function.Consumer;
 
 /**
  * Adapter for the OpenAI Chat Completions API and compatible endpoints:
@@ -34,6 +34,8 @@ public final class OpenAiCompatibleProvider implements LlmProvider {
 	private static final Gson GSON = new Gson();
 	private final ProviderConfig config;
 	private final HttpClient http;
+	/** Set once a server refuses {@code stream_options}; context size is then estimated. */
+	private volatile boolean usageRefused;
 
 	public OpenAiCompatibleProvider(ProviderConfig config) {
 		this(config, ProviderHttpHelper.defaultClient());
@@ -71,11 +73,63 @@ public final class OpenAiCompatibleProvider implements LlmProvider {
 	}
 
 	@Override
-	public LlmResponse complete(LlmRequest request, AtomicBoolean cancelled, Consumer<String> onTextDelta)
+	public LlmResponse complete(LlmRequest request, AtomicBoolean cancelled, StreamListener listener)
 			throws Exception {
 		Objects.requireNonNull(request, "request must not be null");
 		JsonObject body = buildRequestBody(request);
 		body.addProperty("stream", true);
+		addEffort(body);
+		if (!usageRefused) {
+			JsonObject streamOptions = new JsonObject();
+			streamOptions.addProperty("include_usage", true);
+			body.add("stream_options", streamOptions);
+		}
+		while (true) {
+			try {
+				return stream(body, cancelled, listener);
+			} catch (ProviderException e) {
+				String error = e.redactedBody().toLowerCase(Locale.ROOT);
+				if (e.kind() == ProviderException.ErrorKind.BAD_REQUEST && body.has("stream_options")
+						&& (error.contains("stream_options") || error.contains("include_usage"))) {
+					usageRefused = true;
+					body.remove("stream_options");
+				} else if ((body.has("reasoning") || body.has("reasoning_effort"))
+						&& (ProviderHttpHelper.isThinkingRejected(e) || ProviderHttpHelper.isEffortRejected(e))) {
+					body.remove("reasoning");
+					body.remove("reasoning_effort");
+				} else {
+					throw e;
+				}
+			}
+		}
+	}
+
+	/**
+	 * Gemini rejects a tool result when the signed reasoning behind its call is missing. Claude does not, but
+	 * rejects reasoning whose earlier messages changed, as Anvil's do, so only Gemini's is sent back.
+	 */
+	private String replayBinding() {
+		return "openrouter".equals(config.type()) && config.model().startsWith("google/")
+				? "openrouter:" + config.model()
+				: "";
+	}
+
+	/** OpenRouter nests the level; OpenAI, Groq, Ollama, and compatible servers take a flat field. */
+	private void addEffort(JsonObject body) {
+		Effort effort = config.effort();
+		if (effort == Effort.DEFAULT) {
+			return;
+		}
+		if ("openrouter".equals(config.type())) {
+			JsonObject reasoning = new JsonObject();
+			reasoning.addProperty("effort", effort.id());
+			body.add("reasoning", reasoning);
+		} else {
+			body.addProperty("reasoning_effort", effort.id());
+		}
+	}
+
+	private LlmResponse stream(JsonObject body, AtomicBoolean cancelled, StreamListener listener) throws Exception {
 		String endpoint = config.resolvedBaseUrl() + "/chat/completions";
 
 		HttpRequest.Builder reqBuilder = HttpRequest.newBuilder()
@@ -88,23 +142,48 @@ public final class OpenAiCompatibleProvider implements LlmProvider {
 			reqBuilder.header("Authorization", "Bearer " + config.apiKey());
 		}
 
-		OpenAiStreamAccumulator acc = new OpenAiStreamAccumulator(onTextDelta);
-		ProviderHttpHelper.streamSse(http, reqBuilder.build(), cancelled, "OpenAI-compatible", config.apiKey(), acc::accept);
+		OpenAiStreamAccumulator acc = new OpenAiStreamAccumulator(listener, replayBinding());
+		if (ProviderHttpHelper.streamSse(
+				http, reqBuilder.build(), cancelled, "OpenAI-compatible", config.apiKey(), acc::accept)) {
+			acc.done();
+		}
 		return acc.build();
 	}
 
 	static final class OpenAiStreamAccumulator {
-		private final Consumer<String> onTextDelta;
+		private final StreamListener listener;
 		private final StringBuilder text = new StringBuilder();
 		private final Map<Integer, ToolFragment> toolFragments = new TreeMap<>();
 		private String stopReason = "stop";
+		/** Servers differ: some send a finish_reason, some only [DONE], most both. */
+		private boolean finished;
+		private LlmResponse.Usage usage = LlmResponse.Usage.EMPTY;
+		private final JsonArray details = new JsonArray();
+		private final String binding;
 
-		OpenAiStreamAccumulator(Consumer<String> onTextDelta) {
-			this.onTextDelta = onTextDelta != null ? onTextDelta : s -> {};
+		OpenAiStreamAccumulator(StreamListener listener) {
+			this(listener, "");
+		}
+
+		/** @param binding the model whose reasoning is kept for sending back, or empty to only show it */
+		OpenAiStreamAccumulator(StreamListener listener, String binding) {
+			this.listener = listener != null ? listener : StreamListener.NONE;
+			this.binding = binding;
+		}
+
+		void done() {
+			finished = true;
 		}
 
 		void accept(String jsonLine) {
 			JsonObject chunk = ProviderHttpHelper.parseJsonObject(jsonLine, "OpenAI-compatible stream");
+			if (chunk.has("error") && chunk.get("error").isJsonObject()) {
+				throw ErrorClassifier.fromStreamError(chunk.getAsJsonObject("error"), "OpenAI-compatible", "");
+			}
+			// With include_usage the totals arrive in a last chunk that has no choices.
+			if (chunk.has("usage") && chunk.get("usage").isJsonObject()) {
+				usage = readUsage(chunk.getAsJsonObject("usage"));
+			}
 			if (!chunk.has("choices") || !chunk.get("choices").isJsonArray()) {
 				return;
 			}
@@ -116,17 +195,28 @@ public final class OpenAiCompatibleProvider implements LlmProvider {
 			String finish = ProviderHttpHelper.optionalString(choice, "finish_reason", "");
 			if (!finish.isEmpty()) {
 				stopReason = finish;
+				finished = true;
 			}
 			if (!choice.has("delta") || !choice.get("delta").isJsonObject()) {
 				return;
 			}
 			JsonObject delta = choice.getAsJsonObject("delta");
+			for (JsonElement detail : ProviderHttpHelper.optionalArray(delta, "reasoning_details")) {
+				if (detail.isJsonObject()) {
+					addDetail(detail.getAsJsonObject());
+				}
+			}
+			String reasoning = reasoningText(delta);
+			if (!reasoning.isEmpty()) {
+				listener.onReasoning(reasoning);
+			}
 			String content = ProviderHttpHelper.optionalString(delta, "content", "");
 			if (!content.isEmpty()) {
 				text.append(content);
-				onTextDelta.accept(content);
+				listener.onText(content);
 			}
 			if (delta.has("tool_calls") && delta.get("tool_calls").isJsonArray()) {
+				listener.onToolCall();
 				for (JsonElement elem : delta.getAsJsonArray("tool_calls")) {
 					if (!elem.isJsonObject()) {
 						continue;
@@ -153,8 +243,62 @@ public final class OpenAiCompatibleProvider implements LlmProvider {
 			}
 		}
 
+		/** Joins the pieces of one entry, as pi does. Encrypted entries always arrive whole. */
+		private void addDetail(JsonObject detail) {
+			JsonObject last = details.isEmpty() ? null : details.get(details.size() - 1).getAsJsonObject();
+			String type = ProviderHttpHelper.optionalString(detail, "type", "");
+			String field = switch (type) {
+				case "reasoning.text" -> "text";
+				case "reasoning.summary" -> "summary";
+				default -> "";
+			};
+			boolean continues = last != null && !field.isEmpty()
+					&& type.equals(ProviderHttpHelper.optionalString(last, "type", ""))
+					&& (!detail.has("index") || !last.has("index") || detail.get("index").equals(last.get("index")));
+			if (!continues) {
+				details.add(detail.deepCopy());
+				return;
+			}
+			last.addProperty(field, ProviderHttpHelper.optionalString(last, field, "")
+					+ ProviderHttpHelper.optionalString(detail, field, ""));
+			for (Map.Entry<String, JsonElement> entry : detail.entrySet()) {
+				if (!last.has(entry.getKey()) || last.get(entry.getKey()).isJsonNull()) {
+					last.add(entry.getKey(), entry.getValue());
+				}
+			}
+		}
+
+		/**
+		 * Reasoning has no standard field here: OpenRouter, Groq, and Ollama use {@code reasoning}, DeepSeek
+		 * and vLLM {@code reasoning_content}. Some send several at once, so only the first is used.
+		 */
+		private static String reasoningText(JsonObject delta) {
+			String text = ProviderHttpHelper.optionalString(delta, "reasoning", "");
+			if (text.isEmpty()) {
+				text = ProviderHttpHelper.optionalString(delta, "reasoning_content", "");
+			}
+			if (!text.isEmpty() || !delta.has("reasoning_details") || !delta.get("reasoning_details").isJsonArray()) {
+				return text;
+			}
+			StringBuilder details = new StringBuilder();
+			for (JsonElement elem : delta.getAsJsonArray("reasoning_details")) {
+				if (elem.isJsonObject()) {
+					JsonObject detail = elem.getAsJsonObject();
+					details.append(ProviderHttpHelper.optionalString(detail, "text", ""));
+					details.append(ProviderHttpHelper.optionalString(detail, "summary", ""));
+				}
+			}
+			return details.toString();
+		}
+
 		LlmResponse build() {
+			if (!finished) {
+				throw ErrorClassifier.truncatedStream("OpenAI-compatible");
+			}
 			List<ContentBlock> blocks = new ArrayList<>();
+			if (!binding.isEmpty() && !details.isEmpty()) {
+				blocks.add(new ContentBlock.Thinking("", "", GSON.toJson(details), binding));
+			}
 			if (!text.isEmpty()) {
 				blocks.add(new ContentBlock.Text(text.toString()));
 			}
@@ -162,17 +306,10 @@ public final class OpenAiCompatibleProvider implements LlmProvider {
 				if (frag.name.isBlank()) {
 					continue;
 				}
-				String rawArgs = frag.arguments.toString();
-				JsonObject parsedArgs = rawArgs.isBlank()
-						? new JsonObject()
-						: ProviderHttpHelper.parseJsonObject(
-								rawArgs,
-								"OpenAI-compatible streamed tool arguments (finish_reason=" + stopReason + ")"
-						);
 				String id = frag.id.isBlank() ? UUID.randomUUID().toString() : frag.id;
-				blocks.add(new ContentBlock.ToolCall(id, frag.name, parsedArgs));
+				blocks.add(ProviderHttpHelper.toolCall(id, frag.name, frag.arguments.toString(), ""));
 			}
-			return new LlmResponse(blocks, stopReason, LlmResponse.Usage.EMPTY);
+			return new LlmResponse(blocks, stopReason, usage);
 		}
 
 		private static final class ToolFragment {
@@ -248,6 +385,13 @@ public final class OpenAiCompatibleProvider implements LlmProvider {
 				obj.add("content", contentArr);
 			} else if (!text.isEmpty() || toolCalls.isEmpty()) {
 				obj.addProperty("content", text);
+			}
+
+			for (ContentBlock block : msg.blocks()) {
+				if (block instanceof ContentBlock.Thinking thinking && !replayBinding().isEmpty()
+						&& thinking.binding().equals(replayBinding())) {
+					obj.add("reasoning_details", JsonParser.parseString(thinking.redactedData()));
+				}
 			}
 
 			if (!toolCalls.isEmpty()) {
@@ -351,31 +495,32 @@ public final class OpenAiCompatibleProvider implements LlmProvider {
 						? callObj.getAsJsonObject("function")
 						: null;
 				if (fn == null) {
-					throw new IllegalStateException("Tool call missing 'function' object: " + callObj);
+					throw new IllegalStateException("Tool call missing 'function' object");
 				}
 				String name = ProviderHttpHelper.optionalString(fn, "name", "");
 				if (name.isBlank()) {
-					throw new IllegalStateException("Tool call missing function name: " + callObj);
+					throw new IllegalStateException("Tool call missing function name");
 				}
-				String argsStr = ProviderHttpHelper.optionalString(fn, "arguments", "{}");
-				JsonObject args = argsStr.isBlank()
-						? new JsonObject()
-						: ProviderHttpHelper.parseJsonObject(
-								argsStr,
-								"OpenAI-compatible tool arguments (finish_reason=" + stopReason + ")"
-						);
-				blocks.add(new ContentBlock.ToolCall(id, name, args));
+				blocks.add(ProviderHttpHelper.toolCall(
+						id, name, ProviderHttpHelper.optionalString(fn, "arguments", ""), ""));
 			}
 		}
 
 		LlmResponse.Usage usage = LlmResponse.Usage.EMPTY;
 		if (root.has("usage") && root.get("usage").isJsonObject()) {
 			JsonObject u = root.getAsJsonObject("usage");
-			int in = ProviderHttpHelper.optionalInt(u, "prompt_tokens", 0);
-			int out = ProviderHttpHelper.optionalInt(u, "completion_tokens", 0);
-			usage = new LlmResponse.Usage(in, out);
+			usage = readUsage(u);
 		}
 
 		return new LlmResponse(blocks, stopReason, usage);
+	}
+
+	/** {@code prompt_tokens} includes the cached ones. */
+	private static LlmResponse.Usage readUsage(JsonObject u) {
+		int prompt = ProviderHttpHelper.optionalInt(u, "prompt_tokens", 0);
+		int cached = ProviderHttpHelper.optionalInt(
+				ProviderHttpHelper.optionalObject(u, "prompt_tokens_details"), "cached_tokens", 0);
+		return new LlmResponse.Usage(
+				Math.max(0, prompt - cached), ProviderHttpHelper.optionalInt(u, "completion_tokens", 0), cached, 0);
 	}
 }

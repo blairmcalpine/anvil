@@ -50,4 +50,14 @@ class SessionSnapshotStoreTest {
 		SessionSnapshotStore.deleteIfExists(file);
 		assertTrue(SessionSnapshotStore.load(file).isEmpty());
 	}
+
+	@Test
+	void roundTripsThinkingBlocks(@TempDir Path dir) throws IOException {
+		ContentBlock thinking = new ContentBlock.Thinking("plan", "sig", "enc", "hash");
+		ContentBlock interim = new ContentBlock.Text("Looking around.", "commentary");
+		Path file = dir.resolve("thinking.json");
+		SessionSnapshotStore.save(file, List.of(Message.assistant(List.of(thinking, interim))));
+
+		assertEquals(List.of(thinking, interim), SessionSnapshotStore.load(file).getFirst().blocks());
+	}
 }

@@ -17,6 +17,7 @@ import dev.anvil.core.provider.LlmProvider;
 import dev.anvil.core.provider.LlmRequest;
 import dev.anvil.core.provider.LlmResponse;
 import dev.anvil.core.provider.ProviderException;
+import dev.anvil.core.provider.StreamListener;
 import dev.anvil.core.tool.Tool;
 import dev.anvil.core.tool.ToolContext;
 import dev.anvil.core.tool.ToolRegistry;
@@ -239,11 +240,10 @@ class ResilientSessionTest {
 				Message.toolResult("c3", "render_region", "s3", false, List.of(img3))
 		);
 
-		List<Message> pruned = ContextManager.pruneImages(history, 2);
+		List<Message> pruned = ContextManager.pruneImages(history, 0);
 		assertEquals("sig_xyz", ((ContentBlock.ToolCall) pruned.get(0).blocks().get(0)).thoughtSignature());
 		assertTrue(pruned.get(1).blocks().get(1) instanceof ContentBlock.Text);
-		assertTrue(pruned.get(2).blocks().get(1) instanceof ContentBlock.Image);
-		assertTrue(pruned.get(3).blocks().get(1) instanceof ContentBlock.Image);
+		assertTrue(pruned.get(3).blocks().get(1) instanceof ContentBlock.Text);
 		// Original history stays intact.
 		assertTrue(history.get(1).blocks().get(1) instanceof ContentBlock.Image);
 		assertTrue(ContextManager.estimateTokens(pruned) < ContextManager.estimateTokens(history));
@@ -286,6 +286,137 @@ class ResilientSessionTest {
 		String redacted = ProviderException.redactSecrets("bad key AIzaSecret12345 Bearer tok_987654321", "AIzaSecret12345");
 		assertFalse(redacted.contains("AIzaSecret12345"));
 		assertFalse(redacted.contains("tok_987654321"));
+	}
+
+	@Test
+	void geminiFreeTierPerMinuteLimitIsRetriedAfterItsHint() {
+		String perMinute = """
+				{"error": {"code": 429, "status": "RESOURCE_EXHAUSTED",
+				"message": "You exceeded your current quota, please check your plan.\\n* Quota exceeded for metric: \
+				generativelanguage.googleapis.com/generate_content_free_tier_input_token_count, limit: 250000, \
+				model: gemini-2.5-flash\\nPlease retry in 40.5s."}}
+				""";
+		ProviderException e = ErrorClassifier.fromHttpResponse(new FakeResponse(429, perMinute), "Gemini", "");
+
+		assertEquals(ProviderException.ErrorKind.TRANSIENT, e.kind());
+		assertEquals(40_500L, e.suggestedDelayMs());
+		assertEquals("Rate limited by Gemini.", e.userMessage());
+		assertTrue(e.getMessage().contains("429"));
+	}
+
+	@Test
+	void hardQuotasStayTerminalWithTheProvidersExplanation() {
+		String perDay = "{\"error\":{\"code\":429,\"message\":\"Quota exceeded for metric: "
+				+ "GenerateRequestsPerDayPerProjectPerModel-FreeTier, limit: 0\"}}";
+		assertEquals(ProviderException.ErrorKind.AUTH_OR_QUOTA,
+				ErrorClassifier.fromHttpResponse(new FakeResponse(429, perDay), "Gemini", "").kind());
+
+		String openAi = "{\"error\":{\"message\":\"You exceeded your current quota, please check your plan and "
+				+ "billing details.\",\"type\":\"insufficient_quota\"}}";
+		assertEquals(
+				"Out of quota or credits on the provider. You exceeded your current quota, please check your "
+						+ "plan and billing details.",
+				ErrorClassifier.fromHttpResponse(new FakeResponse(429, openAi), "OpenAI-compatible", "").userMessage());
+
+		String anthropic = "{\"type\":\"error\",\"error\":{\"type\":\"authentication_error\","
+				+ "\"message\":\"invalid x-api-key\"}}";
+		assertEquals("Anthropic rejected the API key. Check it on the Model screen. invalid x-api-key",
+				ErrorClassifier.fromHttpResponse(new FakeResponse(401, anthropic), "Anthropic", "").userMessage());
+		assertEquals("Anthropic is overloaded.",
+				ErrorClassifier.fromHttpResponse(new FakeResponse(529, "{}"), "Anthropic", "").userMessage());
+	}
+
+	@Test
+	void exhaustedRetriesReportAPlainMessageWithTechnicalDetail() {
+		LlmProvider limited = new LlmProvider() {
+			@Override
+			public String name() {
+				return "limited";
+			}
+
+			@Override
+			public LlmResponse complete(LlmRequest request, AtomicBoolean cancelled) {
+				throw ErrorClassifier.fromHttpResponse(
+						new FakeResponse(429, "{\"error\":{\"message\":\"slow down\"}}"), "Anthropic", "");
+			}
+		};
+		List<AgentEvent> events = new ArrayList<>();
+		AgentConfig cfg = new AgentConfig(
+				"sys", 5, 8_000, 32_000, 12, 1024, new RetryPolicy(2, 1L, 2.0, 0.0, 1L, 1L), 2, 3);
+		AgentSession session = new AgentSession(limited, new ToolRegistry(), PermissionPolicy.allowAll(), cfg, events::add);
+
+		assertEquals(AgentEvent.StopReason.ERROR, session.send("Hi").reason());
+		AgentEvent.Error error = events.stream()
+				.filter(AgentEvent.Error.class::isInstance)
+				.map(AgentEvent.Error.class::cast)
+				.findFirst()
+				.orElseThrow();
+		assertEquals("Rate limited by Anthropic. Gave up after 2 retries.", error.message());
+		assertTrue(error.detail().contains("429"));
+		assertTrue(error.detail().contains("slow down"));
+		assertTrue(events.stream()
+				.filter(AgentEvent.RetryScheduled.class::isInstance)
+				.map(AgentEvent.RetryScheduled.class::cast)
+				.allMatch(r -> r.reason().equals("Rate limited by Anthropic.")));
+	}
+
+	@Test
+	void contextSizeIsKnownWhileTheRunIsStillGoing() {
+		AgentSession[] session = new AgentSession[1];
+		int[] seen = {0};
+		LlmProvider provider = new LlmProvider() {
+			@Override
+			public String name() {
+				return "sized";
+			}
+
+			@Override
+			public LlmResponse complete(LlmRequest request, AtomicBoolean cancelled) {
+				seen[0] = session[0].snapshot().estimatedTokens();
+				return new LlmResponse(List.of(new ContentBlock.Text("Hi")), "stop", LlmResponse.Usage.EMPTY);
+			}
+		};
+		AgentConfig cfg = new AgentConfig("sys", 5, 8_000, 32_000, 12, 1024, RetryPolicy.none(), 2, 3);
+		session[0] = new AgentSession(provider, new ToolRegistry(), PermissionPolicy.allowAll(), cfg, null);
+
+		session[0].send("Build a cabin");
+
+		assertTrue(seen[0] > 0);
+	}
+
+	@Test
+	void reasoningIsTimedUntilTheReplyStarts() {
+		LlmProvider thinker = new LlmProvider() {
+			@Override
+			public String name() {
+				return "thinker";
+			}
+
+			@Override
+			public LlmResponse complete(LlmRequest request, AtomicBoolean cancelled) {
+				throw new AssertionError("should stream");
+			}
+
+			@Override
+			public LlmResponse complete(LlmRequest request, AtomicBoolean cancelled, StreamListener listener)
+					throws InterruptedException {
+				Thread.sleep(60);
+				listener.onReasoning("hmm");
+				listener.onText("Hi");
+				Thread.sleep(300);
+				return new LlmResponse(List.of(new ContentBlock.Text("Hi")), "stop", LlmResponse.Usage.EMPTY);
+			}
+		};
+		List<AgentEvent> events = new ArrayList<>();
+		AgentConfig cfg = new AgentConfig("sys", 5, 8_000, 32_000, 12, 1024, RetryPolicy.none(), 2, 3);
+		new AgentSession(thinker, new ToolRegistry(), PermissionPolicy.allowAll(), cfg, events::add).send("Hey");
+
+		List<String> order = events.stream().map(AgentEvent::type)
+				.filter(t -> t.startsWith("reasoning") || t.equals("text_delta")).toList();
+		assertEquals(List.of("reasoning_delta", "reasoning_end", "text_delta"), order);
+		long ms = events.stream().filter(AgentEvent.ReasoningEnd.class::isInstance)
+				.map(AgentEvent.ReasoningEnd.class::cast).findFirst().orElseThrow().durationMs();
+		assertTrue(ms >= 50 && ms < 300, "counts the silent wait but not the reply: " + ms);
 	}
 
 	private record FakeResponse(int statusCode, String body) implements java.net.http.HttpResponse<String> {

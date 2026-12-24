@@ -9,6 +9,7 @@
 	],
 	"license": "MIT",
 	"environment": "client",
+	"accessWidener": "anvil.classtweaker",
 	"entrypoints": {
 		"client": [
 			"dev.anvil.mod.AnvilClientMod"

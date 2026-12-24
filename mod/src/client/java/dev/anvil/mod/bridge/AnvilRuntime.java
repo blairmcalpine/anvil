@@ -1,31 +1,32 @@
 package dev.anvil.mod.bridge;
 
-import dev.anvil.core.agent.AgentConfig;
 import dev.anvil.core.agent.AgentSession;
-import dev.anvil.core.agent.RetryPolicy;
-import dev.anvil.core.permission.PermissionDecision;
-import dev.anvil.core.permission.PermissionKind;
+import dev.anvil.core.agent.AgentSetup;
 import dev.anvil.core.permission.PermissionPolicy;
-import dev.anvil.core.provider.LlmProvider;
+import dev.anvil.core.permission.PermissionRule;
 import dev.anvil.core.provider.ProviderConfig;
 import dev.anvil.core.provider.ProviderFactory;
 import dev.anvil.core.session.SessionLog;
+import dev.anvil.core.tool.ToolContext;
 import dev.anvil.core.tool.ToolRegistry;
-import dev.anvil.core.tool.ToolResult;
 import dev.anvil.mod.config.AnvilConfig;
 import dev.anvil.mod.tools.MinecraftTools;
+import dev.anvil.mod.ui.Notice;
 import dev.anvil.mod.ui.SessionTabs;
 import dev.anvil.mod.ui.TranscriptStore;
 
+import net.minecraft.client.Minecraft;
+
 import java.io.IOException;
 import java.nio.file.Path;
-import java.time.LocalDateTime;
-import java.time.format.DateTimeFormatter;
-import java.util.LinkedHashMap;
+import java.util.ArrayList;
 import java.util.List;
-import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -36,7 +37,6 @@ import java.util.logging.Logger;
 public final class AnvilRuntime implements AutoCloseable {
 
 	private static final Logger LOG = Logger.getLogger(AnvilRuntime.class.getName());
-	private static final DateTimeFormatter STAMP = DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss");
 
 	private final Path configDir;
 	private final SessionWorkspace workspace;
@@ -44,11 +44,18 @@ public final class AnvilRuntime implements AutoCloseable {
 
 	private volatile AnvilConfig config;
 	private volatile ProviderConfig providerConfig;
+	/** What every tab's session sends its next request with. */
+	private volatile AgentSetup setup;
 
 	public AnvilRuntime(Path configDir) {
 		this.configDir = Objects.requireNonNull(configDir, "configDir must not be null");
-		this.workspace = new SessionWorkspace(configDir.resolve("sessions").resolve("latest-session.json"));
+		this.workspace = new SessionWorkspace(
+				configDir.resolve("sessions"), task -> Minecraft.getInstance().execute(task));
 		reload();
+	}
+
+	public void setNotifier(Consumer<Notice> notifier) {
+		workspace.setNotifier(notifier);
 	}
 
 	public List<SessionTabs.Tab<SessionTab>> tabs() {
@@ -94,6 +101,53 @@ public final class AnvilRuntime implements AutoCloseable {
 		return cfg != null ? cfg : AnvilConfig.defaults();
 	}
 
+	/** The estimated context size at which older turns are compacted. */
+	public int contextTokenBudget() {
+		AnvilConfig current = currentConfig();
+		return current.modelLimits().contextBudget(current.contextTokenBudget());
+	}
+
+	/** Whether sending would fail for lack of a key, so the screen can ask for one up front. */
+	public boolean needsApiKey() {
+		ProviderConfig current = this.providerConfig;
+		return current != null && current.requiresApiKey() && current.apiKey().isBlank();
+	}
+
+	public boolean isAnyRunning() {
+		return workspace.isAnyRunning();
+	}
+
+	/**
+	 * Saves a choice from the Model screen. With nothing running this is an ordinary save; otherwise the
+	 * tabs keep their runs and history, and use the new model from their next request.
+	 */
+	public synchronized String switchModel(AnvilConfig updated) {
+		if (!workspace.isAnyRunning()) {
+			return saveConfigAndReload(updated);
+		}
+		ProviderConfig next = updated.toProviderConfig();
+		if (next.requiresApiKey() && next.apiKey().isBlank()) {
+			return "Add an API key before switching a run to this provider.";
+		}
+		AgentSetup nextSetup;
+		try {
+			nextSetup = AgentSetups.create(updated, next);
+			AnvilConfig.save(configDir.resolve("anvil.json"), updated);
+		} catch (IllegalArgumentException e) {
+			return "Invalid provider config: " + e.getMessage();
+		} catch (IOException e) {
+			LOG.log(Level.WARNING, "Failed to save Anvil config", e);
+			return "Failed to save settings: " + e.getMessage();
+		}
+		this.config = updated;
+		this.providerConfig = next;
+		this.setup = nextSetup;
+		transcript().add(
+				TranscriptStore.EntryKind.SYSTEM,
+				"Model changed to " + updated.model() + ". Running tabs use it from their next request.");
+		return null;
+	}
+
 	public synchronized String saveConfigAndReload(AnvilConfig updated) {
 		Objects.requireNonNull(updated, "updated config must not be null");
 		if (workspace.isAnyRunning()) {
@@ -124,38 +178,62 @@ public final class AnvilRuntime implements AutoCloseable {
 		return null;
 	}
 
-	public synchronized void allowCategoryPermanently(TranscriptStore.PendingApproval pending) {
+	/** Answers a prompt with "Always": remembers the rules it offered and lets the call run. */
+	public synchronized void allowAlways(TranscriptStore.PendingApproval pending) {
 		Objects.requireNonNull(pending, "pending must not be null");
-		PermissionKind kind = pending.kind();
-		workspace.allow(kind);
-		AnvilConfig current = currentConfig();
-		Map<String, String> nextPerms = new LinkedHashMap<>(current.permissions());
-		nextPerms.put(kind.name(), PermissionDecision.ALLOW.name());
-		AnvilConfig updated = new AnvilConfig(
-				current.provider(),
-				current.baseUrl(),
-				current.apiKey(),
-				current.model(),
-				current.maxSteps(),
-				current.contextTokenBudget(),
-				current.maxRetries(),
-				current.maxRetainedImages(),
-				current.llmCompaction(),
-				nextPerms
-		);
+		List<PermissionRule> added = pending.always();
+		if (added.isEmpty()) {
+			return;
+		}
+		workspace.allow(added);
+		AnvilConfig updated = currentConfig().withRules(added);
+		this.config = updated;
 		try {
 			AnvilConfig.save(configDir.resolve("anvil.json"), updated);
-			this.config = updated;
-			transcript().add(TranscriptStore.EntryKind.SYSTEM, "Always allowing " + kind + " (saved to anvil.json).");
+			transcript().add(TranscriptStore.EntryKind.SYSTEM, "Rule saved to anvil.json. Remove it in Settings.");
 		} catch (IOException e) {
-			LOG.log(Level.WARNING, "Failed to persist Always Allow rule for " + kind, e);
+			LOG.log(Level.WARNING, "Failed to persist Always Allow rules " + added, e);
 			transcript().add(TranscriptStore.EntryKind.ERROR, "Allowed in memory, failed to save anvil.json: " + e.getMessage());
 		}
 		pending.resolve(true);
 	}
 
+	/** Blocks until done, so call it off the game thread. */
+	public UndoHistory.Outcome undo() {
+		return workspace.revert(() -> UndoHistory.shared().undo(ToolContext.noop()));
+	}
+
+	/** Blocks until done, so call it off the game thread. */
+	public UndoHistory.Outcome redo() {
+		return workspace.revert(() -> UndoHistory.shared().redo(ToolContext.noop()));
+	}
+
+	public void onJoin(WorldId world) {
+		if (!closed.get()) {
+			workspace.joinWorld(world);
+		}
+	}
+
 	public void onDisconnect() {
-		workspace.stopAll();
+		if (!closed.get()) {
+			workspace.leaveWorld();
+		}
+	}
+
+	public CompletableFuture<SessionWorkspace.Listing> listSessions() {
+		return workspace.list();
+	}
+
+	public Set<String> openSessionIds() {
+		return workspace.openSessionIds();
+	}
+
+	public void openSession(String id, boolean older) {
+		workspace.open(id, older);
+	}
+
+	public CompletableFuture<Void> deleteSession(String id, boolean older) {
+		return workspace.delete(id, older);
 	}
 
 	public synchronized void reload() {
@@ -167,11 +245,16 @@ public final class AnvilRuntime implements AutoCloseable {
 			return;
 		}
 
-		AnvilConfig loaded = AnvilConfig.loadOrCreate(configDir.resolve("anvil.json"));
+		AnvilConfig.Loaded read = AnvilConfig.load(configDir.resolve("anvil.json"));
+		if (read.setAside() != null) {
+			transcript().add(TranscriptStore.EntryKind.ERROR, "anvil.json could not be read, so Anvil is using default "
+					+ "settings. Your file was kept as " + read.setAside().getFileName() + ".");
+		}
+		AnvilConfig loaded = read.config();
 		ProviderConfig nextProviderConfig = loaded.toProviderConfig();
-		LlmProvider provider;
+		AgentSetup nextSetup;
 		try {
-			provider = ProviderFactory.create(nextProviderConfig);
+			nextSetup = AgentSetups.create(loaded, nextProviderConfig);
 		} catch (IllegalArgumentException e) {
 			LOG.log(Level.WARNING, "Invalid Anvil provider configuration", e);
 			transcript().add(TranscriptStore.EntryKind.ERROR, "Invalid provider config: " + e.getMessage());
@@ -182,41 +265,28 @@ public final class AnvilRuntime implements AutoCloseable {
 			return;
 		}
 
-		RetryPolicy retryPolicy = new RetryPolicy(
-				loaded.maxRetries(),
-				2_000L,
-				2.0,
-				0.25,
-				30_000L,
-				90_000L
-		);
-		AgentConfig agentConfig = new AgentConfig(
-				AgentConfig.DEFAULT_SYSTEM_PROMPT,
-				loaded.maxSteps(),
-				ToolResult.DEFAULT_MAX_CHARS,
-				loaded.contextTokenBudget(),
-				12,
-				AgentConfig.DEFAULT_MAX_OUTPUT_TOKENS,
-				retryPolicy,
-				loaded.maxRetainedImages(),
-				AgentConfig.DEFAULT_DOOM_LOOP_THRESHOLD,
-				loaded.llmCompaction(),
-				AgentConfig.DEFAULT_COMPACTION_TIMEOUT_MS
-		);
-
 		this.config = loaded;
 		this.providerConfig = nextProviderConfig;
+		this.setup = nextSetup;
 		ToolRegistry tools = MinecraftTools.createDefaultRegistry();
-		String stamp = LocalDateTime.now().format(STAMP);
 		workspace.configure(
 				(approvals, listener) -> {
 					// Read the current config so a tab opened after "Always" keeps that rule.
-					PermissionPolicy permissions = new PermissionPolicy(currentConfig().toPermissionMap(), approvals);
+					AnvilConfig current = currentConfig();
+					PermissionPolicy permissions =
+							new PermissionPolicy(current.toPermissionMap(), current.rules(), approvals);
 					return new SessionWorkspace.Agent(
-							new AgentSession(provider, tools, permissions, agentConfig, listener), permissions);
+							new AgentSession(() -> this.setup, tools, permissions, listener), permissions);
 				},
-				tabId -> openSessionLog("session-" + stamp + "-tab" + tabId + ".jsonl")
+				path -> new SessionLog(path, this::savedKeys)
 		);
+	}
+
+	private List<String> savedKeys() {
+		AnvilConfig current = currentConfig();
+		List<String> keys = new ArrayList<>(current.apiKeys().values());
+		keys.add(current.apiKey());
+		return keys;
 	}
 
 	public void ask(String prompt) {
@@ -239,6 +309,10 @@ public final class AnvilRuntime implements AutoCloseable {
 		}
 	}
 
+	public Optional<String> withdraw(long queuedId) {
+		return workspace.withdraw(queuedId);
+	}
+
 	public void stop() {
 		workspace.stop();
 	}
@@ -254,15 +328,6 @@ public final class AnvilRuntime implements AutoCloseable {
 		}
 	}
 
-	private SessionLog openSessionLog(String fileName) {
-		try {
-			return new SessionLog(configDir.resolve("sessions").resolve(fileName));
-		} catch (IOException e) {
-			LOG.log(Level.WARNING, "Failed to initialize session log directory under " + configDir, e);
-			return null;
-		}
-	}
-
 	private boolean readyForRun() {
 		if (closed.get()) {
 			return false;
@@ -272,8 +337,8 @@ public final class AnvilRuntime implements AutoCloseable {
 			transcript().add(TranscriptStore.EntryKind.ERROR, "Agent is not configured. Open Settings to configure a provider.");
 			return false;
 		}
-		if (currentProvider.requiresApiKey() && currentProvider.apiKey().isBlank()) {
-			transcript().add(TranscriptStore.EntryKind.ERROR, "Missing API key. Open Settings to add one.");
+		if (needsApiKey()) {
+			transcript().add(TranscriptStore.EntryKind.ERROR, "Missing API key. Click the model name at the top to add one.");
 			return false;
 		}
 		return true;

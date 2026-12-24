@@ -82,6 +82,12 @@ public final class SessionTabs<T> {
 		return Optional.of(removed);
 	}
 
+	/** Replaces every tab with one fresh one, for a change of world. Ids keep counting up. */
+	public synchronized void reset() {
+		tabs.clear();
+		create();
+	}
+
 	/** Titles a still-untitled tab after the first prompt sent in it. Later prompts leave it alone. */
 	public synchronized void titleFromPrompt(int id, String prompt) {
 		int index = indexOf(id);

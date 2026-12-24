@@ -10,11 +10,35 @@ import java.util.Objects;
  * JSON never leaks into the agent loop, tools, or session logs.
  */
 public sealed interface ContentBlock
-		permits ContentBlock.Text, ContentBlock.Image, ContentBlock.ToolCall, ContentBlock.ToolResult {
+		permits ContentBlock.Text, ContentBlock.Thinking, ContentBlock.Image, ContentBlock.ToolCall,
+		ContentBlock.ToolResult {
 
-	record Text(String text) implements ContentBlock {
+	/** @param phase OpenAI's label for interim versus final text, which it wants back unchanged; may be empty */
+	record Text(String text, String phase) implements ContentBlock {
 		public Text {
 			text = text == null ? "" : text;
+			phase = phase == null ? "" : phase;
+		}
+
+		public Text(String text) {
+			this(text, "");
+		}
+	}
+
+	/**
+	 * Reasoning the provider wants back unchanged (Anthropic and OpenAI).
+	 *
+	 * @param text readable summary; may be empty even when {@code signature} is not
+	 * @param redactedData encrypted payload: a redacted Anthropic block, or an OpenAI reasoning item
+	 * @param binding what the block is valid for, written and checked by the adapter that produced it.
+	 *     Blocks from another provider never match, so they are left out after a switch.
+	 */
+	record Thinking(String text, String signature, String redactedData, String binding) implements ContentBlock {
+		public Thinking {
+			text = text == null ? "" : text;
+			signature = signature == null ? "" : signature;
+			redactedData = redactedData == null ? "" : redactedData;
+			binding = binding == null ? "" : binding;
 		}
 	}
 
@@ -34,7 +58,9 @@ public sealed interface ContentBlock
 		}
 	}
 
-	record ToolCall(String id, String name, JsonObject arguments, String thoughtSignature) implements ContentBlock {
+	/** @param argumentsError why the model's arguments could not be read; empty when they could */
+	record ToolCall(String id, String name, JsonObject arguments, String thoughtSignature, String argumentsError)
+			implements ContentBlock {
 		public ToolCall {
 			Objects.requireNonNull(id, "id must not be null");
 			Objects.requireNonNull(name, "name must not be null");
@@ -43,6 +69,11 @@ public sealed interface ContentBlock
 			}
 			arguments = arguments == null ? new JsonObject() : arguments.deepCopy();
 			thoughtSignature = thoughtSignature == null ? "" : thoughtSignature;
+			argumentsError = argumentsError == null ? "" : argumentsError;
+		}
+
+		public ToolCall(String id, String name, JsonObject arguments, String thoughtSignature) {
+			this(id, name, arguments, thoughtSignature, "");
 		}
 
 		public ToolCall(String id, String name, JsonObject arguments) {
