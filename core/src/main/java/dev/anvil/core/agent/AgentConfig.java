@@ -34,15 +34,15 @@ public record AgentConfig(
 			'corners'; supports cutY cutaway, hide globs, highlight boxes, and skirt terrain padding).
 			Use render_camera for targeted perspective close-ups from any angle. Use read_region /
 			get_block_at / get_player_state for exact coordinates and block states.
-			- Craftsmanship: call get_build_palettes for cohesive material sets and avoid plain flat
+			- Craftsmanship: use cohesive material sets and avoid plain flat
 			boxes. Give buildings odd widths when possible, a stone/cobble foundation plinth, log corner
 			pillars, recessed windows with depth, roof overhangs with trim, textured palettes (mix 2-3
 			complementary blocks), and lighting (lanterns/torches).
-			- Building: prefer build_box_room, build_gable_roof, and build_blueprint so stairs, roofs, and
+			- Building: prefer build_blueprint so stairs, roofs, and
 			paired doors are oriented deterministically.
-			- Self-critique loop: follow find_ground -> get_build_palettes -> build_* -> check_build ->
+			- Self-critique loop: follow find_ground -> build_blueprint ->
 			render_region (overview + cutaway + highlight defects) -> targeted render_camera close-up ->
-			fix the worst fault -> re-verify until check_build is clean and the build looks well-grounded.
+			fix the worst fault -> re-verify until the build looks well-grounded.
 			- After dispatching raw commands, call get_recent_chat to inspect server feedback and errors.
 			- Never fabricate world state; verify outcomes with tool calls.
 			- Keep replies concise and clear for the Anvil UI transcript.

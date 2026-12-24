@@ -12,7 +12,6 @@ import dev.anvil.core.tool.ToolContext;
 import dev.anvil.core.tool.ToolRegistry;
 import dev.anvil.core.tool.ToolResult;
 import dev.anvil.mod.bridge.GameThreadBridge;
-import dev.anvil.mod.builder.BuildQa;
 import dev.anvil.mod.builder.GroundStats;
 import dev.anvil.mod.builder.RegionRenderer;
 import dev.anvil.mod.render.RegionGpuRenderer;
@@ -99,7 +98,6 @@ final class PerceptionTools {
 				.register(findGroundTool())
 				.register(renderCameraTool())
 				.register(renderRegionTool())
-				.register(checkBuildTool())
 				.register(readRegionTool())
 				.register(getPlayerStateTool())
 				.register(getTargetInfoTool())
@@ -541,131 +539,6 @@ final class PerceptionTools {
 						"Rendered 2x2 contact sheet (" + preset + "): " + meta,
 						List.of(new ContentBlock.Image("image/jpeg", sheet.base64()))
 				);
-			}
-		};
-	}
-
-	private static Tool checkBuildTool() {
-		return new Tool() {
-			@Override
-			public String name() {
-				return "check_build";
-			}
-
-			@Override
-			public String description() {
-				return "Run deterministic structural QA on a loaded region [x1..x2, y1..y2, z1..z2] "
-						+ "(max 24576 blocks). Reports floating components (with span fraction), unsupported "
-						+ "torches/lanterns/doors/carpets, base grounding gaps, and dark spawnable interior cells "
-						+ "with exact (x, y, z) coordinates.";
-			}
-
-			@Override
-			public JsonObject parametersSchema() {
-				JsonObject props = new JsonObject();
-				props.add("x1", property("integer", "First corner X."));
-				props.add("y1", property("integer", "First corner Y."));
-				props.add("z1", property("integer", "First corner Z."));
-				props.add("x2", property("integer", "Opposite corner X."));
-				props.add("y2", property("integer", "Opposite corner Y."));
-				props.add("z2", property("integer", "Opposite corner Z."));
-				return objectSchema(props, "x1", "y1", "z1", "x2", "y2", "z2");
-			}
-
-			@Override
-			public PermissionKind permissionKind() {
-				return PermissionKind.READ;
-			}
-
-			@Override
-			public ToolResult execute(JsonObject arguments, ToolContext context) {
-				int minX = Math.min(requireInt(arguments, "x1"), requireInt(arguments, "x2"));
-				int maxX = Math.max(requireInt(arguments, "x1"), requireInt(arguments, "x2"));
-				int minY = Math.min(requireInt(arguments, "y1"), requireInt(arguments, "y2"));
-				int maxY = Math.max(requireInt(arguments, "y1"), requireInt(arguments, "y2"));
-				int minZ = Math.min(requireInt(arguments, "z1"), requireInt(arguments, "z2"));
-				int maxZ = Math.max(requireInt(arguments, "z1"), requireInt(arguments, "z2"));
-				long volume = checkedBoxVolume(minX, minY, minZ, maxX, maxY, maxZ, MAX_RENDER_VOLUME);
-
-				BuildQa.QaRegion region = GameThreadBridge.call(client -> {
-					Level level = client.level;
-					if (level == null) {
-						return null;
-					}
-					for (int cx = minX >> 4; cx <= (maxX >> 4); cx++) {
-						for (int cz = minZ >> 4; cz <= (maxZ >> 4); cz++) {
-							if (!level.hasChunk(cx, cz)) {
-								throw new IllegalArgumentException("Chunk (" + cx + ", " + cz + ") is not loaded.");
-							}
-						}
-					}
-					Map<String, Integer> paletteMap = new LinkedHashMap<>();
-					List<String> palette = new ArrayList<>();
-					int[] voxels = new int[(int) volume];
-					byte[] blockLight = new byte[(int) volume];
-					byte[] skyLight = new byte[(int) volume];
-					BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
-					int idx = 0;
-					for (int y = minY; y <= maxY; y++) {
-						for (int z = minZ; z <= maxZ; z++) {
-							for (int x = minX; x <= maxX; x++) {
-								cursor.set(x, y, z);
-								String sig = exactStateSignature(level.getBlockState(cursor));
-								Integer pIdx = paletteMap.get(sig);
-								if (pIdx == null) {
-									pIdx = palette.size();
-									paletteMap.put(sig, pIdx);
-									palette.add(sig);
-								}
-								voxels[idx] = pIdx;
-								blockLight[idx] = (byte) level.getBrightness(LightLayer.BLOCK, cursor);
-								skyLight[idx] = (byte) level.getBrightness(LightLayer.SKY, cursor);
-								idx++;
-							}
-						}
-					}
-					return new BuildQa.QaRegion(
-							minX, minY, minZ, maxX, maxY, maxZ,
-							palette.toArray(String[]::new), voxels, blockLight, skyLight
-					);
-				});
-
-				if (region == null) {
-					return ToolResult.error("Player is not currently in a world.");
-				}
-				BuildQa.QaReport report = BuildQa.inspect(region);
-				JsonObject out = new JsonObject();
-				out.addProperty("hasIssues", report.hasIssues());
-				out.addProperty("nonAirBlocks", report.nonAirBlocks());
-				out.addProperty("groundingGapsAtBase", report.groundingGapsAtBase());
-
-				JsonArray floatingArr = new JsonArray();
-				for (BuildQa.FloatingComponent fc : report.floatingComponents()) {
-					JsonObject o = new JsonObject();
-					o.addProperty("blocks", fc.blockCount());
-					o.addProperty("maxSpanFraction", fc.maxSpanFraction());
-					o.addProperty("min", fc.minX() + "," + fc.minY() + "," + fc.minZ());
-					o.addProperty("max", fc.maxX() + "," + fc.maxY() + "," + fc.maxZ());
-					floatingArr.add(o);
-				}
-				out.add("floatingComponents", floatingArr);
-
-				JsonArray unsupArr = new JsonArray();
-				for (BuildQa.BlockIssue issue : report.unsupportedBlocks()) {
-					JsonObject o = new JsonObject();
-					o.addProperty("pos", issue.x() + "," + issue.y() + "," + issue.z());
-					o.addProperty("block", issue.block());
-					o.addProperty("reason", issue.reason());
-					unsupArr.add(o);
-				}
-				out.add("unsupportedBlocks", unsupArr);
-
-				JsonArray darkArr = new JsonArray();
-				for (BuildQa.BlockPos3 pos : report.darkInteriorFloors()) {
-					darkArr.add(pos.x() + "," + pos.y() + "," + pos.z());
-				}
-				out.add("darkInteriorFloors", darkArr);
-				return ToolResult.ok(out.toString());
 			}
 		};
 	}

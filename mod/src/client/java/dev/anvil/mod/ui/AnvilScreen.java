@@ -33,7 +33,7 @@ public final class AnvilScreen extends Screen {
 	private static final int HEADER_HEIGHT = 24;
 	private static final int TAB_BAR_HEIGHT = 16;
 	private static final int BANNER_TOP = PADDING + HEADER_HEIGHT + TAB_BAR_HEIGHT + 4;
-	private static final int FOOTER_HEIGHT = 56;
+	private static final int FOOTER_HEIGHT = 64;
 	private static final int MAX_IMAGE_WIDTH = 260;
 	private static final int MAX_IMAGE_HEIGHT = 195;
 	private static final int IMAGE_PADDING_Y = 4;
@@ -41,8 +41,6 @@ public final class AnvilScreen extends Screen {
 	private static final int DETAIL_INDENT = 18;
 	private static final int NO_ENTRY = -1;
 	private static final int NO_TAB = 0;
-	private static final int ENTER_KEY = 257;
-	private static final int KP_ENTER_KEY = 335;
 
 	private static final int COLOR_BG = 0xCC121417;
 	private static final int COLOR_PANEL = 0xE61C2026;
@@ -497,11 +495,14 @@ public final class AnvilScreen extends Screen {
 
 	@Override
 	public boolean keyPressed(KeyEvent event) {
-		if (event.key() == ENTER_KEY || event.key() == KP_ENTER_KEY) {
+		if (super.keyPressed(event)) {
+			return true;
+		}
+		if (event.isConfirmation()) {
 			submitInput();
 			return true;
 		}
-		return super.keyPressed(event);
+		return false;
 	}
 
 	@Override
@@ -587,7 +588,9 @@ public final class AnvilScreen extends Screen {
 			};
 
 			// A streamed reply can open with blank lines, which would stack on top of the entry gap.
-			String body = entry.kind() == TranscriptStore.EntryKind.ASSISTANT ? entry.text().stripLeading() : entry.text();
+			String body = entry.kind() == TranscriptStore.EntryKind.ASSISTANT
+					? MarkdownFormatter.toMinecraft(entry.text().stripLeading())
+					: entry.text();
 			for (FormattedCharSequence seq : font.split(Component.literal(prefix + body), safeWidth)) {
 				result.add(new TextRow(entry.id(), false, seq, color, 0));
 			}
