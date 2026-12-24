@@ -35,6 +35,8 @@ public final class AnthropicProvider implements LlmProvider {
 
 	private static final Gson GSON = new Gson();
 	private static final String ANTHROPIC_VERSION = "2023-06-01";
+	/** The smallest budget the API accepts. */
+	private static final int MIN_THINKING_BUDGET = 1_024;
 	/** A one or two digit minor version, so the date in {@code claude-opus-4-20250514} is not taken for one. */
 	private static final Pattern VERSION =
 			Pattern.compile("claude-[a-z]+-(\\d{1,2})(?!\\d)(?:[-.](\\d{1,2})(?!\\d))?");
@@ -82,21 +84,64 @@ public final class AnthropicProvider implements LlmProvider {
 			throws Exception {
 		Objects.requireNonNull(request, "request must not be null");
 		Prepared prepared = prepare(request, true);
-		if (supportsAdaptiveThinking(config.model())) {
-			JsonObject thinking = new JsonObject();
-			thinking.addProperty("type", "adaptive");
-			// Newer models return empty thinking blocks unless a summary is requested.
-			thinking.addProperty("display", "summarized");
-			prepared.body().add("thinking", thinking);
-		}
+		addThinking(prepared.body(), request.maxTokens());
 		try {
 			return stream(prepared, cancelled, listener);
 		} catch (ProviderException e) {
-			if (!ProviderHttpHelper.isThinkingRejected(e)) {
+			boolean effortRejected = config.effort() != Effort.DEFAULT && ProviderHttpHelper.isEffortRejected(e);
+			if (!ProviderHttpHelper.isThinkingRejected(e) && !effortRejected) {
 				throw e;
 			}
 			return stream(prepare(request, false), cancelled, listener);
 		}
+	}
+
+	/**
+	 * Claude 4.6 and later think adaptively and take {@code output_config.effort}. Earlier models only
+	 * think when given a token budget, which the effort level picks.
+	 */
+	private void addThinking(JsonObject body, int maxTokens) {
+		Effort effort = config.effort();
+		JsonObject thinking = new JsonObject();
+		if (supportsAdaptiveThinking(config.model())) {
+			if (effort == Effort.NONE) {
+				thinking.addProperty("type", "disabled");
+			} else {
+				thinking.addProperty("type", "adaptive");
+				// Newer models return empty thinking blocks unless a summary is requested.
+				thinking.addProperty("display", "summarized");
+				if (effort != Effort.DEFAULT) {
+					addOutputEffort(body, effort);
+				}
+			}
+			body.add("thinking", thinking);
+			return;
+		}
+		if (effort == Effort.DEFAULT || effort == Effort.NONE) {
+			return;
+		}
+		int wanted = switch (effort) {
+			case MINIMAL, LOW -> 4_096;
+			case MEDIUM -> 10_000;
+			default -> 16_000;
+		};
+		// The budget comes out of max_tokens, so leave room for the answer.
+		int budget = Math.min(wanted, maxTokens - MIN_THINKING_BUDGET);
+		if (budget >= MIN_THINKING_BUDGET) {
+			thinking.addProperty("type", "enabled");
+			thinking.addProperty("budget_tokens", budget);
+			body.add("thinking", thinking);
+		}
+		// Opus 4.5 is the one budget model that also takes an effort level.
+		if (config.model().contains("opus-4-5")) {
+			addOutputEffort(body, effort);
+		}
+	}
+
+	private static void addOutputEffort(JsonObject body, Effort effort) {
+		JsonObject output = new JsonObject();
+		output.addProperty("effort", effort.id());
+		body.add("output_config", output);
 	}
 
 	/** Claude 4.6 and later. Earlier models, and names that are not recognized, reject the setting. */
@@ -336,6 +381,8 @@ public final class AnthropicProvider implements LlmProvider {
 		}
 
 		MessageDigest prefix = sha256();
+		// Thinking belongs to the model that produced it, so switching models mid-turn leaves it out.
+		update(prefix, root.get("model"));
 		update(prefix, root.get("system"));
 		update(prefix, root.get("tools"));
 		String turnPrefixHash = "";

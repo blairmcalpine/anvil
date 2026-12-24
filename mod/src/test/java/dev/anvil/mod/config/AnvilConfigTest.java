@@ -5,7 +5,8 @@ import com.google.gson.JsonObject;
 import dev.anvil.core.permission.PermissionDecision;
 import dev.anvil.core.permission.PermissionKind;
 import dev.anvil.core.permission.PermissionRule;
-import dev.anvil.core.provider.ProviderPreset;
+import dev.anvil.core.provider.Effort;
+import dev.anvil.core.provider.ModelLimits;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -15,10 +16,10 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class AnvilConfigTest {
@@ -58,26 +59,63 @@ class AnvilConfigTest {
 	}
 
 	@Test
-	void presetChangesEndpointAndModelButNothingElse() throws IOException {
+	void modelAndGeneralSettingsAreSavedWithoutDroppingEachOther() throws IOException {
 		AnvilConfig original = new AnvilConfig(
 				"gemini", "", "user-key", "my-model", 7, 9_000, 3, 1, true,
 				Map.of(PermissionKind.CHAT.name(), "DENY"),
 				List.of(new PermissionRule("run_commands", "fill", PermissionDecision.ALLOW)));
+		AnvilConfig.ChosenModel chosen = new AnvilConfig.ChosenModel(
+				"anthropic|https://api.anthropic.com", "claude-new", 500_000, 64_000, 0, List.of("low", "high"));
+		Path path = tempDir.resolve("anvil.json");
 
-		for (ProviderPreset preset : ProviderPreset.values()) {
-			AnvilConfig applied = original.withPreset(preset);
-			assertEquals(
-					new AnvilConfig(preset.providerType(), preset.baseUrl(), "user-key", preset.defaultModel(),
-							7, 9_000, 3, 1, true, original.permissions(), original.rules()),
-					applied);
+		AnvilConfig picked = original.withModel("anthropic", "", "other-key", "claude-new", 0, "high",
+				Map.of("anthropic|https://api.anthropic.com", "other-key"), List.of(chosen));
+		AnvilConfig.save(path, picked);
+		AnvilConfig loaded = AnvilConfig.loadOrCreate(path);
 
-			Path path = tempDir.resolve(preset.id() + ".json");
-			AnvilConfig.save(path, applied);
-			AnvilConfig loaded = AnvilConfig.loadOrCreate(path);
-			assertEquals(applied, loaded);
-			assertEquals(Optional.of(preset), ProviderPreset.detect(loaded.provider(), loaded.baseUrl()));
-			assertEquals(preset.requiresApiKey(), loaded.toProviderConfig().requiresApiKey());
-		}
+		assertEquals(picked, loaded);
+		assertEquals(original.permissions(), loaded.permissions());
+		assertEquals(original.rules(), loaded.rules());
+		assertEquals(7, loaded.maxSteps());
+		assertEquals(chosen, loaded.chosenModel());
+		assertEquals(new ModelLimits(500_000, 64_000), loaded.modelLimits());
+		assertEquals(Effort.HIGH, loaded.toProviderConfig().effort());
+
+		AnvilConfig general = loaded.withGeneral(9, 1, 0, false, loaded.permissions(), List.of());
+		assertEquals("claude-new", general.model());
+		assertEquals("high", general.effort());
+		assertEquals(loaded.apiKeys(), general.apiKeys());
+		assertEquals(loaded.recentModels(), general.recentModels());
+	}
+
+	@Test
+	void anExistingConfigBehavesAsBeforeTheModelScreen() {
+		JsonObject saved = new JsonObject();
+		saved.addProperty("provider", "anthropic");
+		saved.addProperty("model", "claude-sonnet-5-6");
+		saved.addProperty("apiKey", "k");
+
+		AnvilConfig loaded = AnvilConfig.fromJsonObject(saved);
+
+		assertEquals(Effort.DEFAULT, loaded.toProviderConfig().effort());
+		assertEquals("k", loaded.apiKey());
+		assertEquals(ModelLimits.of("anthropic", "claude-sonnet-5-6"), loaded.modelLimits());
+		assertEquals(0, loaded.contextTokenBudget());
+	}
+
+	@Test
+	void savedDetailsAndEffortDoNotCarryOverToAnotherModel() {
+		AnvilConfig.ChosenModel chosen = new AnvilConfig.ChosenModel(
+				"openai|https://api.openai.com/v1", "gpt-5.4", 500_000, 64_000, 0, null);
+		AnvilConfig config = AnvilConfig.defaults()
+				.withModel("openai", "", "k", "gpt-5.4", 0, "max", Map.of(), List.of(chosen));
+		// The provider listed no efforts, so the table is used, and "max" moves to the closest level.
+		assertEquals(Effort.XHIGH, config.effectiveEffort());
+
+		AnvilConfig edited = config.withModel("openai", "", "k", "typed-by-hand", 0, "max", Map.of(), List.of(chosen));
+		assertNull(edited.chosenModel());
+		assertEquals(ModelLimits.UNKNOWN, edited.modelLimits());
+		assertEquals(Effort.DEFAULT, edited.effectiveEffort());
 	}
 
 	@Test

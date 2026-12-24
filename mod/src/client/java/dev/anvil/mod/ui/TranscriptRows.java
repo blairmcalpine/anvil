@@ -90,7 +90,7 @@ final class TranscriptRows {
 		}
 		rows.add(new GapRow(6));
 		if (missingKey) {
-			rows.add(chip(font, NO_ENTRY, RowAction.SETTINGS, "Open Settings", maxWidth));
+			rows.add(chip(font, NO_ENTRY, RowAction.SETTINGS, "Choose a model and add a key", maxWidth));
 		} else {
 			for (int i = 0; i < Welcome.EXAMPLES.size(); i++) {
 				rows.add(chip(font, i, RowAction.EXAMPLE, Welcome.EXAMPLES.get(i), maxWidth));

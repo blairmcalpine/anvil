@@ -63,6 +63,23 @@ public record ModelLimits(int contextWindow, int maxOutputTokens) {
 		return UNKNOWN;
 	}
 
+	/**
+	 * Numbers from the provider's model list win over the table, and the table over the fallback.
+	 *
+	 * @param contextWindow from the provider, or 0 if it did not say
+	 * @param maxOutputTokens from the provider, or 0 if it did not say
+	 */
+	public static ModelLimits resolve(String providerType, String model, int contextWindow, int maxOutputTokens) {
+		ModelLimits bundled = of(providerType, model);
+		if (contextWindow <= 0 && maxOutputTokens <= 0) {
+			return bundled;
+		}
+		int context = contextWindow > 0 ? contextWindow : bundled.contextWindow;
+		int output = maxOutputTokens > 0 ? maxOutputTokens : bundled.maxOutputTokens;
+		// Some servers report an output limit as large as the window, which would leave no room for history.
+		return new ModelLimits(context, output > context / 2 ? Math.max(1, context / 4) : output);
+	}
+
 	/** The output limit to request. */
 	public int requestOutputTokens() {
 		return Math.min(maxOutputTokens, MAX_REQUEST_OUTPUT_TOKENS);

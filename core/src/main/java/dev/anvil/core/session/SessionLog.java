@@ -16,7 +16,10 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.time.Instant;
+import java.util.Collection;
+import java.util.List;
 import java.util.Objects;
+import java.util.function.Supplier;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -38,16 +41,19 @@ public final class SessionLog implements AutoCloseable {
 			})
 			.create();
 	private final Path filePath;
-	private final String apiKey;
+	private final Supplier<? extends Collection<String>> apiKeys;
 
 	public SessionLog(Path filePath) {
-		this(filePath, "");
+		this(filePath, List::of);
 	}
 
-	/** @param apiKey blanked out wherever it would appear; may be empty */
-	public SessionLog(Path filePath, String apiKey) {
+	/**
+	 * @param apiKeys blanked out wherever they would appear. Asked for on every write, since the player can
+	 *     switch provider while this log is open.
+	 */
+	public SessionLog(Path filePath, Supplier<? extends Collection<String>> apiKeys) {
 		this.filePath = Objects.requireNonNull(filePath, "filePath must not be null");
-		this.apiKey = apiKey == null ? "" : apiKey;
+		this.apiKeys = Objects.requireNonNull(apiKeys, "apiKeys must not be null");
 	}
 
 	public Path filePath() {
@@ -64,7 +70,7 @@ public final class SessionLog implements AutoCloseable {
 
 	public void userMessage(String text) {
 		JsonObject data = new JsonObject();
-		data.addProperty("text", ProviderException.redactSecrets(text, apiKey));
+		data.addProperty("text", ProviderException.redactSecrets(text, ""));
 		write("user_message", data);
 	}
 
@@ -74,8 +80,10 @@ public final class SessionLog implements AutoCloseable {
 		line.addProperty("type", type);
 		line.add("data", data);
 		String json = GSON.toJson(line);
-		if (!apiKey.isBlank()) {
-			json = json.replace(apiKey, "[REDACTED]");
+		for (String apiKey : apiKeys.get()) {
+			if (!apiKey.isBlank()) {
+				json = json.replace(apiKey, "[REDACTED]");
+			}
 		}
 		try {
 			Path parent = filePath.getParent();

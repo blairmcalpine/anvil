@@ -24,7 +24,7 @@ class SessionLogTest {
 	@Test
 	void logKeepsPlayerMessagesButNotDeltasImagesOrKeys() throws IOException {
 		Path file = tempDir.resolve("logs/s.jsonl");
-		SessionLog log = new SessionLog(file, "secret-key-123");
+		SessionLog log = new SessionLog(file, () -> List.of("other-key-456", "secret-key-123"));
 
 		log.userMessage("my key is secret-key-123");
 		log.append(new AgentEvent.TextDelta("streamed"));

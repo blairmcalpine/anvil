@@ -315,6 +315,12 @@ final class ProviderHttpHelper {
 						|| body.contains("bound to a different conversation"));
 	}
 
+	/** Whether a request failed because of its effort setting, which not every server words as "reasoning". */
+	static boolean isEffortRejected(ProviderException e) {
+		return e.kind() == ProviderException.ErrorKind.BAD_REQUEST
+				&& e.redactedBody().toLowerCase(Locale.ROOT).contains("effort");
+	}
+
 	static String truncateBody(String body) {
 		if (body == null || body.isBlank()) {
 			return "<empty body>";

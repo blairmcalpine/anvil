@@ -145,8 +145,8 @@ public final class ErrorClassifier {
 				default -> capitalize(who) + " had a server error (" + status + ").";
 			};
 			case AUTH_OR_QUOTA -> switch (status) {
-				case 401 -> capitalize(who) + " rejected the API key. Check it in Settings.";
-				case 403 -> capitalize(who) + " denied access. Check your API key and model in Settings.";
+				case 401 -> capitalize(who) + " rejected the API key. Check it on the Model screen.";
+				case 403 -> capitalize(who) + " denied access. Check your key and model on the Model screen.";
 				default -> "Out of quota or credits on " + who + ".";
 			};
 			case CONTEXT_OVERFLOW -> "The conversation is too long for this model.";

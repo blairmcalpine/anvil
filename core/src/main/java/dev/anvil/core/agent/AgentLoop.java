@@ -74,12 +74,15 @@ public final class AgentLoop {
 			+ "This is your last step: tools won't run. Reply with what you did, what's left, and what to do next.";
 	private static final String CONTINUE_AFTER_PAUSE = NOTICE + SessionHistory.CONTINUE;
 
-	private final LlmProvider provider;
+	private final Supplier<AgentSetup> setups;
+	/** Replaced only between steps, so one request is built and sent with a single setup. */
+	private volatile AgentSetup setup;
+	private volatile LlmProvider provider;
+	private volatile AgentConfig config;
+	private LlmCompactor compactor;
 	private final ToolRegistry tools;
 	private final PermissionPolicy permissions;
-	private final AgentConfig config;
 	private final Consumer<AgentEvent> listener;
-	private final LlmCompactor compactor;
 	private final Object historyLock = new Object();
 	private final List<Message> history = new ArrayList<>();
 	private final Deque<String> recentCallSignatures = new ArrayDeque<>();
@@ -98,12 +101,37 @@ public final class AgentLoop {
 			AgentConfig config,
 			Consumer<AgentEvent> listener
 	) {
-		this.provider = Objects.requireNonNull(provider, "provider must not be null");
+		this(fixed(new AgentSetup(provider, config)), tools, permissions, listener);
+	}
+
+	public AgentLoop(
+			Supplier<AgentSetup> setups,
+			ToolRegistry tools,
+			PermissionPolicy permissions,
+			Consumer<AgentEvent> listener
+	) {
+		this.setups = Objects.requireNonNull(setups, "setups must not be null");
 		this.tools = Objects.requireNonNull(tools, "tools must not be null");
 		this.permissions = Objects.requireNonNull(permissions, "permissions must not be null");
-		this.config = Objects.requireNonNull(config, "config must not be null");
 		this.listener = listener != null ? listener : e -> {};
-		this.compactor = new LlmCompactor(provider, config);
+		adoptSetup();
+	}
+
+	private static Supplier<AgentSetup> fixed(AgentSetup setup) {
+		return () -> setup;
+	}
+
+	private void adoptSetup() {
+		AgentSetup next = Objects.requireNonNull(setups.get(), "setup must not be null");
+		if (next == setup) {
+			return;
+		}
+		setup = next;
+		provider = next.provider();
+		config = next.config();
+		compactor = new LlmCompactor(provider, config);
+		// A failure to summarize was the previous model's.
+		summaryFailed = false;
 	}
 
 	public List<Message> history() {
@@ -167,8 +195,10 @@ public final class AgentLoop {
 		int cutOffReplies = 0;
 		int emptyReplies = 0;
 		resumeWithUserMessage();
+		adoptSetup();
 
 		while (steps < config.maxSteps()) {
+			adoptSetup();
 			if (abort.get()) {
 				return finish(steps, lastText, AgentEvent.StopReason.CANCELLED);
 			}

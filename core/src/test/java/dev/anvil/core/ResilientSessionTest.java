@@ -320,7 +320,7 @@ class ResilientSessionTest {
 
 		String anthropic = "{\"type\":\"error\",\"error\":{\"type\":\"authentication_error\","
 				+ "\"message\":\"invalid x-api-key\"}}";
-		assertEquals("Anthropic rejected the API key. Check it in Settings. invalid x-api-key",
+		assertEquals("Anthropic rejected the API key. Check it on the Model screen. invalid x-api-key",
 				ErrorClassifier.fromHttpResponse(new FakeResponse(401, anthropic), "Anthropic", "").userMessage());
 		assertEquals("Anthropic is overloaded.",
 				ErrorClassifier.fromHttpResponse(new FakeResponse(529, "{}"), "Anthropic", "").userMessage());

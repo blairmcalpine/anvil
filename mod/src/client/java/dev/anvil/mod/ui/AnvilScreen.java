@@ -114,6 +114,8 @@ public final class AnvilScreen extends Screen {
 		this.shownTabId = NO_TAB;
 		syncActiveTab();
 		setInitialFocus(this.prompt.widget());
+		addRenderableWidget(ModelScreen.headerButton(this.font, panelX + 16 + this.font.width("Anvil"), PADDING + 3,
+				panelW / 2, runtime, this));
 
 		int x = panelX + 6;
 		int btnY = plan.buttonsY();
@@ -592,7 +594,7 @@ public final class AnvilScreen extends Screen {
 							this.prompt.setValue(Welcome.EXAMPLES.get((int) hit.entryId()));
 							setFocused(this.prompt.widget());
 						}
-						case SETTINGS -> openSettings();
+						case SETTINGS -> Minecraft.getInstance().gui.setScreen(new ModelScreen(runtime, this));
 						case NONE -> {
 						}
 					}

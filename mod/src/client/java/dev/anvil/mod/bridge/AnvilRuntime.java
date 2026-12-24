@@ -1,18 +1,14 @@
 package dev.anvil.mod.bridge;
 
-import dev.anvil.core.agent.AgentConfig;
 import dev.anvil.core.agent.AgentSession;
-import dev.anvil.core.agent.RetryPolicy;
+import dev.anvil.core.agent.AgentSetup;
 import dev.anvil.core.permission.PermissionPolicy;
 import dev.anvil.core.permission.PermissionRule;
-import dev.anvil.core.provider.LlmProvider;
-import dev.anvil.core.provider.ModelLimits;
 import dev.anvil.core.provider.ProviderConfig;
 import dev.anvil.core.provider.ProviderFactory;
 import dev.anvil.core.session.SessionLog;
 import dev.anvil.core.tool.ToolContext;
 import dev.anvil.core.tool.ToolRegistry;
-import dev.anvil.core.tool.ToolResult;
 import dev.anvil.mod.config.AnvilConfig;
 import dev.anvil.mod.tools.MinecraftTools;
 import dev.anvil.mod.ui.Notice;
@@ -23,6 +19,7 @@ import net.minecraft.client.Minecraft;
 
 import java.io.IOException;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -47,6 +44,8 @@ public final class AnvilRuntime implements AutoCloseable {
 
 	private volatile AnvilConfig config;
 	private volatile ProviderConfig providerConfig;
+	/** What every tab's session sends its next request with. */
+	private volatile AgentSetup setup;
 
 	public AnvilRuntime(Path configDir) {
 		this.configDir = Objects.requireNonNull(configDir, "configDir must not be null");
@@ -105,13 +104,48 @@ public final class AnvilRuntime implements AutoCloseable {
 	/** The estimated context size at which older turns are compacted. */
 	public int contextTokenBudget() {
 		AnvilConfig current = currentConfig();
-		return ModelLimits.of(current.provider(), current.model()).contextBudget(current.contextTokenBudget());
+		return current.modelLimits().contextBudget(current.contextTokenBudget());
 	}
 
 	/** Whether sending would fail for lack of a key, so the screen can ask for one up front. */
 	public boolean needsApiKey() {
 		ProviderConfig current = this.providerConfig;
 		return current != null && current.requiresApiKey() && current.apiKey().isBlank();
+	}
+
+	public boolean isAnyRunning() {
+		return workspace.isAnyRunning();
+	}
+
+	/**
+	 * Saves a choice from the Model screen. With nothing running this is an ordinary save; otherwise the
+	 * tabs keep their runs and history, and use the new model from their next request.
+	 */
+	public synchronized String switchModel(AnvilConfig updated) {
+		if (!workspace.isAnyRunning()) {
+			return saveConfigAndReload(updated);
+		}
+		ProviderConfig next = updated.toProviderConfig();
+		if (next.requiresApiKey() && next.apiKey().isBlank()) {
+			return "Add an API key before switching a run to this provider.";
+		}
+		AgentSetup nextSetup;
+		try {
+			nextSetup = AgentSetups.create(updated, next);
+			AnvilConfig.save(configDir.resolve("anvil.json"), updated);
+		} catch (IllegalArgumentException e) {
+			return "Invalid provider config: " + e.getMessage();
+		} catch (IOException e) {
+			LOG.log(Level.WARNING, "Failed to save Anvil config", e);
+			return "Failed to save settings: " + e.getMessage();
+		}
+		this.config = updated;
+		this.providerConfig = next;
+		this.setup = nextSetup;
+		transcript().add(
+				TranscriptStore.EntryKind.SYSTEM,
+				"Model changed to " + updated.model() + ". Running tabs use it from their next request.");
+		return null;
 	}
 
 	public synchronized String saveConfigAndReload(AnvilConfig updated) {
@@ -213,9 +247,9 @@ public final class AnvilRuntime implements AutoCloseable {
 
 		AnvilConfig loaded = AnvilConfig.loadOrCreate(configDir.resolve("anvil.json"));
 		ProviderConfig nextProviderConfig = loaded.toProviderConfig();
-		LlmProvider provider;
+		AgentSetup nextSetup;
 		try {
-			provider = ProviderFactory.create(nextProviderConfig);
+			nextSetup = AgentSetups.create(loaded, nextProviderConfig);
 		} catch (IllegalArgumentException e) {
 			LOG.log(Level.WARNING, "Invalid Anvil provider configuration", e);
 			transcript().add(TranscriptStore.EntryKind.ERROR, "Invalid provider config: " + e.getMessage());
@@ -226,24 +260,9 @@ public final class AnvilRuntime implements AutoCloseable {
 			return;
 		}
 
-		RetryPolicy retryPolicy = RetryPolicy.defaults().withMaxAttempts(loaded.maxRetries());
-		ModelLimits limits = ModelLimits.of(nextProviderConfig.type(), nextProviderConfig.model());
-		AgentConfig agentConfig = new AgentConfig(
-				AgentConfig.DEFAULT_SYSTEM_PROMPT,
-				loaded.maxSteps(),
-				ToolResult.DEFAULT_MAX_CHARS,
-				limits.contextBudget(loaded.contextTokenBudget()),
-				0,
-				limits.requestOutputTokens(),
-				retryPolicy,
-				loaded.maxRetainedImages(),
-				AgentConfig.DEFAULT_DOOM_LOOP_THRESHOLD,
-				loaded.llmCompaction(),
-				AgentConfig.DEFAULT_COMPACTION_TIMEOUT_MS
-		);
-
 		this.config = loaded;
 		this.providerConfig = nextProviderConfig;
+		this.setup = nextSetup;
 		ToolRegistry tools = MinecraftTools.createDefaultRegistry();
 		workspace.configure(
 				(approvals, listener) -> {
@@ -252,10 +271,17 @@ public final class AnvilRuntime implements AutoCloseable {
 					PermissionPolicy permissions =
 							new PermissionPolicy(current.toPermissionMap(), current.rules(), approvals);
 					return new SessionWorkspace.Agent(
-							new AgentSession(provider, tools, permissions, agentConfig, listener), permissions);
+							new AgentSession(() -> this.setup, tools, permissions, listener), permissions);
 				},
-				path -> new SessionLog(path, nextProviderConfig.apiKey())
+				path -> new SessionLog(path, this::savedKeys)
 		);
+	}
+
+	private List<String> savedKeys() {
+		AnvilConfig current = currentConfig();
+		List<String> keys = new ArrayList<>(current.apiKeys().values());
+		keys.add(current.apiKey());
+		return keys;
 	}
 
 	public void ask(String prompt) {
@@ -307,7 +333,7 @@ public final class AnvilRuntime implements AutoCloseable {
 			return false;
 		}
 		if (needsApiKey()) {
-			transcript().add(TranscriptStore.EntryKind.ERROR, "Missing API key. Open Settings to add one.");
+			transcript().add(TranscriptStore.EntryKind.ERROR, "Missing API key. Click the model name at the top to add one.");
 			return false;
 		}
 		return true;
