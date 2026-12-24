@@ -31,7 +31,7 @@ class ApprovalRulesTest {
 	@Test
 	void skippingWithAReasonReachesTheToolResult() {
 		TranscriptStore store = new TranscriptStore();
-		PermissionPolicy policy = PermissionPolicy.safeDefaults(store.approvalHandler(() -> false));
+		PermissionPolicy policy = PermissionPolicy.safeDefaults(store.approvalHandler(() -> false, toolName -> {}));
 		Thread player = new Thread(() -> {
 			while (store.pendingApproval() == null) {
 				Thread.onSpinWait();

@@ -19,6 +19,7 @@ import dev.anvil.core.tool.Tool;
 import dev.anvil.core.tool.ToolContext;
 import dev.anvil.core.tool.ToolRegistry;
 import dev.anvil.core.tool.ToolResult;
+import dev.anvil.mod.ui.Notice;
 import dev.anvil.mod.ui.SessionTabs;
 import dev.anvil.mod.ui.TranscriptStore;
 
@@ -34,7 +35,9 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -422,6 +425,86 @@ class SessionWorkspaceTest {
 		workspace.switchTo(2);
 		run("delta");
 		assertEquals("beta", lastRequest.getFirst());
+	}
+
+	@Test
+	void aFollowUpStaysPendingUntilTheModelIsGivenIt() {
+		SessionTab tab = workspace.active().content();
+		CountDownLatch release = hold("alpha");
+		workspace.ask("alpha");
+		await(() -> lastRequest.equals(List.of("alpha")));
+
+		workspace.steer("then beta");
+
+		assertEquals(1, tab.ui().queue().pending().size());
+		assertEquals(List.of("alpha"), chat(tab));
+		release.countDown();
+		await(() -> !tab.isRunning());
+		assertTrue(tab.ui().queue().pending().isEmpty());
+		assertEquals(List.of("alpha", "reply to alpha", "then beta", "reply to then beta"), chat(tab));
+	}
+
+	@Test
+	void stoppingReturnsUndeliveredFollowUpsInsteadOfSendingThem() {
+		SessionTab tab = workspace.active().content();
+		CountDownLatch release = hold("alpha");
+		workspace.ask("alpha");
+		await(() -> lastRequest.equals(List.of("alpha")));
+		workspace.steer("then beta");
+
+		workspace.stop();
+		release.countDown();
+		await(() -> !tab.isRunning());
+
+		assertEquals(Optional.of("then beta"), tab.ui().queue().mergeReturned(""));
+		assertEquals(List.of("alpha"), chat(tab));
+	}
+
+	@Test
+	void aWithdrawnFollowUpNeverReachesTheModel() {
+		SessionTab tab = workspace.active().content();
+		CountDownLatch release = hold("alpha");
+		workspace.ask("alpha");
+		await(() -> lastRequest.equals(List.of("alpha")));
+		workspace.steer("then beta");
+
+		assertEquals(Optional.of("then beta"), workspace.withdraw(tab.ui().queue().pending().getFirst().id()));
+		release.countDown();
+		await(() -> !tab.isRunning());
+
+		assertEquals(List.of("alpha"), lastRequest);
+		assertEquals(List.of("alpha", "reply to alpha"), chat(tab));
+	}
+
+	@Test
+	void notifiesWhenARunNeedsApprovalAndWhenItFinishes() {
+		List<Notice> notices = new CopyOnWriteArrayList<>();
+		workspace.setNotifier(notices::add);
+		SessionTab tab = workspace.active().content();
+
+		workspace.ask("use tool");
+		await(() -> tab.transcript().pendingApproval() != null);
+
+		assertEquals(List.of(new Notice(1, "use tool", Notice.Kind.NEEDS_APPROVAL, "run_it")), notices);
+		tab.transcript().pendingApproval().resolve(true);
+		await(() -> !tab.isRunning());
+		assertEquals(Notice.Kind.FINISHED, notices.getLast().kind());
+		assertEquals(2, notices.size());
+	}
+
+	@Test
+	void stoppingARunRaisesNoNotice() {
+		List<Notice> notices = new CopyOnWriteArrayList<>();
+		workspace.setNotifier(notices::add);
+		SessionTab tab = workspace.active().content();
+		CountDownLatch release = hold("alpha");
+		workspace.ask("alpha");
+
+		workspace.stop();
+		release.countDown();
+		await(() -> !tab.isRunning());
+
+		assertEquals(List.of(), notices);
 	}
 
 	private SessionWorkspace workspace() {

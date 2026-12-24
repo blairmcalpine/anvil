@@ -15,11 +15,10 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 
 /**
  * Thread-safe UI transcript and pending-approval state backing {@link AnvilScreen}.
@@ -74,7 +73,11 @@ public final class TranscriptStore {
 	}
 
 	/** Call metadata carried by {@link EntryKind#TOOL} entries. */
-	public record ToolCall(String callId, String args, ToolStatus status, long durationMs) {}
+	public record ToolCall(String callId, String args, ToolStatus status, long durationMs, String summary) {
+		public ToolCall(String callId, String args, ToolStatus status, long durationMs) {
+			this(callId, args, status, durationMs, "");
+		}
+	}
 
 	/** {@link Entry#thoughtMs} of reasoning that is still streaming. */
 	public static final long STILL_THINKING = -1;
@@ -140,11 +143,12 @@ public final class TranscriptStore {
 	}
 
 	public static final int MAX_DETAIL_CHARS = 2_000;
+	/** Longer result lists are counted rather than listed. */
+	private static final int MAX_RESULT_ITEMS = 40;
 	public static final int MAX_REASONING_CHARS = 8_000;
 	public static final int MAX_RETAINED_IMAGES = 12;
 	private static final int MAX_TOOL_ARGS_CHARS = 8_000;
 	private static final int MAX_ENTRIES = 300;
-	private static final long APPROVAL_TIMEOUT_SECONDS = 120;
 
 	/** Shared by all stores so entry ids, which key cached textures, stay unique across session tabs. */
 	private static final AtomicLong NEXT_ID = new AtomicLong(1);
@@ -295,7 +299,8 @@ public final class TranscriptStore {
 		if (toolName == null || toolName.isBlank()) {
 			return;
 		}
-		ToolCall call = new ToolCall(callId, boundArgs(args), ToolStatus.RUNNING, 0);
+		String summary = ToolSummary.ofCall(toolName, args);
+		ToolCall call = new ToolCall(callId, boundArgs(args), ToolStatus.RUNNING, 0, summary);
 		synchronized (lock) {
 			streamingAssistant = false;
 			evictIfFull();
@@ -312,7 +317,8 @@ public final class TranscriptStore {
 			return;
 		}
 		ToolResult safeResult = result == null ? ToolResult.ok("") : result;
-		String detail = boundDetail(safeResult.text());
+		// Formatted before clipping, which would leave JSON that no longer parses.
+		String detail = boundDetail(ReadableJson.format(safeResult.text(), MAX_RESULT_ITEMS));
 		List<ContentBlock.Image> images = boundImages(safeResult.images());
 		ToolStatus finished = safeResult.isError() ? ToolStatus.ERROR : ToolStatus.OK;
 		synchronized (lock) {
@@ -322,14 +328,16 @@ public final class TranscriptStore {
 						&& e.tool().status() == ToolStatus.RUNNING
 						&& e.text().equals(toolName)
 						&& Objects.equals(e.tool().callId(), callId)) {
-					ToolCall call = new ToolCall(callId, e.tool().args(), finished, durationMs);
+					String summary = ToolSummary.ofResult(toolName, safeResult, e.tool().summary());
+					ToolCall call = new ToolCall(callId, e.tool().args(), finished, durationMs, summary);
 					entries.set(i, new Entry(e.id(), EntryKind.TOOL, toolName, detail, images, call));
 					pruneOldImages();
 					return;
 				}
 			}
 			evictIfFull();
-			ToolCall call = new ToolCall(callId, "", finished, durationMs);
+			String summary = ToolSummary.ofResult(toolName, safeResult, "");
+			ToolCall call = new ToolCall(callId, "", finished, durationMs, summary);
 			entries.add(new Entry(NEXT_ID.getAndIncrement(), EntryKind.TOOL, toolName, detail, images, call));
 			pruneOldImages();
 		}
@@ -362,7 +370,7 @@ public final class TranscriptStore {
 		if (args == null || args.isEmpty()) {
 			return "";
 		}
-		String raw = args.toString();
+		String raw = ReadableJson.format(args, ReadableJson.ALL_ITEMS);
 		if (raw.length() <= MAX_TOOL_ARGS_CHARS) {
 			return raw;
 		}
@@ -479,8 +487,9 @@ public final class TranscriptStore {
 	}
 
 	/**
-	 * Blocks the background agent thread until the player clicks Allow/Deny in {@link AnvilScreen},
-	 * or until cancelled/stopped/disconnected/timed out.
+	 * Blocks the background agent thread until the player clicks Allow/Deny in {@link AnvilScreen}, or
+	 * until the run is stopped or the world is left. There is no timeout: a player who is away is notified
+	 * and finds the prompt still waiting.
 	 *
 	 * @param cancelled whether the run has been stopped. A stop sets this before calling
 	 *     {@link #cancelPendingApproval}, so one that ran before the request was published is seen here.
@@ -489,8 +498,12 @@ public final class TranscriptStore {
 		return awaitReply(kind, toolName, args, List.of(), cancelled).allowed();
 	}
 
-	/** Prompts through {@link #awaitApproval}, for a tab's permission policy. */
-	public PermissionPolicy.ApprovalHandler approvalHandler(BooleanSupplier cancelled) {
+	/**
+	 * Prompts through {@link #awaitApproval}, for a tab's permission policy.
+	 *
+	 * @param onAsk told the tool's name just before each prompt
+	 */
+	public PermissionPolicy.ApprovalHandler approvalHandler(BooleanSupplier cancelled, Consumer<String> onAsk) {
 		return new PermissionPolicy.ApprovalHandler() {
 			@Override
 			public boolean approve(PermissionKind kind, String toolName, JsonObject args) {
@@ -500,6 +513,7 @@ public final class TranscriptStore {
 			@Override
 			public PermissionPolicy.Reply reply(
 					PermissionKind kind, String toolName, JsonObject args, List<PermissionRule> always) {
+				onAsk.accept(toolName);
 				return awaitReply(kind, toolName, args, always, cancelled);
 			}
 		};
@@ -530,12 +544,11 @@ public final class TranscriptStore {
 				req.resolve(false);
 				return new PermissionPolicy.Reply(false, "");
 			}
-			return req.decision().get(APPROVAL_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+			return req.decision().get();
 		} catch (InterruptedException e) {
 			Thread.currentThread().interrupt();
 			return new PermissionPolicy.Reply(false, "");
-		} catch (TimeoutException | ExecutionException e) {
-			add(EntryKind.SYSTEM, "No answer for " + APPROVAL_TIMEOUT_SECONDS + "s, so " + toolName + " was skipped.");
+		} catch (ExecutionException e) {
 			return new PermissionPolicy.Reply(false, "");
 		} finally {
 			this.pendingApproval.compareAndSet(req, null);

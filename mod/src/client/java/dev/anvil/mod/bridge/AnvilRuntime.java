@@ -15,6 +15,7 @@ import dev.anvil.core.tool.ToolRegistry;
 import dev.anvil.core.tool.ToolResult;
 import dev.anvil.mod.config.AnvilConfig;
 import dev.anvil.mod.tools.MinecraftTools;
+import dev.anvil.mod.ui.Notice;
 import dev.anvil.mod.ui.SessionTabs;
 import dev.anvil.mod.ui.TranscriptStore;
 
@@ -24,9 +25,11 @@ import java.io.IOException;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -50,6 +53,10 @@ public final class AnvilRuntime implements AutoCloseable {
 		this.workspace = new SessionWorkspace(
 				configDir.resolve("sessions"), task -> Minecraft.getInstance().execute(task));
 		reload();
+	}
+
+	public void setNotifier(Consumer<Notice> notifier) {
+		workspace.setNotifier(notifier);
 	}
 
 	public List<SessionTabs.Tab<SessionTab>> tabs() {
@@ -93,6 +100,17 @@ public final class AnvilRuntime implements AutoCloseable {
 	public AnvilConfig currentConfig() {
 		AnvilConfig cfg = this.config;
 		return cfg != null ? cfg : AnvilConfig.defaults();
+	}
+
+	/** The estimated context size at which older turns are compacted. */
+	public int contextTokenBudget() {
+		return currentConfig().contextTokenBudget();
+	}
+
+	/** Whether sending would fail for lack of a key, so the screen can ask for one up front. */
+	public boolean needsApiKey() {
+		ProviderConfig current = this.providerConfig;
+		return current != null && current.requiresApiKey() && current.apiKey().isBlank();
 	}
 
 	public synchronized String saveConfigAndReload(AnvilConfig updated) {
@@ -259,6 +277,10 @@ public final class AnvilRuntime implements AutoCloseable {
 		}
 	}
 
+	public Optional<String> withdraw(long queuedId) {
+		return workspace.withdraw(queuedId);
+	}
+
 	public void stop() {
 		workspace.stop();
 	}
@@ -283,7 +305,7 @@ public final class AnvilRuntime implements AutoCloseable {
 			transcript().add(TranscriptStore.EntryKind.ERROR, "Agent is not configured. Open Settings to configure a provider.");
 			return false;
 		}
-		if (currentProvider.requiresApiKey() && currentProvider.apiKey().isBlank()) {
+		if (needsApiKey()) {
 			transcript().add(TranscriptStore.EntryKind.ERROR, "Missing API key. Open Settings to add one.");
 			return false;
 		}

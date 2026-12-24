@@ -11,6 +11,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.StringJoiner;
 
 /**
@@ -98,9 +99,8 @@ public final class TranscriptLayout {
 			case ERROR -> "✕";
 		};
 		StringBuilder header = new StringBuilder(expanded ? "▾ " : "▸ ").append(icon).append(' ').append(entry.text());
-		String summary = argSummary(call.args());
-		if (!summary.isEmpty()) {
-			header.append("  ").append(summary);
+		if (!call.summary().isEmpty()) {
+			header.append("  ").append(call.summary());
 		}
 		if (call.status() != TranscriptStore.ToolStatus.RUNNING && call.durationMs() != TranscriptStore.UNTIMED) {
 			header.append(" · ").append(formatDuration(call.durationMs()));
@@ -204,6 +204,22 @@ public final class TranscriptLayout {
 			shown++;
 		}
 		return out.toString();
+	}
+
+	/** Context size in the header, as an estimate and a share of the budget that triggers compaction. */
+	public static String contextLabel(int tokens, int budget) {
+		String label = "~" + tokens + " tok";
+		return budget <= 0 ? label : label + " · " + Math.round(tokens * 100.0 / budget) + "%";
+	}
+
+	/** What "Copy" puts on the clipboard: a reply's Markdown, or an error with its technical detail. */
+	public static Optional<String> copyText(TranscriptStore.Entry entry) {
+		return switch (entry.kind()) {
+			case ASSISTANT -> Optional.of(entry.text().strip());
+			case ERROR -> Optional.of(
+					entry.detail().isEmpty() ? entry.text() : entry.text() + "\n" + entry.detail());
+			default -> Optional.empty();
+		};
 	}
 
 	public static String formatDuration(long durationMs) {

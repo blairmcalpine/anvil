@@ -9,6 +9,8 @@ import dev.anvil.core.session.SavedSession;
 import dev.anvil.core.session.SessionDirectory;
 import dev.anvil.core.session.SessionHistory;
 import dev.anvil.core.session.SessionLog;
+import dev.anvil.mod.ui.MessageQueue;
+import dev.anvil.mod.ui.Notice;
 import dev.anvil.mod.ui.SessionTabs;
 import dev.anvil.mod.ui.TranscriptRestore;
 import dev.anvil.mod.ui.TranscriptStore;
@@ -23,6 +25,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -98,6 +101,7 @@ public final class SessionWorkspace implements AutoCloseable {
 		return t;
 	});
 
+	private volatile Consumer<Notice> notifier = notice -> {};
 	private AgentFactory agentFactory;
 	private Function<Path, SessionLog> logFactory;
 	/** Null at the title screen. */
@@ -115,6 +119,11 @@ public final class SessionWorkspace implements AutoCloseable {
 		this.olderSessions = new SessionDirectory(root.resolve("older"));
 		// The single snapshot of earlier versions. Its world is unknown, so it is kept apart from all of them.
 		write(() -> olderSessions.adopt(root.resolve("latest-session.json")));
+	}
+
+	/** Called from agent threads when a run finishes, fails or needs approval. */
+	public void setNotifier(Consumer<Notice> notifier) {
+		this.notifier = Objects.requireNonNull(notifier, "notifier must not be null");
 	}
 
 	public List<SessionTabs.Tab<SessionTab>> tabs() {
@@ -341,14 +350,22 @@ public final class SessionWorkspace implements AutoCloseable {
 	/** Queues a follow-up on the active tab's run, or starts a run if it is idle. */
 	public synchronized void steer(String message) {
 		SessionTab tab = tabs.active().content();
-		if (!tab.isRunning()) {
-			ask(message);
-			return;
+		MessageQueue queue = tab.ui().queue();
+		// Locked against the end of the run, which would otherwise leave the message in a queue nobody reads.
+		synchronized (queue) {
+			if (tab.isRunning()) {
+				queue.add(message);
+				tab.session.steer(message);
+				return;
+			}
 		}
-		tab.transcript().add(TranscriptStore.EntryKind.USER, message);
-		tab.session.steer(message);
-		logPlayerMessage(tab, message);
-		tab.transcript().add(TranscriptStore.EntryKind.SYSTEM, "Queued follow-up message.");
+		ask(message);
+	}
+
+	/** Takes back a queued message of the active tab, unless the run already has it. */
+	public Optional<String> withdraw(long queuedId) {
+		SessionTab tab = tabs.active().content();
+		return tab.ui().queue().withdraw(queuedId, tab.session::unsteer);
 	}
 
 	/**
@@ -678,7 +695,8 @@ public final class SessionWorkspace implements AutoCloseable {
 		// restoreHistory marks any history resumable, so remember whether this one had finished.
 		boolean finished = previous == null ? tab.finished : !tab.canResume();
 		Agent agent = agentFactory.create(
-				tab.transcript().approvalHandler(() -> tab.stopRequested),
+				tab.transcript().approvalHandler(
+						() -> tab.stopRequested, toolName -> notify(tab, Notice.Kind.NEEDS_APPROVAL, toolName)),
 				event -> onEvent(tab, event)
 		);
 		tab.permissions = agent.permissions();
@@ -705,11 +723,17 @@ public final class SessionWorkspace implements AutoCloseable {
 						? e.getClass().getSimpleName()
 						: e.getMessage();
 				tab.transcript().addError("Something went wrong in Anvil.", reason);
+				notify(tab, Notice.Kind.FAILED, "");
 			} finally {
 				tab.transcript().endAssistantStream();
 				tab.transcript().setActivity(TranscriptStore.ActivityKind.IDLE);
 				save(tab);
-				tab.busy.set(false);
+				MessageQueue queue = tab.ui().queue();
+				synchronized (queue) {
+					AgentSession session = tab.session;
+					queue.reclaimAll(text -> session != null && session.unsteer(text));
+					tab.busy.set(false);
+				}
 			}
 		});
 	}
@@ -720,6 +744,7 @@ public final class SessionWorkspace implements AutoCloseable {
 		tab.stopRequested = true;
 		tab.transcript().cancelPendingApproval();
 		if (running) {
+			tab.ui().queue().reclaim(tab.session::unsteer);
 			tab.session.stop();
 			tab.transcript().setActivity(TranscriptStore.ActivityKind.STOPPING);
 		}
@@ -772,6 +797,10 @@ public final class SessionWorkspace implements AutoCloseable {
 				// The next tool call or model step replaces this right away when there is one.
 				setActivity(tab, TranscriptStore.ActivityKind.THINKING, "");
 			}
+			case AgentEvent.SteerDelivered steer -> {
+				tab.ui().queue().delivered(steer.message());
+				transcript.add(TranscriptStore.EntryKind.USER, steer.message());
+			}
 			case AgentEvent.RetryScheduled retry -> {
 				transcript.discardAssistantStream();
 				if (!stopping) {
@@ -796,11 +825,14 @@ public final class SessionWorkspace implements AutoCloseable {
 				transcript.endAssistantStream();
 				transcript.setActivity(TranscriptStore.ActivityKind.IDLE);
 				switch (end.reason()) {
-					case MAX_STEPS -> transcript.add(TranscriptStore.EntryKind.SYSTEM,
-							"Paused after " + end.steps() + " steps (the step limit).");
-					case CANCELLED -> transcript.add(TranscriptStore.EntryKind.SYSTEM, "Stopped.");
-					case COMPLETED, ERROR -> {
+					case MAX_STEPS -> {
+						transcript.add(TranscriptStore.EntryKind.SYSTEM,
+								"Paused after " + end.steps() + " steps (the step limit).");
+						notify(tab, Notice.Kind.PAUSED, "");
 					}
+					case CANCELLED -> transcript.add(TranscriptStore.EntryKind.SYSTEM, "Stopped.");
+					case COMPLETED -> notify(tab, Notice.Kind.FINISHED, "");
+					case ERROR -> notify(tab, Notice.Kind.FAILED, "");
 				}
 			}
 			default -> {
@@ -822,6 +854,16 @@ public final class SessionWorkspace implements AutoCloseable {
 			default -> {
 			}
 		}
+	}
+
+	private void notify(SessionTab tab, Notice.Kind kind, String subject) {
+		if (tab.stopRequested || tab.closed) {
+			return;
+		}
+		tabs.list().stream()
+				.filter(t -> t.content() == tab)
+				.findFirst()
+				.ifPresent(t -> notifier.accept(new Notice(t.id(), t.title(), kind, subject)));
 	}
 
 	/** Keeps showing "Stopping" once the player pressed Stop, until the run actually ends. */

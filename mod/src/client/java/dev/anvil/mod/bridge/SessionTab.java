@@ -5,6 +5,7 @@ import dev.anvil.core.message.Message;
 import dev.anvil.core.permission.PermissionPolicy;
 import dev.anvil.core.session.SessionDirectory;
 import dev.anvil.core.session.SessionLog;
+import dev.anvil.mod.ui.TabUiState;
 import dev.anvil.mod.ui.TranscriptStore;
 
 import java.time.Instant;
@@ -19,6 +20,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public final class SessionTab {
 
 	private final TranscriptStore transcript = new TranscriptStore();
+	private final TabUiState ui = new TabUiState();
 	/** True from the moment a run is submitted until its worker finishes. */
 	final AtomicBoolean busy = new AtomicBoolean(false);
 
@@ -79,6 +81,10 @@ public final class SessionTab {
 
 	boolean isBlank() {
 		return !isRunning() && title.isEmpty() && history().isEmpty();
+	}
+
+	public TabUiState ui() {
+		return ui;
 	}
 
 	public boolean isRunning() {
