@@ -606,7 +606,7 @@ public final class AnvilScreen extends Screen {
 	private void triggerUndo() {
 		TranscriptStore store = runtime.activeTab().content().transcript();
 		Thread t = new Thread(() -> {
-			UndoHistory.UndoOutcome outcome = UndoHistory.undoLatest(dev.anvil.core.tool.ToolContext.noop());
+			UndoHistory.Outcome outcome = UndoHistory.shared().undo(dev.anvil.core.tool.ToolContext.noop());
 			store.add(TranscriptStore.EntryKind.SYSTEM, outcome.message());
 		}, "anvil-undo");
 		t.setDaemon(true);
