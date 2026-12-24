@@ -171,7 +171,7 @@ public final class AnvilScreen extends Screen {
 		graphics.text(this.font, "Anvil", panelX + 8, panelY + 8, COLOR_HEADER_TEXT, false);
 		int tokens = store.estimatedTokens();
 		if (tokens > 0) {
-			String meta = "~" + tokens + " tok";
+			String meta = TranscriptLayout.contextLabel(tokens, runtime.contextTokenBudget());
 			graphics.text(this.font, meta, panelX + panelW - 8 - this.font.width(meta), panelY + 8, COLOR_MUTED, false);
 		}
 

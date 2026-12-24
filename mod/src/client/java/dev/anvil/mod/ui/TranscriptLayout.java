@@ -188,6 +188,12 @@ public final class TranscriptLayout {
 		return out.toString();
 	}
 
+	/** Context size in the header, as an estimate and a share of the budget that triggers compaction. */
+	public static String contextLabel(int tokens, int budget) {
+		String label = "~" + tokens + " tok";
+		return budget <= 0 ? label : label + " · " + Math.round(tokens * 100.0 / budget) + "%";
+	}
+
 	public static String formatDuration(long durationMs) {
 		long ms = Math.max(0, durationMs);
 		if (ms < 1_000) {

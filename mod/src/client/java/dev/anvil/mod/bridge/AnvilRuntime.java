@@ -101,6 +101,11 @@ public final class AnvilRuntime implements AutoCloseable {
 		return cfg != null ? cfg : AnvilConfig.defaults();
 	}
 
+	/** The estimated context size at which older turns are compacted. */
+	public int contextTokenBudget() {
+		return currentConfig().contextTokenBudget();
+	}
+
 	public synchronized String saveConfigAndReload(AnvilConfig updated) {
 		Objects.requireNonNull(updated, "updated config must not be null");
 		if (workspace.isAnyRunning()) {
