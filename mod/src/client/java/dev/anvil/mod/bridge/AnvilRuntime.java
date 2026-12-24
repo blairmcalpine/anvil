@@ -248,12 +248,7 @@ public final class AnvilRuntime implements AutoCloseable {
 	}
 
 	private SessionLog openSessionLog(String fileName) {
-		try {
-			return new SessionLog(configDir.resolve("sessions").resolve(fileName));
-		} catch (IOException e) {
-			LOG.log(Level.WARNING, "Failed to initialize session log directory under " + configDir, e);
-			return null;
-		}
+		return new SessionLog(configDir.resolve("sessions").resolve(fileName), providerConfig.apiKey());
 	}
 
 	private boolean readyForRun() {
