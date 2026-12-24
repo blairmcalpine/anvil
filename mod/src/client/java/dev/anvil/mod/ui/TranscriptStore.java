@@ -13,8 +13,6 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
@@ -134,7 +132,6 @@ public final class TranscriptStore {
 	public static final int MAX_RETAINED_IMAGES = 12;
 	private static final int MAX_TOOL_ARGS_CHARS = 8_000;
 	private static final int MAX_ENTRIES = 300;
-	private static final long APPROVAL_TIMEOUT_SECONDS = 120;
 
 	/** Shared by all stores so entry ids, which key cached textures, stay unique across session tabs. */
 	private static final AtomicLong NEXT_ID = new AtomicLong(1);
@@ -459,8 +456,9 @@ public final class TranscriptStore {
 	}
 
 	/**
-	 * Blocks the background agent thread until the player clicks Allow/Deny in {@link AnvilScreen},
-	 * or until cancelled/stopped/disconnected/timed out.
+	 * Blocks the background agent thread until the player clicks Allow/Deny in {@link AnvilScreen}, or
+	 * until the run is stopped or the world is left. There is no timeout: a player who is away is notified
+	 * and finds the prompt still waiting.
 	 *
 	 * @param cancelled whether the run has been stopped. A stop sets this before calling
 	 *     {@link #cancelPendingApproval}, so one that ran before the request was published is seen here.
@@ -479,12 +477,11 @@ public final class TranscriptStore {
 				req.resolve(false);
 				return false;
 			}
-			return req.decision().get(APPROVAL_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+			return req.decision().get();
 		} catch (InterruptedException e) {
 			Thread.currentThread().interrupt();
 			return false;
-		} catch (TimeoutException | ExecutionException e) {
-			add(EntryKind.SYSTEM, "No answer for " + APPROVAL_TIMEOUT_SECONDS + "s, so " + toolName + " was skipped.");
+		} catch (ExecutionException e) {
 			return false;
 		} finally {
 			this.pendingApproval.compareAndSet(req, null);

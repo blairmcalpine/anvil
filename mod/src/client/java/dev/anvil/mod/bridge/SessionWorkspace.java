@@ -10,6 +10,7 @@ import dev.anvil.core.permission.PermissionPolicy;
 import dev.anvil.core.session.SessionLog;
 import dev.anvil.core.session.SessionSnapshotStore;
 import dev.anvil.mod.ui.MessageQueue;
+import dev.anvil.mod.ui.Notice;
 import dev.anvil.mod.ui.SessionTabs;
 import dev.anvil.mod.ui.TranscriptStore;
 
@@ -56,6 +57,7 @@ public final class SessionWorkspace implements AutoCloseable {
 		return t;
 	});
 
+	private volatile Consumer<Notice> notifier = notice -> {};
 	private AgentFactory agentFactory;
 	private IntFunction<SessionLog> logFactory;
 	/** Tab whose conversation is in the snapshot file. Guarded by {@link #snapshotLock}. */
@@ -63,6 +65,11 @@ public final class SessionWorkspace implements AutoCloseable {
 
 	public SessionWorkspace(Path snapshotPath) {
 		this.snapshotPath = Objects.requireNonNull(snapshotPath, "snapshotPath must not be null");
+	}
+
+	/** Called from agent threads when a run finishes, fails or needs approval. */
+	public void setNotifier(Consumer<Notice> notifier) {
+		this.notifier = Objects.requireNonNull(notifier, "notifier must not be null");
 	}
 
 	public List<SessionTabs.Tab<SessionTab>> tabs() {
@@ -247,8 +254,10 @@ public final class SessionWorkspace implements AutoCloseable {
 		closeLog(tab);
 		tab.log = logFactory.apply(target.id());
 		Agent agent = agentFactory.create(
-				(kind, toolName, args) ->
-						tab.transcript().awaitApproval(kind, toolName, args, () -> tab.stopRequested),
+				(kind, toolName, args) -> {
+					notify(tab, Notice.Kind.NEEDS_APPROVAL, toolName);
+					return tab.transcript().awaitApproval(kind, toolName, args, () -> tab.stopRequested);
+				},
 				event -> onEvent(tab, event)
 		);
 		tab.permissions = agent.permissions();
@@ -275,6 +284,7 @@ public final class SessionWorkspace implements AutoCloseable {
 						? e.getClass().getSimpleName()
 						: e.getMessage();
 				tab.transcript().addError("Something went wrong in Anvil.", reason);
+				notify(tab, Notice.Kind.FAILED, "");
 			} finally {
 				tab.transcript().endAssistantStream();
 				tab.transcript().setActivity(TranscriptStore.ActivityKind.IDLE);
@@ -375,11 +385,14 @@ public final class SessionWorkspace implements AutoCloseable {
 				transcript.endAssistantStream();
 				transcript.setActivity(TranscriptStore.ActivityKind.IDLE);
 				switch (end.reason()) {
-					case MAX_STEPS -> transcript.add(TranscriptStore.EntryKind.SYSTEM,
-							"Paused after " + end.steps() + " steps (the step limit).");
-					case CANCELLED -> transcript.add(TranscriptStore.EntryKind.SYSTEM, "Stopped.");
-					case COMPLETED, ERROR -> {
+					case MAX_STEPS -> {
+						transcript.add(TranscriptStore.EntryKind.SYSTEM,
+								"Paused after " + end.steps() + " steps (the step limit).");
+						notify(tab, Notice.Kind.PAUSED, "");
 					}
+					case CANCELLED -> transcript.add(TranscriptStore.EntryKind.SYSTEM, "Stopped.");
+					case COMPLETED -> notify(tab, Notice.Kind.FINISHED, "");
+					case ERROR -> notify(tab, Notice.Kind.FAILED, "");
 				}
 			}
 			default -> {
@@ -391,6 +404,16 @@ public final class SessionWorkspace implements AutoCloseable {
 		if (event instanceof AgentEvent.TurnEnd) {
 			persist(tab);
 		}
+	}
+
+	private void notify(SessionTab tab, Notice.Kind kind, String subject) {
+		if (tab.stopRequested || tab.closed) {
+			return;
+		}
+		tabs.list().stream()
+				.filter(t -> t.content() == tab)
+				.findFirst()
+				.ifPresent(t -> notifier.accept(new Notice(t.id(), t.title(), kind, subject)));
 	}
 
 	/** Keeps showing "Stopping" once the player pressed Stop, until the run actually ends. */

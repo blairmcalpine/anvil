@@ -17,6 +17,7 @@ import dev.anvil.core.tool.Tool;
 import dev.anvil.core.tool.ToolContext;
 import dev.anvil.core.tool.ToolRegistry;
 import dev.anvil.core.tool.ToolResult;
+import dev.anvil.mod.ui.Notice;
 import dev.anvil.mod.ui.TranscriptStore;
 
 import org.junit.jupiter.api.AfterEach;
@@ -31,6 +32,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -298,6 +300,37 @@ class SessionWorkspaceTest {
 
 		assertEquals(List.of("alpha"), lastRequest);
 		assertEquals(List.of("alpha", "reply to alpha"), chat(tab));
+	}
+
+	@Test
+	void notifiesWhenARunNeedsApprovalAndWhenItFinishes() {
+		List<Notice> notices = new CopyOnWriteArrayList<>();
+		workspace.setNotifier(notices::add);
+		SessionTab tab = workspace.active().content();
+
+		workspace.ask("use tool");
+		await(() -> tab.transcript().pendingApproval() != null);
+
+		assertEquals(List.of(new Notice(1, "use tool", Notice.Kind.NEEDS_APPROVAL, "run_it")), notices);
+		tab.transcript().pendingApproval().resolve(true);
+		await(() -> !tab.isRunning());
+		assertEquals(Notice.Kind.FINISHED, notices.getLast().kind());
+		assertEquals(2, notices.size());
+	}
+
+	@Test
+	void stoppingARunRaisesNoNotice() {
+		List<Notice> notices = new CopyOnWriteArrayList<>();
+		workspace.setNotifier(notices::add);
+		SessionTab tab = workspace.active().content();
+		CountDownLatch release = hold("alpha");
+		workspace.ask("alpha");
+
+		workspace.stop();
+		release.countDown();
+		await(() -> !tab.isRunning());
+
+		assertEquals(List.of(), notices);
 	}
 
 	private SessionWorkspace workspace() {

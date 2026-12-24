@@ -14,6 +14,7 @@ import dev.anvil.core.tool.ToolRegistry;
 import dev.anvil.core.tool.ToolResult;
 import dev.anvil.mod.config.AnvilConfig;
 import dev.anvil.mod.tools.MinecraftTools;
+import dev.anvil.mod.ui.Notice;
 import dev.anvil.mod.ui.SessionTabs;
 import dev.anvil.mod.ui.TranscriptStore;
 
@@ -27,6 +28,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -50,6 +52,10 @@ public final class AnvilRuntime implements AutoCloseable {
 		this.configDir = Objects.requireNonNull(configDir, "configDir must not be null");
 		this.workspace = new SessionWorkspace(configDir.resolve("sessions").resolve("latest-session.json"));
 		reload();
+	}
+
+	public void setNotifier(Consumer<Notice> notifier) {
+		workspace.setNotifier(notifier);
 	}
 
 	public List<SessionTabs.Tab<SessionTab>> tabs() {

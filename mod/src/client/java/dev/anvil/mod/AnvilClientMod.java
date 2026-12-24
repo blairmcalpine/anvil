@@ -8,6 +8,7 @@ import dev.anvil.mod.bridge.CommandDispatcher;
 import dev.anvil.mod.bridge.UndoHistory;
 import dev.anvil.mod.render.RegionGpuRenderer;
 import dev.anvil.mod.ui.AnvilScreen;
+import dev.anvil.mod.ui.ToastNotifier;
 import dev.anvil.mod.ui.TranscriptImageCache;
 
 import net.fabricmc.api.ClientModInitializer;
@@ -38,6 +39,7 @@ public final class AnvilClientMod implements ClientModInitializer {
 		CommandDispatcher.register();
 		UndoHistory.register();
 		this.runtime = new AnvilRuntime(FabricLoader.getInstance().getConfigDir().resolve("anvil"));
+		this.runtime.setNotifier(new ToastNotifier(runtime));
 
 		this.openUiKey = KeyMappingHelper.registerKeyMapping(new KeyMapping(
 				"key.anvil.open_ui",
