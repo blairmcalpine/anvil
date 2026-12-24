@@ -12,8 +12,10 @@ import dev.anvil.core.agent.RetryPolicy;
 import dev.anvil.core.permission.PermissionDecision;
 import dev.anvil.core.permission.PermissionKind;
 import dev.anvil.core.permission.PermissionRule;
+import dev.anvil.core.provider.Effort;
+import dev.anvil.core.provider.ModelEfforts;
+import dev.anvil.core.provider.ModelLimits;
 import dev.anvil.core.provider.ProviderConfig;
-import dev.anvil.core.provider.ProviderPreset;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -45,7 +47,10 @@ public record AnvilConfig(
 		int maxRetainedImages,
 		boolean llmCompaction,
 		Map<String, String> permissions,
-		List<PermissionRule> rules
+		List<PermissionRule> rules,
+		String effort,
+		Map<String, String> apiKeys,
+		List<ChosenModel> recentModels
 ) {
 	private static final Logger LOG = Logger.getLogger(AnvilConfig.class.getName());
 	private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
@@ -70,6 +75,30 @@ public record AnvilConfig(
 	private static final int VERSION = 2;
 	public static final int DEFAULT_MAX_RETRIES = RetryPolicy.DEFAULT_MAX_ATTEMPTS;
 	public static final int DEFAULT_MAX_RETAINED_IMAGES = 2;
+	private static final int MAX_RECENT_MODELS = 8;
+
+	/**
+	 * A model the player picked, with what its provider said about it, so a run after a restart uses the
+	 * same numbers without asking again.
+	 *
+	 * @param endpoint {@link ProviderConfig#endpoint()} of the provider it was picked from
+	 * @param contextWindow 0 if the provider did not say
+	 * @param maxOutputTokens 0 if the provider did not say
+	 * @param trainedContext 0 unless the model can hold more than the server runs it with
+	 * @param efforts effort ids, or {@code null} if the provider did not say
+	 */
+	public record ChosenModel(
+			String endpoint,
+			String model,
+			int contextWindow,
+			int maxOutputTokens,
+			int trainedContext,
+			List<String> efforts
+	) {
+		public ChosenModel {
+			efforts = efforts == null ? null : List.copyOf(efforts);
+		}
+	}
 
 	public AnvilConfig {
 		provider = provider == null || provider.isBlank() ? DEFAULT_PROVIDER : provider.trim();
@@ -84,6 +113,29 @@ public record AnvilConfig(
 		maxRetainedImages = maxRetainedImages < 0 ? DEFAULT_MAX_RETAINED_IMAGES : maxRetainedImages;
 		permissions = normalizePermissions(permissions);
 		rules = rules == null ? List.of() : List.copyOf(rules);
+		effort = Effort.parse(effort).id();
+		apiKeys = apiKeys == null ? Map.of() : Map.copyOf(apiKeys);
+		recentModels = recentModels == null
+				? List.of()
+				: List.copyOf(recentModels.subList(0, Math.min(MAX_RECENT_MODELS, recentModels.size())));
+	}
+
+	/** Without a chosen effort, remembered keys, or recent models. */
+	public AnvilConfig(
+			String provider,
+			String baseUrl,
+			String apiKey,
+			String model,
+			int maxSteps,
+			int contextTokenBudget,
+			int maxRetries,
+			int maxRetainedImages,
+			boolean llmCompaction,
+			Map<String, String> permissions,
+			List<PermissionRule> rules
+	) {
+		this(provider, baseUrl, apiKey, model, maxSteps, contextTokenBudget, maxRetries, maxRetainedImages,
+				llmCompaction, permissions, rules, null, null, null);
 	}
 
 	public static AnvilConfig defaults() {
@@ -103,20 +155,38 @@ public record AnvilConfig(
 	}
 
 	/** Switches provider type, base URL, and model. The API key and all other settings are kept. */
-	public AnvilConfig withPreset(ProviderPreset preset) {
-		return new AnvilConfig(
-				preset.providerType(),
-				preset.baseUrl(),
-				apiKey,
-				preset.defaultModel(),
-				maxSteps,
-				contextTokenBudget,
-				maxRetries,
-				maxRetainedImages,
-				llmCompaction,
-				permissions,
-				rules
-		);
+	public AnvilConfig withPreset(dev.anvil.core.provider.ProviderPreset preset) {
+		return new AnvilConfig(preset.providerType(), preset.baseUrl(), apiKey, preset.defaultModel(), maxSteps,
+				contextTokenBudget, maxRetries, maxRetainedImages, llmCompaction, permissions, rules, effort, apiKeys,
+				recentModels);
+	}
+
+	/** What the Model screen owns; every other setting is kept. */
+	public AnvilConfig withModel(
+			String provider,
+			String baseUrl,
+			String apiKey,
+			String model,
+			int contextTokenBudget,
+			String effort,
+			Map<String, String> apiKeys,
+			List<ChosenModel> recentModels
+	) {
+		return new AnvilConfig(provider, baseUrl, apiKey, model, maxSteps, contextTokenBudget, maxRetries,
+				maxRetainedImages, llmCompaction, permissions, rules, effort, apiKeys, recentModels);
+	}
+
+	/** What the Settings screen owns; the model and how to reach it are kept. */
+	public AnvilConfig withGeneral(
+			int maxSteps,
+			int maxRetries,
+			int maxRetainedImages,
+			boolean llmCompaction,
+			Map<String, String> permissions,
+			List<PermissionRule> rules
+	) {
+		return new AnvilConfig(provider, baseUrl, apiKey, model, maxSteps, contextTokenBudget, maxRetries,
+				maxRetainedImages, llmCompaction, permissions, rules, effort, apiKeys, recentModels);
 	}
 
 	/** Appends rules, moving repeats to the end so they take effect as the newest. */
@@ -124,11 +194,42 @@ public record AnvilConfig(
 		List<PermissionRule> next = new ArrayList<>(rules);
 		next.removeAll(added);
 		next.addAll(added);
-		return new AnvilConfig(provider, baseUrl, apiKey, model, maxSteps, contextTokenBudget, maxRetries,
-				maxRetainedImages, llmCompaction, permissions, next);
+		return withGeneral(maxSteps, maxRetries, maxRetainedImages, llmCompaction, permissions, next);
+	}
+
+	/** The saved details of the current model, or {@code null} if it was not picked on the Model screen. */
+	public ChosenModel chosenModel() {
+		String endpoint = toEndpoint().endpoint();
+		return recentModels.stream()
+				.filter(chosen -> chosen.model().equals(model) && chosen.endpoint().equals(endpoint))
+				.findFirst()
+				.orElse(null);
+	}
+
+	public ModelLimits modelLimits() {
+		ChosenModel chosen = chosenModel();
+		return ModelLimits.resolve(
+				toEndpoint().type(),
+				model,
+				chosen == null ? 0 : chosen.contextWindow(),
+				chosen == null ? 0 : chosen.maxOutputTokens());
+	}
+
+	/** The effort to send: the saved one, moved to a level the model has. */
+	public Effort effectiveEffort() {
+		ChosenModel chosen = chosenModel();
+		List<Effort> supported = chosen == null || chosen.efforts() == null
+				? ModelEfforts.known(toEndpoint().type(), model)
+				: chosen.efforts().stream().map(Effort::parse).toList();
+		return Effort.clamp(Effort.parse(effort), supported);
 	}
 
 	public ProviderConfig toProviderConfig() {
+		return new ProviderConfig(
+				provider, baseUrl, apiKey, model, ProviderConfig.DEFAULT_TIMEOUT_SECONDS, effectiveEffort());
+	}
+
+	private ProviderConfig toEndpoint() {
 		return new ProviderConfig(provider, baseUrl, apiKey, model, ProviderConfig.DEFAULT_TIMEOUT_SECONDS);
 	}
 
@@ -220,7 +321,10 @@ public record AnvilConfig(
 				maxRetainedImages,
 				llmCompaction,
 				permissions,
-				parseRules(obj)
+				parseRules(obj),
+				optionalString(obj, "effort", null),
+				parseKeys(obj),
+				parseRecentModels(obj)
 		);
 	}
 
@@ -271,6 +375,36 @@ public record AnvilConfig(
 			}
 		}
 		return rules;
+	}
+
+	private static Map<String, String> parseKeys(JsonObject obj) {
+		Map<String, String> keys = new LinkedHashMap<>();
+		if (obj.has("apiKeys") && obj.get("apiKeys").isJsonObject()) {
+			obj.getAsJsonObject("apiKeys").entrySet().forEach(entry -> {
+				if (entry.getValue().isJsonPrimitive()) {
+					keys.put(entry.getKey(), entry.getValue().getAsString());
+				}
+			});
+		}
+		return keys;
+	}
+
+	private static List<ChosenModel> parseRecentModels(JsonObject obj) {
+		List<ChosenModel> models = new ArrayList<>();
+		if (!obj.has("recentModels") || !obj.get("recentModels").isJsonArray()) {
+			return models;
+		}
+		for (JsonElement element : obj.getAsJsonArray("recentModels")) {
+			try {
+				ChosenModel chosen = GSON.fromJson(element, ChosenModel.class);
+				if (chosen != null && chosen.endpoint() != null && chosen.model() != null) {
+					models.add(chosen);
+				}
+			} catch (RuntimeException e) {
+				LOG.log(Level.WARNING, "Ignoring unreadable recent model", e);
+			}
+		}
+		return models;
 	}
 
 	private static String optionalString(JsonObject obj, String key, String fallback) {
