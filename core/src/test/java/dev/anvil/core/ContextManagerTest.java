@@ -45,10 +45,11 @@ class ContextManagerTest {
 			history.add(Message.user("Turn " + i + " " + "a".repeat(200)));
 		}
 
-		ContextManager.CompactionResult result = ContextManager.compactIfNeeded(history, 150, 3);
+		ContextManager.CompactionResult result = ContextManager.compactIfNeeded(history, 150, 170);
 		assertTrue(result.compacted());
-		assertEquals(4, result.messages().size()); // 1 summary + 3 recent
-		assertTrue(result.messages().get(0).plainText().contains("Compacted earlier conversation summary"));
+		assertEquals(5, result.messages().size()); // first request + summary + 3 recent
+		assertEquals(history.getFirst(), result.messages().get(0));
+		assertTrue(result.messages().get(1).plainText().contains("Compacted earlier conversation summary"));
 	}
 
 	@Test
@@ -60,12 +61,12 @@ class ContextManagerTest {
 				Message.assistantText("Done scanning.")
 		);
 
-		// keepRecent=2 would naively split right before the TOOL result message.
-		ContextManager.CompactionResult result = ContextManager.compactIfNeeded(history, 50, 2);
+		// Room for the reply and the result would naively split right before the TOOL message.
+		ContextManager.CompactionResult result = ContextManager.compactIfNeeded(history, 50, 120);
 		assertTrue(result.compacted());
-		// After summary message at index 0, index 1 must NOT be an orphaned TOOL message.
-		assertNotEquals(Role.TOOL, result.messages().get(1).role());
-		assertEquals(Role.ASSISTANT, result.messages().get(1).role());
+		// After the first request and the summary, the next message must NOT be an orphaned TOOL result.
+		assertNotEquals(Role.TOOL, result.messages().get(2).role());
+		assertEquals(Role.ASSISTANT, result.messages().get(2).role());
 	}
 
 	@Test

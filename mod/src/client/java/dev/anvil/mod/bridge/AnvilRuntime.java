@@ -7,6 +7,7 @@ import dev.anvil.core.permission.PermissionDecision;
 import dev.anvil.core.permission.PermissionKind;
 import dev.anvil.core.permission.PermissionPolicy;
 import dev.anvil.core.provider.LlmProvider;
+import dev.anvil.core.provider.ModelLimits;
 import dev.anvil.core.provider.ProviderConfig;
 import dev.anvil.core.provider.ProviderFactory;
 import dev.anvil.core.session.SessionLog;
@@ -183,13 +184,14 @@ public final class AnvilRuntime implements AutoCloseable {
 		}
 
 		RetryPolicy retryPolicy = RetryPolicy.defaults().withMaxAttempts(loaded.maxRetries());
+		ModelLimits limits = ModelLimits.of(nextProviderConfig.type(), nextProviderConfig.model());
 		AgentConfig agentConfig = new AgentConfig(
 				AgentConfig.DEFAULT_SYSTEM_PROMPT,
 				loaded.maxSteps(),
 				ToolResult.DEFAULT_MAX_CHARS,
-				loaded.contextTokenBudget(),
-				12,
-				AgentConfig.DEFAULT_MAX_OUTPUT_TOKENS,
+				limits.contextBudget(loaded.contextTokenBudget()),
+				0,
+				limits.requestOutputTokens(),
 				retryPolicy,
 				loaded.maxRetainedImages(),
 				AgentConfig.DEFAULT_DOOM_LOOP_THRESHOLD,

@@ -6,13 +6,16 @@ import java.util.Objects;
 
 /**
  * Runtime guardrails and tuning knobs for the agent loop.
+ *
+ * @param contextTokenBudget how large a whole request may grow, system prompt and tools included
+ * @param keepRecentTokens how much recent conversation compaction keeps verbatim; 0 derives it from the budget
  */
 public record AgentConfig(
 		String systemPrompt,
 		int maxSteps,
 		int maxToolOutputChars,
 		int contextTokenBudget,
-		int keepRecentMessages,
+		int keepRecentTokens,
 		int maxOutputTokens,
 		RetryPolicy retryPolicy,
 		int maxRetainedImages,
@@ -24,6 +27,8 @@ public record AgentConfig(
 	public static final int DEFAULT_MAX_RETAINED_IMAGES = 2;
 	public static final int DEFAULT_DOOM_LOOP_THRESHOLD = 3;
 	public static final long DEFAULT_COMPACTION_TIMEOUT_MS = 60_000;
+	/** A build takes many steps: survey, place, render, fix, render again. */
+	public static final int DEFAULT_MAX_STEPS = 50;
 
 	public static final String DEFAULT_SYSTEM_PROMPT = """
 			You are Anvil, an AI collaborator operating alongside a Minecraft player.
@@ -59,8 +64,8 @@ public record AgentConfig(
 		if (contextTokenBudget <= 0) {
 			throw new IllegalArgumentException("contextTokenBudget must be positive: " + contextTokenBudget);
 		}
-		if (keepRecentMessages < 0) {
-			throw new IllegalArgumentException("keepRecentMessages must not be negative: " + keepRecentMessages);
+		if (keepRecentTokens < 0) {
+			throw new IllegalArgumentException("keepRecentTokens must not be negative: " + keepRecentTokens);
 		}
 		if (maxOutputTokens <= 0) {
 			throw new IllegalArgumentException("maxOutputTokens must be positive: " + maxOutputTokens);
@@ -77,13 +82,13 @@ public record AgentConfig(
 		}
 	}
 
-	/** Heuristic-only compaction; LLM summarization is opt-in. */
+	/** Heuristic-only compaction. */
 	public AgentConfig(
 			String systemPrompt,
 			int maxSteps,
 			int maxToolOutputChars,
 			int contextTokenBudget,
-			int keepRecentMessages,
+			int keepRecentTokens,
 			int maxOutputTokens,
 			RetryPolicy retryPolicy,
 			int maxRetainedImages,
@@ -94,7 +99,7 @@ public record AgentConfig(
 				maxSteps,
 				maxToolOutputChars,
 				contextTokenBudget,
-				keepRecentMessages,
+				keepRecentTokens,
 				maxOutputTokens,
 				retryPolicy,
 				maxRetainedImages,
@@ -109,14 +114,14 @@ public record AgentConfig(
 			int maxSteps,
 			int maxToolOutputChars,
 			int contextTokenBudget,
-			int keepRecentMessages
+			int keepRecentTokens
 	) {
 		this(
 				systemPrompt,
 				maxSteps,
 				maxToolOutputChars,
 				contextTokenBudget,
-				keepRecentMessages,
+				keepRecentTokens,
 				DEFAULT_MAX_OUTPUT_TOKENS,
 				RetryPolicy.defaults(),
 				DEFAULT_MAX_RETAINED_IMAGES,
@@ -129,7 +134,7 @@ public record AgentConfig(
 			int maxSteps,
 			int maxToolOutputChars,
 			int contextTokenBudget,
-			int keepRecentMessages,
+			int keepRecentTokens,
 			int maxOutputTokens
 	) {
 		this(
@@ -137,7 +142,7 @@ public record AgentConfig(
 				maxSteps,
 				maxToolOutputChars,
 				contextTokenBudget,
-				keepRecentMessages,
+				keepRecentTokens,
 				maxOutputTokens,
 				RetryPolicy.defaults(),
 				DEFAULT_MAX_RETAINED_IMAGES,
@@ -148,14 +153,16 @@ public record AgentConfig(
 	public static AgentConfig defaults() {
 		return new AgentConfig(
 				DEFAULT_SYSTEM_PROMPT,
-				20,
+				DEFAULT_MAX_STEPS,
 				ToolResult.DEFAULT_MAX_CHARS,
 				32_000,
-				12,
+				0,
 				DEFAULT_MAX_OUTPUT_TOKENS,
 				RetryPolicy.defaults(),
 				DEFAULT_MAX_RETAINED_IMAGES,
-				DEFAULT_DOOM_LOOP_THRESHOLD
+				DEFAULT_DOOM_LOOP_THRESHOLD,
+				true,
+				DEFAULT_COMPACTION_TIMEOUT_MS
 		);
 	}
 }

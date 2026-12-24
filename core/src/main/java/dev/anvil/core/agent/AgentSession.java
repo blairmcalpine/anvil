@@ -30,7 +30,6 @@ public final class AgentSession {
 
 	private final AgentLoop loop;
 	private final Consumer<AgentEvent> listener;
-	private final int maxRetainedImages;
 	private final AtomicReference<State> state = new AtomicReference<>(State.IDLE);
 	private final AtomicBoolean activeRun = new AtomicBoolean(false);
 	private final Queue<String> steerQueue = new ConcurrentLinkedQueue<>();
@@ -46,7 +45,6 @@ public final class AgentSession {
 			Consumer<AgentEvent> listener
 	) {
 		this.listener = listener != null ? listener : e -> {};
-		this.maxRetainedImages = config.maxRetainedImages();
 		this.loop = new AgentLoop(provider, tools, permissions, config, this::handleEvent);
 	}
 
@@ -241,9 +239,7 @@ public final class AgentSession {
 	}
 
 	private void updateTokenEstimate() {
-		estimatedTokens = ContextManager.estimateTokens(
-				ContextManager.pruneImages(loop.history(), maxRetainedImages)
-		);
+		estimatedTokens = loop.contextTokens();
 	}
 
 	public record Snapshot(
