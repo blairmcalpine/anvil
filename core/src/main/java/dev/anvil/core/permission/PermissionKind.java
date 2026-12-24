@@ -6,7 +6,7 @@ package dev.anvil.core.permission;
 public enum PermissionKind {
 	/** Read-only world/player inspection. Safe to allow by default. */
 	READ,
-	/** Player actions: moving, mining, placing blocks, clicking inventories, attacking. */
+	/** Structured block edits with bounded regions, such as fill_box and build_blueprint. */
 	WORLD_ACTION,
 	/** Sending chat messages visible to other players. */
 	CHAT,

@@ -170,6 +170,10 @@ public record AnvilConfig(
 				}
 			}
 		}
+		// Only configs written since rules existed have the key, and only those mean WORLD_ACTION for builds.
+		if (!obj.has("rules")) {
+			permissions = migrateBuildPermission(permissions);
+		}
 		return new AnvilConfig(
 				provider,
 				baseUrl,
@@ -183,6 +187,35 @@ public record AnvilConfig(
 				permissions,
 				parseRules(obj)
 		);
+	}
+
+	/**
+	 * Builds used to be gated by COMMAND, while WORLD_ACTION (default ALLOW) gated nothing. Taking the
+	 * stricter of the two keeps every prompt and DENY the player had.
+	 */
+	private static Map<String, String> migrateBuildPermission(Map<String, String> saved) {
+		Map<String, String> next = new LinkedHashMap<>();
+		if (saved != null) {
+			saved.forEach((key, value) -> next.put(key.trim().toUpperCase(Locale.ROOT), value));
+		}
+		PermissionDecision world = decision(next.get(PermissionKind.WORLD_ACTION.name()), PermissionDecision.ALLOW);
+		PermissionDecision command = decision(next.get(PermissionKind.COMMAND.name()), PermissionDecision.ASK);
+		// Declared from most to least permissive: ALLOW, ASK, DENY.
+		PermissionDecision stricter = world.compareTo(command) >= 0 ? world : command;
+		next.put(PermissionKind.WORLD_ACTION.name(), stricter.name());
+		return next;
+	}
+
+	/** Blank means unset. Anything unreadable asks, as {@link #toPermissionMap} does. */
+	private static PermissionDecision decision(String raw, PermissionDecision unset) {
+		if (raw == null || raw.isBlank()) {
+			return unset;
+		}
+		try {
+			return PermissionDecision.valueOf(raw.trim().toUpperCase(Locale.ROOT));
+		} catch (IllegalArgumentException e) {
+			return PermissionDecision.ASK;
+		}
 	}
 
 	private static List<PermissionRule> parseRules(JsonObject obj) {
@@ -243,7 +276,7 @@ public record AnvilConfig(
 	private static Map<String, String> defaultPermissions() {
 		Map<String, String> defaults = new LinkedHashMap<>();
 		defaults.put(PermissionKind.READ.name(), PermissionDecision.ALLOW.name());
-		defaults.put(PermissionKind.WORLD_ACTION.name(), PermissionDecision.ALLOW.name());
+		defaults.put(PermissionKind.WORLD_ACTION.name(), PermissionDecision.ASK.name());
 		defaults.put(PermissionKind.CHAT.name(), PermissionDecision.ASK.name());
 		defaults.put(PermissionKind.COMMAND.name(), PermissionDecision.ASK.name());
 		return Map.copyOf(defaults);

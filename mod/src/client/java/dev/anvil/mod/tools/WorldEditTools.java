@@ -242,7 +242,7 @@ final class WorldEditTools {
 
 			@Override
 			public PermissionKind permissionKind() {
-				return PermissionKind.COMMAND;
+				return PermissionKind.WORLD_ACTION;
 			}
 
 			@Override
@@ -320,7 +320,7 @@ final class WorldEditTools {
 
 			@Override
 			public PermissionKind permissionKind() {
-				return PermissionKind.COMMAND;
+				return PermissionKind.WORLD_ACTION;
 			}
 
 			@Override
@@ -388,7 +388,7 @@ final class WorldEditTools {
 
 			@Override
 			public PermissionKind permissionKind() {
-				return PermissionKind.COMMAND;
+				return PermissionKind.WORLD_ACTION;
 			}
 
 			@Override

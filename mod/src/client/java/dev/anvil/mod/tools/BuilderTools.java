@@ -77,7 +77,7 @@ final class BuilderTools {
 
 			@Override
 			public PermissionKind permissionKind() {
-				return PermissionKind.COMMAND;
+				return PermissionKind.WORLD_ACTION;
 			}
 
 			@Override

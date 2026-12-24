@@ -71,4 +71,48 @@ class AnvilConfigTest {
 
 		assertEquals(List.of(ban, fill), AnvilConfig.loadOrCreate(path).rules());
 	}
+
+	@Test
+	void oldConfigsKeepEveryPromptAndDenyForBuilds() {
+		// WORLD_ACTION, COMMAND as saved by a version where builds were gated by COMMAND; then the result.
+		String[][] cases = {
+				{"ALLOW", "ASK", "ASK"},
+				{"ALLOW", "ALLOW", "ALLOW"},
+				{"ALLOW", "DENY", "DENY"},
+				{"ASK", "ALLOW", "ASK"},
+				{"ASK", "ASK", "ASK"},
+				{"DENY", "ALLOW", "DENY"},
+				{"DENY", "ASK", "DENY"},
+				{null, null, "ASK"},
+				{null, "ALLOW", "ALLOW"},
+				{"ALLOW", "garbage", "ASK"},
+				{"deny", "allow", "DENY"},
+		};
+		for (String[] c : cases) {
+			JsonObject permissions = new JsonObject();
+			if (c[0] != null) {
+				permissions.addProperty("WORLD_ACTION", c[0]);
+			}
+			if (c[1] != null) {
+				permissions.addProperty("COMMAND", c[1]);
+			}
+			JsonObject saved = new JsonObject();
+			saved.add("permissions", permissions);
+
+			assertEquals(c[2], AnvilConfig.fromJsonObject(saved).permissions().get("WORLD_ACTION"),
+					c[0] + "/" + c[1]);
+		}
+		assertEquals("ASK", AnvilConfig.fromJsonObject(new JsonObject()).permissions().get("WORLD_ACTION"));
+	}
+
+	@Test
+	void aChoiceMadeAfterTheMigrationIsNotMigratedAgain() throws IOException {
+		Path path = tempDir.resolve("anvil.json");
+		AnvilConfig allowBuilds = new AnvilConfig("openai", "", "", "m", 1, 1, 1, 1, false,
+				Map.of("WORLD_ACTION", "ALLOW", "COMMAND", "ASK"), List.of());
+
+		AnvilConfig.save(path, allowBuilds);
+
+		assertEquals("ALLOW", AnvilConfig.loadOrCreate(path).permissions().get("WORLD_ACTION"));
+	}
 }
