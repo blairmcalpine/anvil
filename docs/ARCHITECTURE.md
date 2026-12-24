@@ -6,8 +6,9 @@ Anvil is intentionally small and explicit. It borrows core harness patterns from
 
 1. **Minimal, explicit agent loop (`pi` style)**
    - No graph frameworks or hidden state machines.
-   - `AgentLoop.run()` does one readable loop: compact if over budget -> call provider -> append message -> if tool calls exist, check permissions, execute, truncate, append results, repeat.
+   - `AgentLoop.run()` does one readable loop: compact if over budget -> call provider -> append message -> if tool calls exist, validate arguments, check permissions, execute, truncate, append results, repeat.
    - History mutations are guarded by a dedicated lock; events are always emitted outside the lock to prevent re-entrant deadlocks.
+   - **Recovery** (opencode and pi): a reply cut off by the output limit is continued at most twice, and its tool calls are answered with an error instead of run, since their arguments may be half written. A blank reply is nudged twice; a safety block is not. On the last step (`maxSteps`, 50 by default) the model is told to summarize and tools are refused. Messages Anvil adds for this are labelled as not from the player. `AgentSession` drops follow-ups that never reached the model (on stop, or when a run ends) and reports them as `SteersDropped`.
 2. **Canonical internal message & event model (`pi` / `opencode` style)**
    - `ContentBlock` (`Text`, `ToolCall`, `ToolResult`) and `AgentEvent` (`TurnStart`, `AssistantText`, `ToolCallStart`, `ToolProgress`, `ToolCallEnd`, `PermissionChecked`, `CompactionPerformed`, `RetryScheduled`, `TurnEnd`, `Error`).
    - `Error` carries a plain-language `message` for the transcript and a technical `detail` (status, redacted body) the player can expand. `ErrorClassifier` builds the message from the provider's own error text.
@@ -17,16 +18,24 @@ Anvil is intentionally small and explicit. It borrows core harness patterns from
    - Anthropic also needs its thinking blocks back during a tool loop, stored as `ContentBlock.Thinking`. Current models reject a block if anything before it changed, and Anvil rewrites history when it prunes images or compacts. Each block therefore carries a hash of the conversation it was produced from, and `AnthropicProvider` leaves it out once that no longer matches. If the API still rejects the thinking, the request is sent once more without it.
    - OpenAI itself uses the Responses API (`OpenAiResponsesProvider`), as in pi and opencode: its newer models only accept tools there. Requests are stateless (`store: false`), so encrypted reasoning items and each message's `phase` are kept in history and sent back. Compatible servers, and `openai` with a custom base URL, stay on Chat Completions.
    - Errors can also arrive inside a stream after a 200 response. Adapters pass them to `ErrorClassifier.fromStreamError`, so they are retried like any other failure.
+   - A stream that closes cleanly without its terminal event (`message_stop`; a `finish_reason` or `[DONE]`; Gemini's `finishReason`; `response.completed`) is a transient failure, not a short reply.
+   - Tool arguments that are not a JSON object stay on the `ToolCall` as `argumentsError` and are returned to the model as a tool error. They are never thrown, so their text cannot be mistaken for a transient error.
+   - Prompt caching: Anthropic requests mark the system prompt, last tool, and newest message with `cache_control`, added after thinking is hashed and never on thinking blocks. The Responses API gets a per-conversation `prompt_cache_key`.
+   - `ModelLimits` holds each known model's context window and maximum output, with a conservative fallback (also used for Ollama, whose window depends on how it was started).
    - Shared HTTP execution (`ProviderHttpHelper`) handles cancellation polling, error body truncation, and safe JSON parsing. SSE streams that send nothing for the request timeout are closed and retried as a transient error, since `HttpRequest.timeout` only covers the wait for headers.
 3. **Bounded, schema-driven tools (`pi` style)**
-   - Every tool declares a JSON Schema and returns a `ToolResult` that is deterministically truncated (`ToolResult.truncateTo`) so giant world scans cannot overflow the context window.
+   - Every tool declares a JSON Schema and returns a `ToolResult` that is deterministically truncated (`ToolResult.truncateTo`) so giant world scans cannot overflow the context window. A tool can declare its own `OutputLimit`: a larger size, which end to keep, and how to get the rest.
+   - `ToolArguments` checks calls against that schema before the tool runs, repairing numbers and lists sent as strings and similar slips.
    - `MinecraftTools` validates arguments with clear error messages instead of throwing raw NPEs, letting the model self-correct.
 4. **Tiered permission policy (`opencode` style)**
    - Every tool belongs to a `PermissionKind` (`READ`, `WORLD_ACTION`, `CHAT`, `COMMAND`).
    - `PermissionPolicy` maps each tier to `ALLOW`, `ASK`, or `DENY`.
 5. **Context compaction + append-only JSONL logs (`pi` / `opencode` style)**
-   - `ContextManager` estimates tokens (`~4 chars/token`) and summarizes older turns when exceeding the token budget, keeping recent messages verbatim without orphaning trailing `TOOL` result messages.
-   - With `llmCompaction` on (off by default), `LlmCompactor` first asks the configured provider for a tool-free summary, aiming for 70% of the budget so it is not called again right away. Errors, timeouts, blank replies, or an oversized last exchange fall back to the heuristic; after a failed call, the rest of the run uses the heuristic only.
+   - Context size is the provider's last reported usage (input, cache reads and writes, output) plus a ~4 chars/token estimate of what was added since (pi). Before any usage, and after compaction or a restore, everything is estimated, including the system prompt and tool schemas.
+   - The budget is the model's window less room for the reply, at most 200,000; `contextTokenBudget` in config overrides it.
+   - Over budget, `ContextManager` keeps the player's first request, any earlier summary, and about the newest 15,000 tokens verbatim, never orphaning a `TOOL` result.
+   - With `llmCompaction` on (the default), `LlmCompactor` first asks the configured provider for a tool-free summary in opencode's template, with builds, block palettes, and locations in place of files, aiming for 70% of the budget so it is not called again right away. Errors, timeouts, blank replies, or an oversized last exchange fall back to one line per message; after a failed call, the rest of the run uses that only.
+   - Old images are replaced with placeholders four at a time, so earlier messages (and with them the prompt cache and replayed thinking) rarely change.
    - `SessionLog` writes every `AgentEvent` as a single JSON line to disk for easy inspection and replay, logging I/O failures without crashing the loop.
 
 ## Minecraft interaction model: "alongside the player"
