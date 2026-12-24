@@ -95,6 +95,8 @@ public final class AgentSession {
 			transition(State.ERROR);
 			throw e;
 		} finally {
+			// Anything still queued missed this run; delivering it with a later prompt would be a surprise.
+			dropSteers();
 			activeRun.set(false);
 		}
 	}
@@ -128,6 +130,8 @@ public final class AgentSession {
 			transition(State.ERROR);
 			throw e;
 		} finally {
+			// Anything still queued missed this run; delivering it with a later prompt would be a surprise.
+			dropSteers();
 			activeRun.set(false);
 		}
 	}
@@ -144,8 +148,10 @@ public final class AgentSession {
 		steerQueue.add(message);
 	}
 
+	/** Cancels the run. Queued follow-ups are dropped and reported as {@link AgentEvent.SteersDropped}. */
 	public void stop() {
 		activeCancel.set(true);
+		dropSteers();
 	}
 
 	public void clear() {
@@ -185,7 +191,18 @@ public final class AgentSession {
 		return loop.history();
 	}
 
+	private void dropSteers() {
+		List<String> dropped = pollSteers();
+		if (!dropped.isEmpty()) {
+			listener.accept(new AgentEvent.SteersDropped(dropped));
+		}
+	}
+
 	private List<String> drainSteers() {
+		return activeCancel.get() ? List.of() : pollSteers();
+	}
+
+	private List<String> pollSteers() {
 		List<String> drained = new ArrayList<>();
 		String next;
 		while ((next = steerQueue.poll()) != null) {
