@@ -3,33 +3,52 @@ package dev.anvil.mod.bridge;
 import dev.anvil.core.agent.AgentEvent;
 import dev.anvil.core.agent.AgentSession;
 import dev.anvil.core.message.Message;
-import dev.anvil.core.message.Role;
 import dev.anvil.core.permission.PermissionDecision;
 import dev.anvil.core.permission.PermissionKind;
 import dev.anvil.core.permission.PermissionPolicy;
+import dev.anvil.core.session.SavedSession;
+import dev.anvil.core.session.SessionDirectory;
+import dev.anvil.core.session.SessionHistory;
 import dev.anvil.core.session.SessionLog;
-import dev.anvil.core.session.SessionSnapshotStore;
 import dev.anvil.mod.ui.SessionTabs;
+import dev.anvil.mod.ui.TranscriptRestore;
 import dev.anvil.mod.ui.TranscriptStore;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.file.Path;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
-import java.util.function.IntFunction;
+import java.util.function.Function;
 import java.util.logging.Level;
 import java.util.logging.Logger;
+import java.util.stream.Collectors;
 
 /**
- * The open session tabs and their agent runs, with no Minecraft dependencies. Tabs run independently;
- * user actions apply to the active tab.
+ * The open session tabs, their agent runs and their files, with no Minecraft dependencies. Tabs run
+ * independently; user actions apply to the active tab.
  *
- * <p>{@code latest-session.json} keeps its single-conversation format and follows the active tab.
+ * <p>Conversations belong to a world. Each one is its own file under {@code worlds/<world>/}, and a tab
+ * keeps writing to that file even after the player moves on, so a late event cannot cross worlds. All file
+ * I/O runs on one background thread, in order.
+ *
+ * <p>Lock order: this workspace, then a tab. Agent threads never take the workspace lock while holding a
+ * tab's.
  */
 public final class SessionWorkspace implements AutoCloseable {
 
@@ -41,26 +60,59 @@ public final class SessionWorkspace implements AutoCloseable {
 		Agent create(PermissionPolicy.ApprovalHandler approvals, Consumer<AgentEvent> listener);
 	}
 
-	private static final Logger LOG = Logger.getLogger(SessionWorkspace.class.getName());
-	private static final int NO_TAB = 0;
+	/** @param older saved before conversations belonged to a world, so its world is unknown */
+	public record SavedEntry(String id, String title, Instant updated, int messageCount, boolean older) {}
 
-	private final Path snapshotPath;
-	private final Object snapshotLock = new Object();
+	/** @param unreadable damaged files, which are left as they are */
+	public record Listing(List<SavedEntry> sessions, int unreadable) {}
+
+	private record World(WorldId id, SessionDirectory directory) {}
+
+	private record Loaded(List<SavedSession> sessions, String active, int unreadable) {}
+
+	@FunctionalInterface
+	private interface Write {
+		void run() throws IOException;
+	}
+
+	static final int MAX_SESSIONS_PER_WORLD = 50;
+	private static final Logger LOG = Logger.getLogger(SessionWorkspace.class.getName());
+
+	private final Path root;
+	private final SessionDirectory olderSessions;
+	private final Executor clientThread;
 	private final SessionTabs<SessionTab> tabs = new SessionTabs<>(id -> new SessionTab());
+	/** The one tab allowed to write each session. A reopened or deleted session silences earlier ones. */
+	private final Map<String, SessionTab> owners = new ConcurrentHashMap<>();
 	private final AtomicInteger threadCount = new AtomicInteger();
 	private final ExecutorService executor = Executors.newCachedThreadPool(r -> {
 		Thread t = new Thread(r, "anvil-agent-loop-" + threadCount.incrementAndGet());
 		t.setDaemon(true);
 		return t;
 	});
+	private final ExecutorService io = Executors.newSingleThreadExecutor(r -> {
+		Thread t = new Thread(r, "anvil-session-io");
+		t.setDaemon(true);
+		return t;
+	});
 
 	private AgentFactory agentFactory;
-	private IntFunction<SessionLog> logFactory;
-	/** Tab whose conversation is in the snapshot file. Guarded by {@link #snapshotLock}. */
-	private int snapshotOwner = NO_TAB;
+	private Function<Path, SessionLog> logFactory;
+	/** Null at the title screen. */
+	private World world;
+	/** True until the joined world's open tabs are back, so they are not forgotten in the meantime. */
+	private boolean loading;
 
-	public SessionWorkspace(Path snapshotPath) {
-		this.snapshotPath = Objects.requireNonNull(snapshotPath, "snapshotPath must not be null");
+	/**
+	 * @param root the sessions folder
+	 * @param clientThread where loaded conversations are put on screen
+	 */
+	public SessionWorkspace(Path root, Executor clientThread) {
+		this.root = Objects.requireNonNull(root, "root must not be null");
+		this.clientThread = Objects.requireNonNull(clientThread, "clientThread must not be null");
+		this.olderSessions = new SessionDirectory(root.resolve("older"));
+		// The single snapshot of earlier versions. Its world is unknown, so it is kept apart from all of them.
+		write(() -> olderSessions.adopt(root.resolve("latest-session.json")));
 	}
 
 	public List<SessionTabs.Tab<SessionTab>> tabs() {
@@ -80,56 +132,161 @@ public final class SessionWorkspace implements AutoCloseable {
 	}
 
 	/**
-	 * Rebuilds every tab's agent, keeping its conversation. The first call also restores the saved
-	 * conversation into the active tab.
-	 * Callers must not reconfigure while any tab is running.
+	 * Rebuilds every tab's agent, keeping its conversation. Callers must not reconfigure while any tab is
+	 * running.
 	 *
-	 * @param logs opens the event log for a tab id, and may return {@code null}
+	 * @param logs opens an event log, and may return {@code null}
 	 */
-	public void configure(AgentFactory factory, IntFunction<SessionLog> logs) {
-		boolean first = this.agentFactory == null;
+	public synchronized void configure(AgentFactory factory, Function<Path, SessionLog> logs) {
 		this.agentFactory = Objects.requireNonNull(factory, "factory must not be null");
 		this.logFactory = Objects.requireNonNull(logs, "logs must not be null");
 		for (SessionTabs.Tab<SessionTab> tab : tabs.list()) {
 			attachAgent(tab);
-		}
-		if (first) {
-			restoreSnapshot(tabs.active());
+			openLog(tab.content());
 		}
 	}
 
-	public void newTab() {
+	/** Brings back the tabs that were open in this world. Rejoining the current world changes nothing. */
+	public synchronized CompletableFuture<Void> joinWorld(WorldId id) {
+		Objects.requireNonNull(id, "id must not be null");
+		if (world != null && world.id().equals(id)) {
+			return CompletableFuture.completedFuture(null);
+		}
+		leaveWorld();
+		World joined = new World(id, new SessionDirectory(root.resolve("worlds").resolve(id.directoryName())));
+		world = joined;
+		loading = true;
+		return CompletableFuture.supplyAsync(() -> loadOpenTabs(joined.directory()), io)
+				.thenAcceptAsync(loaded -> showLoaded(joined, loaded), clientThread);
+	}
+
+	/** Stops every run, saves, and clears the screen for the next world. */
+	public synchronized void leaveWorld() {
+		if (world == null) {
+			return;
+		}
+		for (SessionTabs.Tab<SessionTab> tab : tabs.list()) {
+			// Closed first, so a run still waiting for a thread never starts.
+			tab.content().closed = true;
+			stop(tab.content());
+			persist(tab.content());
+		}
+		rememberTabs();
+		world = null;
+		loading = false;
+		tabs.reset();
+		attachAgent(tabs.active());
+	}
+
+	public synchronized void newTab() {
 		attachAgent(tabs.create());
+		rememberTabs();
 	}
 
-	public void switchTo(int tabId) {
+	public synchronized void switchTo(int tabId) {
 		if (tabs.activate(tabId)) {
-			persistIdleActiveTab();
+			rememberTabs();
 		}
 	}
 
-	/** Closes a tab, stopping its run and discarding its conversation. */
-	public void closeTab(int tabId) {
-		synchronized (snapshotLock) {
-			SessionTabs.Tab<SessionTab> removed = tabs.close(tabId).orElse(null);
-			if (removed == null) {
-				return;
-			}
-			SessionTab tab = removed.content();
-			tab.closed = true;
-			stop(tab);
-			if (snapshotOwner == tabId) {
-				deleteSnapshot();
-			}
+	/** Closes a tab and stops its run. The conversation stays in the session list. */
+	public synchronized void closeTab(int tabId) {
+		SessionTabs.Tab<SessionTab> removed = tabs.close(tabId).orElse(null);
+		if (removed == null) {
+			return;
 		}
+		SessionTab tab = removed.content();
+		tab.closed = true;
+		stop(tab);
+		persist(tab);
 		SessionTabs.Tab<SessionTab> active = tabs.active();
 		if (active.content().session == null) {
 			attachAgent(active);
 		}
-		persistIdleActiveTab();
+		rememberTabs();
 	}
 
-	public void ask(String prompt) {
+	/** This world's saved conversations, plus any from before they were kept per world. Newest first. */
+	public synchronized CompletableFuture<Listing> list() {
+		if (world == null) {
+			return CompletableFuture.completedFuture(new Listing(List.of(), 0));
+		}
+		SessionDirectory directory = world.directory();
+		return CompletableFuture.supplyAsync(() -> {
+			try {
+				SessionDirectory.Listing here = directory.list();
+				SessionDirectory.Listing older = olderSessions.list();
+				List<SavedEntry> all = new ArrayList<>();
+				here.sessions().forEach(s -> all.add(entry(s, false)));
+				older.sessions().forEach(s -> all.add(entry(s, true)));
+				all.sort(Comparator.comparing(SavedEntry::updated).reversed());
+				return new Listing(List.copyOf(all), here.unreadable() + older.unreadable());
+			} catch (IOException e) {
+				throw new UncheckedIOException(e);
+			}
+		}, io);
+	}
+
+	public synchronized Set<String> openSessionIds() {
+		return tabs.list().stream().map(tab -> tab.content().sessionId).collect(Collectors.toSet());
+	}
+
+	/** Shows a saved conversation, switching to its tab if it already has one. */
+	public synchronized CompletableFuture<Void> open(String id, boolean older) {
+		if (world == null || activateSession(id)) {
+			return CompletableFuture.completedFuture(null);
+		}
+		World current = world;
+		SessionDirectory directory = older ? olderSessions : current.directory();
+		return CompletableFuture.supplyAsync(() -> {
+			try {
+				return directory.load(id);
+			} catch (IOException e) {
+				throw new UncheckedIOException(e);
+			}
+		}, io).handleAsync((saved, error) -> {
+			synchronized (this) {
+				if (world != current) {
+					return null;
+				}
+				if (error != null) {
+					LOG.log(Level.WARNING, "Failed to open session " + id, error);
+					tabs.active().content().transcript().add(
+							TranscriptStore.EntryKind.ERROR, "Could not read that session. The file was left as is.");
+				} else if (!activateSession(id)) {
+					tabs.activate(show(saved, directory, older));
+					rememberTabs();
+				}
+				return null;
+			}
+		}, clientThread);
+	}
+
+	/** Deletes a saved conversation, closing its tab if it has one. */
+	public synchronized CompletableFuture<Void> delete(String id, boolean older) {
+		if (world == null) {
+			return CompletableFuture.completedFuture(null);
+		}
+		SessionDirectory directory = older ? olderSessions : world.directory();
+		for (SessionTabs.Tab<SessionTab> open : tabs.list()) {
+			SessionTab tab = open.content();
+			if (tab.sessionId.equals(id)) {
+				tab.home = null;
+				closeLog(tab);
+				closeTab(open.id());
+			}
+		}
+		owners.remove(id);
+		return CompletableFuture.runAsync(() -> {
+			try {
+				directory.delete(id);
+			} catch (IOException e) {
+				throw new UncheckedIOException(e);
+			}
+		}, io);
+	}
+
+	public synchronized void ask(String prompt) {
 		SessionTabs.Tab<SessionTab> target = tabs.active();
 		SessionTab tab = target.content();
 		AgentSession session = tab.session;
@@ -142,23 +299,33 @@ public final class SessionWorkspace implements AutoCloseable {
 			tab.transcript().add(TranscriptStore.EntryKind.SYSTEM, "Already running. Send a steer message or press Stop.");
 			return;
 		}
+		if (world == null) {
+			tab.transcript().add(TranscriptStore.EntryKind.SYSTEM, "Join a world to start a conversation.");
+			return;
+		}
+		claim(tab);
+		if (tab.title.isEmpty()) {
+			tab.title = SessionHistory.title(prompt);
+		}
 		tabs.titleFromPrompt(target.id(), prompt);
 		tab.transcript().add(TranscriptStore.EntryKind.USER, prompt);
+		logPlayerMessage(tab, prompt);
 		submit(tab, () -> session.send(prompt));
 	}
 
-	public void resume() {
+	public synchronized void resume() {
 		SessionTab tab = tabs.active().content();
 		AgentSession session = tab.session;
-		if (!tab.canResume()) {
+		if (!tab.canResume() || world == null) {
 			tab.transcript().add(TranscriptStore.EntryKind.SYSTEM, "Nothing to resume.");
 			return;
 		}
+		claim(tab);
 		submit(tab, session::resume);
 	}
 
 	/** Queues a follow-up on the active tab's run, or starts a run if it is idle. */
-	public void steer(String message) {
+	public synchronized void steer(String message) {
 		SessionTab tab = tabs.active().content();
 		if (!tab.isRunning()) {
 			ask(message);
@@ -166,6 +333,7 @@ public final class SessionWorkspace implements AutoCloseable {
 		}
 		tab.transcript().add(TranscriptStore.EntryKind.USER, message);
 		tab.session.steer(message);
+		logPlayerMessage(tab, message);
 		tab.transcript().add(TranscriptStore.EntryKind.SYSTEM, "Queued follow-up message.");
 	}
 
@@ -177,25 +345,23 @@ public final class SessionWorkspace implements AutoCloseable {
 		tabs.list().forEach(tab -> stop(tab.content()));
 	}
 
-	public void clearActive() {
+	/** Starts a fresh conversation in the active tab. The old one stays in the session list. */
+	public synchronized void clearActive() {
 		SessionTabs.Tab<SessionTab> target = tabs.active();
 		SessionTab tab = target.content();
-		AgentSession session = tab.session;
-		if (session == null) {
-			return;
-		}
 		if (tab.isRunning()) {
 			tab.transcript().add(TranscriptStore.EntryKind.SYSTEM, "Cannot clear while running. Press Stop first.");
 			return;
 		}
-		synchronized (snapshotLock) {
-			session.clear();
-			tab.transcript().clear();
-			tabs.resetTitle(target.id());
-			if (snapshotOwner == target.id() || snapshotOwner == NO_TAB) {
-				deleteSnapshot();
-			}
+		persist(tab);
+		closeLog(tab);
+		tab.startFresh();
+		if (tab.session != null) {
+			tab.session.clear();
 		}
+		tab.transcript().clear();
+		tabs.resetTitle(target.id());
+		rememberTabs();
 	}
 
 	/** Applies an ALLOW rule to every open tab's policy. */
@@ -212,15 +378,241 @@ public final class SessionWorkspace implements AutoCloseable {
 	public void close() {
 		stopAll();
 		executor.shutdownNow();
+		awaitTermination(executor);
+		synchronized (this) {
+			tabs.list().forEach(tab -> persist(tab.content()));
+			rememberTabs();
+		}
+		io.shutdown();
+		awaitTermination(io);
+		for (SessionTabs.Tab<SessionTab> tab : tabs.list()) {
+			closeLog(tab.content());
+		}
+	}
+
+	private static void awaitTermination(ExecutorService service) {
 		try {
-			if (!executor.awaitTermination(2, TimeUnit.SECONDS)) {
-				LOG.warning("Anvil agent executor did not terminate within 2 seconds");
+			if (!service.awaitTermination(2, TimeUnit.SECONDS)) {
+				LOG.warning("Anvil executor did not terminate within 2 seconds");
 			}
 		} catch (InterruptedException e) {
 			Thread.currentThread().interrupt();
 		}
+	}
+
+	/** Waits for queued writes, for tests. */
+	void flush() {
+		CompletableFuture.runAsync(() -> {}, io).join();
+	}
+
+	private Loaded loadOpenTabs(SessionDirectory directory) {
+		SessionDirectory.OpenTabs open = directory.openTabs();
+		List<SavedSession> sessions = new ArrayList<>();
+		int unreadable = 0;
+		for (String id : open.ids()) {
+			if (!directory.contains(id)) {
+				continue;
+			}
+			try {
+				sessions.add(directory.load(id));
+			} catch (IOException e) {
+				LOG.log(Level.WARNING, "Failed to restore session " + id, e);
+				unreadable++;
+			}
+		}
+		return new Loaded(sessions, open.active(), unreadable);
+	}
+
+	private synchronized void showLoaded(World joined, Loaded loaded) {
+		if (world != joined) {
+			return;
+		}
+		SessionTabs.Tab<SessionTab> before = tabs.active();
+		// If the player already started typing into a tab while this loaded, do not pull them away from it.
+		boolean untouched = tabs.list().size() == 1 && before.content().isBlank();
+		int restoredActive = 0;
+		int last = 0;
+		for (SavedSession saved : loaded.sessions()) {
+			last = show(saved, joined.directory(), false);
+			if (saved.id().equals(loaded.active())) {
+				restoredActive = last;
+			}
+		}
+		int activate = !untouched || last == 0 ? before.id() : restoredActive != 0 ? restoredActive : last;
+		tabs.activate(activate);
+		loading = false;
+		if (loaded.unreadable() > 0) {
+			tabs.active().content().transcript().add(TranscriptStore.EntryKind.ERROR,
+					"Could not read " + loaded.unreadable() + " saved session(s). The files were left as they are.");
+		}
+		rememberTabs();
+	}
+
+	/** Puts a saved conversation in the active tab if that is blank, else in a new one. Returns the tab id. */
+	private int show(SavedSession saved, SessionDirectory directory, boolean older) {
+		SessionTabs.Tab<SessionTab> target = tabs.active();
+		if (!target.content().isBlank()) {
+			target = tabs.create();
+			attachAgent(target);
+		}
+		SessionTab tab = target.content();
+		List<Message> history = SessionHistory.closeOpenToolCalls(saved.messages());
+		closeLog(tab);
+		synchronized (tab) {
+			tab.startFresh();
+			tab.sessionId = saved.id();
+			tab.title = saved.title();
+			tab.created = saved.created();
+			tab.home = directory;
+			tab.older = older;
+			tab.restored = history;
+			tab.savedHistory = history;
+			tab.savedInterrupted = saved.interrupted();
+		}
+		owners.put(saved.id(), tab);
+		tab.transcript().clear();
+		TranscriptRestore.restore(tab.transcript(), history);
+		if (saved.interrupted()) {
+			tab.transcript().add(TranscriptStore.EntryKind.SYSTEM, "The last run was interrupted.");
+		}
+		tabs.titleFromPrompt(target.id(), saved.title());
+		if (tab.session != null) {
+			tab.session.restoreHistory(history);
+		}
+		// Set after restoreHistory, which treats any history as resumable.
+		tab.finished = !saved.interrupted();
+		openLog(tab);
+		return target.id();
+	}
+
+	private boolean activateSession(String id) {
 		for (SessionTabs.Tab<SessionTab> tab : tabs.list()) {
-			closeLog(tab.content());
+			if (tab.content().sessionId.equals(id)) {
+				tabs.activate(tab.id());
+				rememberTabs();
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/** Gives a tab its file in the current world, moving an older conversation there once it is continued. */
+	private void claim(SessionTab tab) {
+		synchronized (tab) {
+			if (tab.home == null || tab.older) {
+				tab.adoptedFrom = tab.older ? tab.home : null;
+				tab.older = false;
+				tab.savedHistory = null;
+				tab.home = world.directory();
+				openLog(tab);
+			}
+		}
+		owners.put(tab.sessionId, tab);
+	}
+
+	private void save(SessionTab tab) {
+		if (persist(tab)) {
+			rememberTabs();
+		}
+	}
+
+	/** Queues the tab's conversation for writing if it changed. Returns whether this was its first save. */
+	private boolean persist(SessionTab tab) {
+		synchronized (tab) {
+			SessionDirectory home = tab.home;
+			if (home == null || tab.older) {
+				return false;
+			}
+			// A run in progress can end in unanswered tool calls, which providers would reject on resume.
+			List<Message> history = SessionHistory.closeOpenToolCalls(tab.history());
+			boolean interrupted = !tab.finished;
+			if (history.isEmpty() || (history.equals(tab.savedHistory) && interrupted == tab.savedInterrupted)) {
+				return false;
+			}
+			boolean first = tab.savedHistory == null;
+			tab.savedHistory = history;
+			tab.savedInterrupted = interrupted;
+			SavedSession saved = new SavedSession(
+					tab.sessionId, tab.title, tab.created, Instant.now(), interrupted, history);
+			SessionDirectory adoptedFrom = tab.adoptedFrom;
+			write(() -> {
+				if (owners.get(saved.id()) != tab) {
+					return;
+				}
+				try {
+					home.save(saved);
+				} catch (IOException e) {
+					synchronized (tab) {
+						tab.savedHistory = null;
+					}
+					tab.transcript().add(TranscriptStore.EntryKind.ERROR, "Could not save this conversation: " + e.getMessage());
+					throw e;
+				}
+				if (adoptedFrom != null) {
+					adoptedFrom.delete(saved.id());
+				}
+			});
+			return first;
+		}
+	}
+
+	/** Records which conversations are open here, and prunes the oldest closed ones. */
+	private synchronized void rememberTabs() {
+		if (world == null || loading) {
+			return;
+		}
+		SessionDirectory directory = world.directory();
+		Set<String> ids = new LinkedHashSet<>();
+		String active = "";
+		for (SessionTabs.Tab<SessionTab> open : tabs.list()) {
+			SessionTab tab = open.content();
+			synchronized (tab) {
+				if (tab.older || tab.savedHistory == null || !directory.equals(tab.home)) {
+					continue;
+				}
+				ids.add(tab.sessionId);
+				if (open.id() == tabs.activeId()) {
+					active = tab.sessionId;
+				}
+			}
+		}
+		SessionDirectory.OpenTabs openTabs = new SessionDirectory.OpenTabs(List.copyOf(ids), active);
+		write(() -> {
+			directory.saveOpenTabs(openTabs);
+			directory.prune(MAX_SESSIONS_PER_WORLD, ids);
+		});
+	}
+
+	private void write(Write task) {
+		try {
+			io.execute(() -> {
+				try {
+					task.run();
+				} catch (IOException | RuntimeException e) {
+					LOG.log(Level.WARNING, "Session file operation failed", e);
+				}
+			});
+		} catch (RejectedExecutionException e) {
+			LOG.log(Level.WARNING, "Session file operation dropped during shutdown", e);
+		}
+	}
+
+	private static SavedEntry entry(SessionDirectory.Summary s, boolean older) {
+		return new SavedEntry(s.id(), s.title(), s.updated(), s.messageCount(), older);
+	}
+
+	private void logPlayerMessage(SessionTab tab, String message) {
+		SessionLog log = tab.log;
+		if (log != null) {
+			write(() -> log.userMessage(message));
+		}
+	}
+
+	private void openLog(SessionTab tab) {
+		closeLog(tab);
+		SessionDirectory home = tab.home;
+		if (logFactory != null && home != null && !tab.older) {
+			tab.log = logFactory.apply(home.logPath(tab.sessionId));
 		}
 	}
 
@@ -230,11 +622,9 @@ public final class SessionWorkspace implements AutoCloseable {
 		}
 		SessionTab tab = target.content();
 		AgentSession previous = tab.session;
-		List<Message> history = previous == null ? List.of() : previous.history();
+		List<Message> history = tab.history();
 		// restoreHistory marks any history resumable, so remember whether this one had finished.
-		boolean finished = !tab.canResume();
-		closeLog(tab);
-		tab.log = logFactory.apply(target.id());
+		boolean finished = previous == null ? tab.finished : !tab.canResume();
 		Agent agent = agentFactory.create(
 				(kind, toolName, args) ->
 						tab.transcript().awaitApproval(kind, toolName, args, () -> tab.stopRequested),
@@ -267,6 +657,7 @@ public final class SessionWorkspace implements AutoCloseable {
 			} finally {
 				tab.transcript().endAssistantStream();
 				tab.transcript().setActivity(TranscriptStore.ActivityKind.IDLE);
+				save(tab);
 				tab.busy.set(false);
 			}
 		});
@@ -291,7 +682,7 @@ public final class SessionWorkspace implements AutoCloseable {
 		}
 		SessionLog log = tab.log;
 		if (log != null) {
-			log.append(event);
+			write(() -> log.append(event));
 		}
 
 		TranscriptStore transcript = tab.transcript();
@@ -367,8 +758,18 @@ public final class SessionWorkspace implements AutoCloseable {
 		if (session != null) {
 			transcript.setEstimatedTokens(session.snapshot().estimatedTokens());
 		}
-		if (event instanceof AgentEvent.TurnEnd) {
-			persist(tab);
+		if (event instanceof AgentEvent.TurnEnd end) {
+			tab.finished = end.reason() == AgentEvent.StopReason.COMPLETED;
+		}
+		// The points where the history has just changed, so a crash loses at most the step in progress.
+		switch (event) {
+			case AgentEvent.TurnStart e -> save(tab);
+			case AgentEvent.ToolCallStart e -> save(tab);
+			case AgentEvent.ToolCallEnd e -> save(tab);
+			case AgentEvent.CompactionStarted e -> save(tab);
+			case AgentEvent.TurnEnd e -> save(tab);
+			default -> {
+			}
 		}
 	}
 
@@ -376,74 +777,6 @@ public final class SessionWorkspace implements AutoCloseable {
 	private static void setActivity(SessionTab tab, TranscriptStore.ActivityKind kind, String label) {
 		if (!tab.stopRequested) {
 			tab.transcript().setActivity(kind, label);
-		}
-	}
-
-	private void persistIdleActiveTab() {
-		SessionTab tab = tabs.active().content();
-		// Mid-run history can end in unanswered tool calls; TurnEnd saves it once it is consistent.
-		if (!tab.isRunning()) {
-			persist(tab);
-		}
-	}
-
-	private void persist(SessionTab tab) {
-		synchronized (snapshotLock) {
-			int tabId = tabs.list().stream()
-					.filter(t -> t.content() == tab)
-					.mapToInt(SessionTabs.Tab::id)
-					.findFirst()
-					.orElse(NO_TAB);
-			AgentSession session = tab.session;
-			boolean follows = tabId == tabs.activeId() || tabId == snapshotOwner || snapshotOwner == NO_TAB;
-			if (tabId == NO_TAB || session == null || !follows) {
-				return;
-			}
-			List<Message> history = session.history();
-			if (history.isEmpty()) {
-				return;
-			}
-			try {
-				SessionSnapshotStore.save(snapshotPath, history);
-				snapshotOwner = tabId;
-			} catch (IOException e) {
-				LOG.log(Level.WARNING, "Failed to save session snapshot", e);
-			}
-		}
-	}
-
-	private void restoreSnapshot(SessionTabs.Tab<SessionTab> target) {
-		SessionTab tab = target.content();
-		try {
-			synchronized (snapshotLock) {
-				List<Message> saved = SessionSnapshotStore.load(snapshotPath);
-				if (saved.isEmpty()) {
-					return;
-				}
-				tab.session.restoreHistory(saved);
-				snapshotOwner = target.id();
-				saved.stream()
-						.filter(m -> m.role() == Role.USER && !m.plainText().startsWith("[Compacted"))
-						.findFirst()
-						.ifPresent(m -> tabs.titleFromPrompt(target.id(), m.plainText()));
-				tab.transcript().add(
-						TranscriptStore.EntryKind.SYSTEM,
-						"Restored previous session (" + saved.size() + " messages)."
-				);
-			}
-		} catch (Exception e) {
-			LOG.log(Level.WARNING, "Failed to restore previous session snapshot", e);
-		}
-	}
-
-	private void deleteSnapshot() {
-		synchronized (snapshotLock) {
-			snapshotOwner = NO_TAB;
-			try {
-				SessionSnapshotStore.deleteIfExists(snapshotPath);
-			} catch (IOException e) {
-				LOG.log(Level.WARNING, "Failed to delete session snapshot", e);
-			}
 		}
 	}
 

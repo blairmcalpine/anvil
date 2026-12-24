@@ -17,14 +17,16 @@ import dev.anvil.mod.tools.MinecraftTools;
 import dev.anvil.mod.ui.SessionTabs;
 import dev.anvil.mod.ui.TranscriptStore;
 
+import net.minecraft.client.Minecraft;
+
 import java.io.IOException;
 import java.nio.file.Path;
-import java.time.LocalDateTime;
-import java.time.format.DateTimeFormatter;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -36,7 +38,6 @@ import java.util.logging.Logger;
 public final class AnvilRuntime implements AutoCloseable {
 
 	private static final Logger LOG = Logger.getLogger(AnvilRuntime.class.getName());
-	private static final DateTimeFormatter STAMP = DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss");
 
 	private final Path configDir;
 	private final SessionWorkspace workspace;
@@ -47,7 +48,8 @@ public final class AnvilRuntime implements AutoCloseable {
 
 	public AnvilRuntime(Path configDir) {
 		this.configDir = Objects.requireNonNull(configDir, "configDir must not be null");
-		this.workspace = new SessionWorkspace(configDir.resolve("sessions").resolve("latest-session.json"));
+		this.workspace = new SessionWorkspace(
+				configDir.resolve("sessions"), task -> Minecraft.getInstance().execute(task));
 		reload();
 	}
 
@@ -154,8 +156,32 @@ public final class AnvilRuntime implements AutoCloseable {
 		pending.resolve(true);
 	}
 
+	public void onJoin(WorldId world) {
+		if (!closed.get()) {
+			workspace.joinWorld(world);
+		}
+	}
+
 	public void onDisconnect() {
-		workspace.stopAll();
+		if (!closed.get()) {
+			workspace.leaveWorld();
+		}
+	}
+
+	public CompletableFuture<SessionWorkspace.Listing> listSessions() {
+		return workspace.list();
+	}
+
+	public Set<String> openSessionIds() {
+		return workspace.openSessionIds();
+	}
+
+	public void openSession(String id, boolean older) {
+		workspace.open(id, older);
+	}
+
+	public CompletableFuture<Void> deleteSession(String id, boolean older) {
+		return workspace.delete(id, older);
 	}
 
 	public synchronized void reload() {
@@ -200,7 +226,6 @@ public final class AnvilRuntime implements AutoCloseable {
 		this.config = loaded;
 		this.providerConfig = nextProviderConfig;
 		ToolRegistry tools = MinecraftTools.createDefaultRegistry();
-		String stamp = LocalDateTime.now().format(STAMP);
 		workspace.configure(
 				(approvals, listener) -> {
 					// Read the current config so a tab opened after "Always" keeps that rule.
@@ -208,7 +233,7 @@ public final class AnvilRuntime implements AutoCloseable {
 					return new SessionWorkspace.Agent(
 							new AgentSession(provider, tools, permissions, agentConfig, listener), permissions);
 				},
-				tabId -> openSessionLog("session-" + stamp + "-tab" + tabId + ".jsonl")
+				path -> new SessionLog(path, nextProviderConfig.apiKey())
 		);
 	}
 
@@ -245,10 +270,6 @@ public final class AnvilRuntime implements AutoCloseable {
 		if (closed.compareAndSet(false, true)) {
 			workspace.close();
 		}
-	}
-
-	private SessionLog openSessionLog(String fileName) {
-		return new SessionLog(configDir.resolve("sessions").resolve(fileName), providerConfig.apiKey());
 	}
 
 	private boolean readyForRun() {
