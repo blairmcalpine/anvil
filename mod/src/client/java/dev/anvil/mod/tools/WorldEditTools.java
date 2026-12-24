@@ -13,7 +13,6 @@ import dev.anvil.mod.bridge.ChatHistory;
 import dev.anvil.mod.bridge.CommandDispatcher;
 import dev.anvil.mod.bridge.UndoHistory;
 
-import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -26,7 +25,6 @@ import static dev.anvil.mod.tools.ToolSupport.optionalInt;
 import static dev.anvil.mod.tools.ToolSupport.optionalString;
 import static dev.anvil.mod.tools.ToolSupport.property;
 import static dev.anvil.mod.tools.ToolSupport.rejectNewlines;
-import static dev.anvil.mod.tools.ToolSupport.requireFiniteDouble;
 import static dev.anvil.mod.tools.ToolSupport.requireInt;
 import static dev.anvil.mod.tools.ToolSupport.requireNonBlankString;
 import static dev.anvil.mod.tools.ToolSupport.stripLeadingSlash;
@@ -40,9 +38,6 @@ import static dev.anvil.mod.tools.ToolSupport.stripLeadingSlash;
  *   <li>{@code write_region} — lossless bulk world-edit mirror of {@code read_region}</li>
  *   <li>{@code fill_box} — ergonomic {@code /fill} wrapper (replace/hollow/outline/destroy/keep)</li>
  *   <li>{@code clone_region} — copy/paste an existing box via {@code /clone}</li>
- *   <li>{@code summon_entity} — spawn mobs, items, boats, armor stands, etc.</li>
- *   <li>{@code give_item} — grant items via {@code /give}</li>
- *   <li>{@code set_time_and_weather} — adjust world time and weather</li>
  * </ul>
  */
 final class WorldEditTools {
@@ -57,17 +52,9 @@ final class WorldEditTools {
 
 	private static final Set<String> FILL_MODES = Set.of("replace", "hollow", "outline", "destroy", "keep");
 	private static final Set<String> CLONE_MODES = Set.of("replace", "masked", "filtered");
-	private static final Set<String> WEATHER_MODES = Set.of("clear", "rain", "thunder");
-	private static final Set<String> TIME_KEYWORDS = Set.of("day", "noon", "night", "midnight");
 
-	private static final Pattern SAFE_RESOURCE_LOCATION = Pattern.compile(
-			"([a-z0-9_.-]+:)?[a-z0-9_./-]+"
-	);
 	private static final Pattern SAFE_BLOCK_SPEC = Pattern.compile(
 			"([a-z0-9_.-]+:)?[a-z0-9_./-]+(\\[[a-z0-9_.,=:-]+\\])?"
-	);
-	private static final Pattern SAFE_TARGET = Pattern.compile(
-			"@[apresn](\\[[^\\s\\r\\n\\]]+\\])?|[A-Za-z0-9_]{1,16}"
 	);
 
 	private WorldEditTools() {}
@@ -78,10 +65,7 @@ final class WorldEditTools {
 				.register(runCommandsTool())
 				.register(writeRegionTool())
 				.register(fillBoxTool())
-				.register(cloneRegionTool())
-				.register(summonEntityTool())
-				.register(giveItemTool())
-				.register(setTimeAndWeatherTool());
+				.register(cloneRegionTool());
 	}
 
 	private static Tool getRecentChatTool() {
@@ -454,158 +438,6 @@ final class WorldEditTools {
 		};
 	}
 
-	private static Tool summonEntityTool() {
-		return new Tool() {
-			@Override
-			public String name() {
-				return "summon_entity";
-			}
-
-			@Override
-			public String description() {
-				return "Summon an entity at (x, y, z) via /summon (optional SNBT compound string).";
-			}
-
-			@Override
-			public JsonObject parametersSchema() {
-				JsonObject props = new JsonObject();
-				props.add("entityType", property("string", "Entity ID, e.g. 'cow', 'villager', 'armor_stand'."));
-				props.add("x", property("number", "World X coordinate."));
-				props.add("y", property("number", "World Y coordinate."));
-				props.add("z", property("number", "World Z coordinate."));
-				props.add("nbt", property("string", "Optional SNBT compound string, e.g. '{CustomName:\"\\\"Bob\\\"\"}'."));
-				return objectSchema(props, "entityType", "x", "y", "z");
-			}
-
-			@Override
-			public PermissionKind permissionKind() {
-				return PermissionKind.COMMAND;
-			}
-
-			@Override
-			public ToolResult execute(JsonObject arguments, ToolContext context) {
-				String entityType = validateResourceLocation(requireNonBlankString(arguments, "entityType"), "entityType");
-				double x = requireFiniteDouble(arguments, "x");
-				double y = requireFiniteDouble(arguments, "y");
-				double z = requireFiniteDouble(arguments, "z");
-				String nbt = optionalString(arguments, "nbt", "");
-
-				StringBuilder cmd = new StringBuilder("summon ")
-						.append(entityType).append(' ')
-						.append(formatPlainDouble(x)).append(' ')
-						.append(formatPlainDouble(y)).append(' ')
-						.append(formatPlainDouble(z));
-				if (!nbt.isEmpty()) {
-					rejectNewlines(nbt, "nbt");
-					if (!nbt.startsWith("{") || !nbt.endsWith("}")) {
-						throw new IllegalArgumentException("Argument 'nbt' must be an SNBT compound starting with '{' and ending with '}'");
-					}
-					cmd.append(' ').append(nbt);
-				}
-				return dispatchCommands(List.of(cmd.toString()), context);
-			}
-		};
-	}
-
-	private static Tool giveItemTool() {
-		return new Tool() {
-			@Override
-			public String name() {
-				return "give_item";
-			}
-
-			@Override
-			public String description() {
-				return "Give items to a player or target selector via /give.";
-			}
-
-			@Override
-			public JsonObject parametersSchema() {
-				JsonObject props = new JsonObject();
-				props.add("item", property("string", "Item ID, e.g. 'oak_planks' or 'diamond_pickaxe'."));
-				props.add("count", property("integer", "Stack count (1 to 6400, default 1)."));
-				props.add("target", property("string", "Target player or selector (default '@s')."));
-				return objectSchema(props, "item");
-			}
-
-			@Override
-			public PermissionKind permissionKind() {
-				return PermissionKind.COMMAND;
-			}
-
-			@Override
-			public ToolResult execute(JsonObject arguments, ToolContext context) {
-				String item = validateResourceLocation(requireNonBlankString(arguments, "item"), "item");
-				int count = optionalInt(arguments, "count", 1, 1, 6_400);
-				String target = optionalString(arguments, "target", "@s");
-				if (!isValidTarget(target)) {
-					throw new IllegalArgumentException("Invalid target selector: '" + target + "'");
-				}
-				return dispatchCommands(List.of("give " + target + " " + item + " " + count), context);
-			}
-		};
-	}
-
-	private static Tool setTimeAndWeatherTool() {
-		return new Tool() {
-			@Override
-			public String name() {
-				return "set_time_and_weather";
-			}
-
-			@Override
-			public String description() {
-				return "Set world time (e.g. 'day', 'noon', 'night', 'midnight', or ticks) and/or weather ('clear', 'rain', 'thunder').";
-			}
-
-			@Override
-			public JsonObject parametersSchema() {
-				JsonObject props = new JsonObject();
-				props.add("time", property("string", "Optional time keyword ('day', 'noon', 'night', 'midnight') or non-negative integer tick value."));
-				props.add("weather", property("string", "Optional weather: 'clear', 'rain', or 'thunder'."));
-				return objectSchema(props);
-			}
-
-			@Override
-			public PermissionKind permissionKind() {
-				return PermissionKind.COMMAND;
-			}
-
-			@Override
-			public ToolResult execute(JsonObject arguments, ToolContext context) {
-				String time = optionalString(arguments, "time", "").toLowerCase(Locale.ROOT);
-				String weather = optionalString(arguments, "weather", "").toLowerCase(Locale.ROOT);
-				List<String> commands = new ArrayList<>(2);
-				if (!time.isEmpty()) {
-					if (!TIME_KEYWORDS.contains(time)) {
-						try {
-							int ticks = Integer.parseInt(time);
-							if (ticks < 0) {
-								throw new IllegalArgumentException("Time ticks must be non-negative: " + ticks);
-							}
-						} catch (NumberFormatException e) {
-							throw new IllegalArgumentException(
-									"Invalid time '" + time + "'. Use day/noon/night/midnight or non-negative integer ticks.",
-									e
-							);
-						}
-					}
-					commands.add("time set " + time);
-				}
-				if (!weather.isEmpty()) {
-					if (!WEATHER_MODES.contains(weather)) {
-						throw new IllegalArgumentException("Invalid weather '" + weather + "'. Use: " + WEATHER_MODES);
-					}
-					commands.add("weather " + weather);
-				}
-				if (commands.isEmpty()) {
-					return ToolResult.error("Specify at least one of 'time' or 'weather'.");
-				}
-				return dispatchCommands(commands, context);
-			}
-		};
-	}
-
 	private static List<String> compileSparseBlocks(JsonArray blocks) {
 		if (blocks.size() > MAX_SPARSE_BLOCKS) {
 			throw new IllegalArgumentException("Sparse block list exceeds max " + MAX_SPARSE_BLOCKS + " entries");
@@ -773,25 +605,10 @@ final class WorldEditTools {
 		}
 	}
 
-	static boolean isValidTarget(String target) {
-		return SAFE_TARGET.matcher(target).matches();
-	}
-
-	static String validateResourceLocation(String spec, String field) {
-		if (!SAFE_RESOURCE_LOCATION.matcher(spec).matches()) {
-			throw new IllegalArgumentException("Invalid identifier in '" + field + "': '" + spec + "'");
-		}
-		return spec;
-	}
-
 	static String validateBlockSpec(String spec, String field) {
 		if (!SAFE_BLOCK_SPEC.matcher(spec).matches()) {
 			throw new IllegalArgumentException("Invalid block spec in '" + field + "': '" + spec + "'");
 		}
 		return spec;
-	}
-
-	static String formatPlainDouble(double value) {
-		return BigDecimal.valueOf(value).stripTrailingZeros().toPlainString();
 	}
 }

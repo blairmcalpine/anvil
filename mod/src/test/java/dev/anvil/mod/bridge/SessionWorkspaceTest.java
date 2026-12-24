@@ -210,6 +210,7 @@ class SessionWorkspaceTest {
 		SessionTab second = workspace.active().content();
 		hold("beta");
 		workspace.ask("beta");
+		await(() -> second.isRunning() && lastRequest.equals(List.of("beta")));
 		workspace.stop();
 		held.get("beta").countDown();
 		await(() -> !second.isRunning());
@@ -293,6 +294,9 @@ class SessionWorkspaceTest {
 			CountDownLatch latch = held.get(prompt);
 			if (latch != null) {
 				latch.await(5, TimeUnit.SECONDS);
+			}
+			if (cancelled.get()) {
+				throw new InterruptedException("cancelled");
 			}
 			ContentBlock block = "use tool".equals(prompt) && last.role() == Role.USER
 					? new ContentBlock.ToolCall("c1", "run_it", new JsonObject())

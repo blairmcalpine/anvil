@@ -8,9 +8,7 @@ import org.junit.jupiter.api.Test;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
-import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class WorldEditToolsTest {
 
@@ -80,29 +78,8 @@ class WorldEditToolsTest {
 	}
 
 	@Test
-	void validatesTargetSelectorsAndRejectsInjection() {
-		assertTrue(WorldEditTools.isValidTarget("@s"));
-		assertTrue(WorldEditTools.isValidTarget("@n"));
-		assertTrue(WorldEditTools.isValidTarget("@a[distance=..5]"));
-		assertTrue(WorldEditTools.isValidTarget("Steve_123"));
-
-		assertFalse(WorldEditTools.isValidTarget("@a[tag=foo] diamond 64 [x=1]"));
-		assertFalse(WorldEditTools.isValidTarget("@s\ngive @a diamond"));
-	}
-
-	@Test
-	void validatesIdentifiersAndFormatsPlainCoordinates() {
-		assertEquals("minecraft:cow", WorldEditTools.validateResourceLocation("minecraft:cow", "entityType"));
-		assertThrows(
-				IllegalArgumentException.class,
-				() -> WorldEditTools.validateResourceLocation("cow[facing=north]", "entityType")
-		);
+	void validatesBlockSpecsAndRejectsNewlines() {
 		assertEquals("oak_stairs[facing=north]", WorldEditTools.validateBlockSpec("oak_stairs[facing=north]", "block"));
-
-		assertEquals("10000000", WorldEditTools.formatPlainDouble(1.0E7));
-		assertEquals("0.00001", WorldEditTools.formatPlainDouble(1.0E-5));
-		assertEquals("64.5", WorldEditTools.formatPlainDouble(64.5));
-
 		assertThrows(IllegalArgumentException.class, () -> ToolSupport.rejectNewlines("say hi\ngive @s tnt", "command"));
 	}
 
