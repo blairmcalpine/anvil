@@ -80,7 +80,7 @@ public final class OpenAiResponsesProvider implements LlmProvider {
 		try {
 			return stream(body, cancelled, listener);
 		} catch (ProviderException e) {
-			if (!ProviderHttpHelper.isThinkingRejected(e)) {
+			if (!ProviderHttpHelper.isThinkingRejected(e) && !ProviderHttpHelper.isEffortRejected(e)) {
 				throw e;
 			}
 			if (e.redactedBody().toLowerCase(Locale.ROOT).contains("summar")) {
@@ -113,19 +113,24 @@ public final class OpenAiResponsesProvider implements LlmProvider {
 	}
 
 	/**
-	 * Turns on reasoning summaries for models that reason; the rest reject the setting. GPT-5 models get
-	 * medium effort like in opencode, because several of them do not reason at all by default.
+	 * Turns on reasoning summaries for models that reason; the rest reject the setting. With the default
+	 * effort, GPT-5 models get medium like in opencode, because several of them do not reason at all
+	 * otherwise.
 	 */
 	private void addReasoning(JsonObject body, boolean summaries) {
 		String model = config.model().toLowerCase(Locale.ROOT);
-		if (!supportsReasoning(model)) {
+		Effort effort = config.effort();
+		if (effort == Effort.DEFAULT && !supportsReasoning(model)) {
 			return;
 		}
 		JsonObject reasoning = new JsonObject();
-		if (model.contains("gpt-5") && !model.contains("gpt-5-pro")) {
+		if (effort != Effort.DEFAULT) {
+			reasoning.addProperty("effort", effort.id());
+		} else if (model.contains("gpt-5") && !model.contains("gpt-5-pro")) {
 			reasoning.addProperty("effort", "medium");
 		}
-		if (summaries) {
+		// With no reasoning there is nothing to summarize.
+		if (summaries && effort != Effort.NONE) {
 			reasoning.addProperty("summary", "auto");
 		}
 		if (!reasoning.isEmpty()) {

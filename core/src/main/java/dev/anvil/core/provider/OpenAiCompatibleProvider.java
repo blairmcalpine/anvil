@@ -77,23 +77,44 @@ public final class OpenAiCompatibleProvider implements LlmProvider {
 		Objects.requireNonNull(request, "request must not be null");
 		JsonObject body = buildRequestBody(request);
 		body.addProperty("stream", true);
-		if (usageRefused) {
-			return stream(body, cancelled, listener);
+		addEffort(body);
+		if (!usageRefused) {
+			JsonObject streamOptions = new JsonObject();
+			streamOptions.addProperty("include_usage", true);
+			body.add("stream_options", streamOptions);
 		}
-		JsonObject streamOptions = new JsonObject();
-		streamOptions.addProperty("include_usage", true);
-		body.add("stream_options", streamOptions);
-		try {
-			return stream(body, cancelled, listener);
-		} catch (ProviderException e) {
-			String error = e.redactedBody().toLowerCase(Locale.ROOT);
-			if (e.kind() != ProviderException.ErrorKind.BAD_REQUEST
-					|| !(error.contains("stream_options") || error.contains("include_usage"))) {
-				throw e;
+		while (true) {
+			try {
+				return stream(body, cancelled, listener);
+			} catch (ProviderException e) {
+				String error = e.redactedBody().toLowerCase(Locale.ROOT);
+				if (e.kind() == ProviderException.ErrorKind.BAD_REQUEST && body.has("stream_options")
+						&& (error.contains("stream_options") || error.contains("include_usage"))) {
+					usageRefused = true;
+					body.remove("stream_options");
+				} else if ((body.has("reasoning") || body.has("reasoning_effort"))
+						&& (ProviderHttpHelper.isThinkingRejected(e) || ProviderHttpHelper.isEffortRejected(e))) {
+					body.remove("reasoning");
+					body.remove("reasoning_effort");
+				} else {
+					throw e;
+				}
 			}
-			usageRefused = true;
-			body.remove("stream_options");
-			return stream(body, cancelled, listener);
+		}
+	}
+
+	/** OpenRouter nests the level; OpenAI, Groq, Ollama, and compatible servers take a flat field. */
+	private void addEffort(JsonObject body) {
+		Effort effort = config.effort();
+		if (effort == Effort.DEFAULT) {
+			return;
+		}
+		if ("openrouter".equals(config.type())) {
+			JsonObject reasoning = new JsonObject();
+			reasoning.addProperty("effort", effort.id());
+			body.add("reasoning", reasoning);
+		} else {
+			body.addProperty("reasoning_effort", effort.id());
 		}
 	}
 

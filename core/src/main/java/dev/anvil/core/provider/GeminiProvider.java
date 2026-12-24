@@ -80,17 +80,44 @@ public final class GeminiProvider implements LlmProvider {
 			return stream(body, cancelled, listener);
 		}
 		JsonObject thinkingConfig = new JsonObject();
-		thinkingConfig.addProperty("includeThoughts", true);
+		thinkingConfig.addProperty("includeThoughts", config.effort() != Effort.NONE);
+		addEffort(thinkingConfig);
 		body.getAsJsonObject("generationConfig").add("thinkingConfig", thinkingConfig);
 		try {
 			return stream(body, cancelled, listener);
 		} catch (ProviderException e) {
-			if (!ProviderHttpHelper.isThinkingRejected(e)) {
+			boolean effortRejected = config.effort() != Effort.DEFAULT && ProviderHttpHelper.isEffortRejected(e);
+			if (!ProviderHttpHelper.isThinkingRejected(e) && !effortRejected) {
 				throw e;
 			}
 			body.getAsJsonObject("generationConfig").remove("thinkingConfig");
 			return stream(body, cancelled, listener);
 		}
+	}
+
+	/** Gemini 2.5 takes a token budget; 3 and later take a level. */
+	private void addEffort(JsonObject thinkingConfig) {
+		Effort effort = config.effort();
+		if (effort == Effort.DEFAULT) {
+			return;
+		}
+		if (majorVersion(config.model()) == 2) {
+			// The budgets Google uses for these levels in its OpenAI-compatible API.
+			thinkingConfig.addProperty("thinkingBudget", switch (effort) {
+				case NONE -> 0;
+				case MINIMAL, LOW -> 1_024;
+				case MEDIUM -> 8_192;
+				default -> 24_576;
+			});
+		} else if (effort != Effort.NONE) {
+			thinkingConfig.addProperty("thinkingLevel", effort.id());
+		}
+	}
+
+	/** The number after {@code gemini-}, or 0 for names without one. */
+	private static int majorVersion(String model) {
+		Matcher version = VERSION.matcher(model);
+		return version.find() ? Integer.parseInt(version.group(1)) : 0;
 	}
 
 	/** Gemini reasons from 2.5 on, and rejects the thinking settings on models that do not. */
@@ -124,7 +151,7 @@ public final class GeminiProvider implements LlmProvider {
 			reqBuilder.header("x-goog-api-key", config.apiKey());
 		}
 
-		GeminiStreamAccumulator acc = new GeminiStreamAccumulator(listener);
+		GeminiStreamAccumulator acc = new GeminiStreamAccumulator(listener, config.model());
 		ProviderHttpHelper.streamSse(http, reqBuilder.build(), cancelled, "Gemini", config.apiKey(), acc::accept);
 		return acc.build();
 	}
@@ -142,8 +169,16 @@ public final class GeminiProvider implements LlmProvider {
 		private int thoughtTokens;
 		private int thoughtChars;
 
+		/** The model being read, stored with its thought signatures. */
+		private final String model;
+
 		GeminiStreamAccumulator(StreamListener listener) {
+			this(listener, "");
+		}
+
+		GeminiStreamAccumulator(StreamListener listener, String model) {
 			this.listener = listener != null ? listener : StreamListener.NONE;
+			this.model = model;
 		}
 
 		int thoughtChars() {
@@ -215,7 +250,7 @@ public final class GeminiProvider implements LlmProvider {
 						continue;
 					}
 					listener.onToolCall();
-					toolCalls.add(toolCall(name, fc, part));
+					toolCalls.add(toolCall(name, fc, part, model));
 				}
 			}
 		}
@@ -242,13 +277,28 @@ public final class GeminiProvider implements LlmProvider {
 		}
 	}
 
-	private static ContentBlock.ToolCall toolCall(String name, JsonObject functionCall, JsonObject part) {
+	/**
+	 * A thought signature is the model's reasoning, so it is stored as {@code model|signature} and only
+	 * goes back to that model. {@code |} is not a base64 character.
+	 */
+	private static ContentBlock.ToolCall toolCall(
+			String name, JsonObject functionCall, JsonObject part, String model) {
 		JsonElement args = functionCall.get("args");
+		String signature = ProviderHttpHelper.optionalString(part, "thoughtSignature", "");
 		return ProviderHttpHelper.toolCall(
 				UUID.randomUUID().toString(),
 				name,
 				args == null || args.isJsonNull() ? "" : args.toString(),
-				ProviderHttpHelper.optionalString(part, "thoughtSignature", ""));
+				signature.isEmpty() || model.isEmpty() ? signature : model + "|" + signature);
+	}
+
+	/** The signature to send, or empty if another model wrote it. Ones saved without a model are kept. */
+	private String ownSignature(String stored) {
+		int split = stored.indexOf('|');
+		if (split < 0) {
+			return stored;
+		}
+		return stored.substring(0, split).equals(config.model()) ? stored.substring(split + 1) : "";
 	}
 
 	URI buildEndpointUri() {
@@ -322,8 +372,14 @@ public final class GeminiProvider implements LlmProvider {
 						fc.add("args", c.arguments());
 						JsonObject p = new JsonObject();
 						p.add("functionCall", fc);
-						if (!c.thoughtSignature().isEmpty()) {
-							p.addProperty("thoughtSignature", c.thoughtSignature());
+						String signature = ownSignature(c.thoughtSignature());
+						if (signature.isEmpty() && majorVersion(config.model()) >= 3 && !hasFunctionCall(pendingPrimary)) {
+							// Gemini 3 rejects a step whose first call has no signature; this is Google's
+							// documented stand-in for calls another model made.
+							signature = "skip_thought_signature_validator";
+						}
+						if (!signature.isEmpty()) {
+							p.addProperty("thoughtSignature", signature);
 						}
 						pendingPrimary.add(p);
 					}
@@ -366,6 +422,10 @@ public final class GeminiProvider implements LlmProvider {
 		}
 
 		return root;
+	}
+
+	private static boolean hasFunctionCall(JsonArray parts) {
+		return parts.asList().stream().anyMatch(part -> part.getAsJsonObject().has("functionCall"));
 	}
 
 	private static void flushGeminiTurn(
@@ -443,7 +503,8 @@ public final class GeminiProvider implements LlmProvider {
 					if (name.isBlank()) {
 						throw new IllegalStateException("Gemini functionCall missing name");
 					}
-					blocks.add(toolCall(name, fc, part));
+					// Only compaction comes this way, and it offers no tools.
+					blocks.add(toolCall(name, fc, part, ""));
 				}
 			}
 		}
