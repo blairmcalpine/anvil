@@ -21,9 +21,13 @@ Anvil is intentionally small and explicit. It borrows core harness patterns from
 3. **Bounded, schema-driven tools (`pi` style)**
    - Every tool declares a JSON Schema and returns a `ToolResult` that is deterministically truncated (`ToolResult.truncateTo`) so giant world scans cannot overflow the context window.
    - `MinecraftTools` validates arguments with clear error messages instead of throwing raw NPEs, letting the model self-correct.
-4. **Tiered permission policy (`opencode` style)**
-   - Every tool belongs to a `PermissionKind` (`READ`, `WORLD_ACTION`, `CHAT`, `COMMAND`).
-   - `PermissionPolicy` maps each tier to `ALLOW`, `ASK`, or `DENY`.
+4. **Tiered permission policy with rules (`opencode` style)**
+   - Every tool belongs to a `PermissionKind` (`READ`, `WORLD_ACTION`, `CHAT`, `COMMAND`). Structured block edits are `WORLD_ACTION`; only `run_commands` is `COMMAND`.
+   - `PermissionPolicy` maps each tier to `ALLOW`, `ASK`, or `DENY`, then applies `PermissionRule`s (tool and pattern wildcards). The last match wins, except that a `DENY` always wins.
+   - For `run_commands` the pattern is the command type, and every command in a batch must be allowed. `CommandScanner` strips the slash and `minecraft:` namespace, resolves vanilla aliases, and reports every command after a `run` in `execute` or `return`. What it cannot read (command blocks, click commands) asks.
+   - "Always" saves rules for exactly what the prompt listed. Rules are global, not per world.
+   - Skipping a prompt sends whatever the player typed to the model as the tool result.
+   - Configs without a `rules` key predate this: their `WORLD_ACTION` becomes the stricter of the old `WORLD_ACTION` and `COMMAND`, so no prompt or `DENY` is lost.
 5. **Context compaction + append-only JSONL logs (`pi` / `opencode` style)**
    - `ContextManager` estimates tokens (`~4 chars/token`) and summarizes older turns when exceeding the token budget, keeping recent messages verbatim without orphaning trailing `TOOL` result messages.
    - With `llmCompaction` on (off by default), `LlmCompactor` first asks the configured provider for a tool-free summary, aiming for 70% of the budget so it is not called again right away. Errors, timeouts, blank replies, or an oversized last exchange fall back to the heuristic; after a failed call, the rest of the run uses the heuristic only.
@@ -35,7 +39,18 @@ Anvil collaborates alongside the player rather than hijacking the player's camer
 
 - **Direct perception:** `render_region` / `render_camera` (off-screen renders of loaded regions via multimodal `ContentBlock.Image`, independent of the player's view), `read_region` (lossless palette-encoded 3D volume read), and structured state tools (`get_player_state`, `get_target_info`, `get_block_at`, `scan_nearby_blocks`, `scan_nearby_entities`, `get_inventory`).
 - **Feedback loop:** `get_recent_chat` captures incoming chat and server command results so the agent can verify outcomes and self-correct.
-- **Bulk world editing & commands:** `write_region` (run-length encoded to `/fill` and `/setblock`), `fill_box`, `clone_region`, and `run_commands`—all gated by `PermissionKind.COMMAND`.
+- **Bulk world editing & commands:** `write_region` (run-length encoded to `/fill` and `/setblock`), `fill_box`, `clone_region`, and `run_commands`—gated by `PermissionKind.WORLD_ACTION`, except `run_commands`, which is `COMMAND`.
+
+## Undo and redo
+
+`UndoHistory` is shared by all tabs, because they share one world. It reaches the game through a small `World` interface, so its rules are tested without Minecraft.
+
+- Each edit snapshots its blocks before sending, in slices of 32,768 so a frame is not stalled, up to 500,000 blocks. `run_commands` is covered for `fill`, `setblock`, and `clone` with absolute coordinates.
+- An edit that cannot be captured (too large, unloaded chunk, any other command that may change the world) ends the history there. Restoring something older could overwrite it.
+- One Undo reverts one player request, newest edit first. It stops before an edit that a newer request from another tab overlaps; undoing again reverts that newer one first.
+- Undo and Redo are refused while any tab is running. The next message to each model says what was reverted; earlier history is never rewritten, since providers reject replayed reasoning after that.
+- An interrupted restore keeps its place in history, so it can be finished or put back.
+- Only block states are restored: not container or sign contents, entities, dropped items, or knock-on changes outside the edited box such as flowing water.
 
 ## Thread safety & lifecycle
 

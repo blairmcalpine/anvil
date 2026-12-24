@@ -5,7 +5,7 @@ Plug in an API key from **Google Gemini**, **OpenAI**, **Anthropic**, or any **O
 
 ## Key features
 
-- **Dedicated in-game UI (`G` or `/anvil`)**: live non-pausing overlay with streaming responses, tool status/duration badges, **Stop / Resume / Steer / Undo / Clear**, inline **Allow / Always / Deny** permission prompts, and an in-game **Settings** screen (zero vanilla chat spam).
+- **Dedicated in-game UI (`G` or `/anvil`)**: live non-pausing overlay with streaming responses, tool status/duration badges, **Stop / Resume / Steer / Undo / Redo / Clear**, inline **Allow / Always / Deny** permission prompts, and an in-game **Settings** screen (zero vanilla chat spam).
 - **Multi-angle visualization (`render_region`, `render_camera`, `find_ground`)**: pure-Java2D software isometric renderer producing a labeled **2×2 contact sheet** (`NW`, `NE`, `SE`, `SW` views, optional `cutY` cutaway) with L-shaped stair, slab, door, and fence silhouettes, camera-independent `render_camera` views, and grounding checks (`find_ground`).
 - **SSRF-safe web fetching (`web_fetch`)**: read-only HTTP/HTTPS GET tool with DNS/IP validation (blocking localhost, loopback, link-local, and private ranges), bounded body reads, and HTML-to-text extraction for looking up references and recipes.
 - **Multi-session tabs**: independent conversations side by side in `AnvilScreen`; `+` opens one, `×` discards it. Only the active tab's conversation is restored after a restart.
