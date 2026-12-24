@@ -361,6 +361,30 @@ class ResilientSessionTest {
 	}
 
 	@Test
+	void contextSizeIsKnownWhileTheRunIsStillGoing() {
+		AgentSession[] session = new AgentSession[1];
+		int[] seen = {0};
+		LlmProvider provider = new LlmProvider() {
+			@Override
+			public String name() {
+				return "sized";
+			}
+
+			@Override
+			public LlmResponse complete(LlmRequest request, AtomicBoolean cancelled) {
+				seen[0] = session[0].snapshot().estimatedTokens();
+				return new LlmResponse(List.of(new ContentBlock.Text("Hi")), "stop", LlmResponse.Usage.EMPTY);
+			}
+		};
+		AgentConfig cfg = new AgentConfig("sys", 5, 8_000, 32_000, 12, 1024, RetryPolicy.none(), 2, 3);
+		session[0] = new AgentSession(provider, new ToolRegistry(), PermissionPolicy.allowAll(), cfg, null);
+
+		session[0].send("Build a cabin");
+
+		assertTrue(seen[0] > 0);
+	}
+
+	@Test
 	void reasoningIsTimedUntilTheReplyStarts() {
 		LlmProvider thinker = new LlmProvider() {
 			@Override

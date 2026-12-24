@@ -104,7 +104,8 @@ public final class AnvilRuntime implements AutoCloseable {
 
 	/** The estimated context size at which older turns are compacted. */
 	public int contextTokenBudget() {
-		return currentConfig().contextTokenBudget();
+		AnvilConfig current = currentConfig();
+		return ModelLimits.of(current.provider(), current.model()).contextBudget(current.contextTokenBudget());
 	}
 
 	/** Whether sending would fail for lack of a key, so the screen can ask for one up front. */
