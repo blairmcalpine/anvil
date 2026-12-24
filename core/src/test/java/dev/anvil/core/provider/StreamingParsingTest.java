@@ -45,6 +45,7 @@ class StreamingParsingTest {
 		acc.accept("{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_1\",\"name\":\"get_player_state\"}}");
 		acc.accept("{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{}\"}}");
 		acc.accept("{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"}}");
+		acc.accept("{\"type\":\"message_stop\"}");
 
 		LlmResponse res = acc.build();
 		assertEquals(List.of("Hi ", "there"), deltas);
@@ -61,7 +62,7 @@ class StreamingParsingTest {
 
 		acc.accept("{\"candidates\":[{\"content\":{\"parts\":[{\"thought\":true,\"text\":\"hmm\"}]}}]}");
 		acc.accept("{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Building \"}]}}]}");
-		acc.accept("{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"now.\"},{\"functionCall\":{\"name\":\"build_box_room\",\"args\":{\"widthX\":5}},\"thoughtSignature\":\"sig_stream\"}]}}]}");
+		acc.accept("{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"now.\"},{\"functionCall\":{\"name\":\"build_box_room\",\"args\":{\"widthX\":5}},\"thoughtSignature\":\"sig_stream\"}]},\"finishReason\":\"STOP\"}]}");
 
 		LlmResponse res = acc.build();
 		assertEquals(List.of("Building ", "now."), deltas);
@@ -78,7 +79,7 @@ class StreamingParsingTest {
 		openAiAcc.accept("{\"choices\":[{\"delta\":{\"reasoning\":\"a\",\"reasoning_details\":[{\"text\":\"a\"}]}}]}");
 		openAiAcc.accept("{\"choices\":[{\"delta\":{\"reasoning_content\":\"b\"}}]}");
 		openAiAcc.accept("{\"choices\":[{\"delta\":{\"reasoning_details\":[{\"summary\":\"c\"}]}}]}");
-		openAiAcc.accept("{\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}");
+		openAiAcc.accept("{\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}");
 		assertEquals(List.of("think:a", "think:b", "think:c", "text:hi"), openAi.seen);
 		assertEquals(List.of(new ContentBlock.Text("hi")), openAiAcc.build().blocks());
 
@@ -86,6 +87,7 @@ class StreamingParsingTest {
 		var geminiAcc = new GeminiProvider.GeminiStreamAccumulator(gemini);
 		geminiAcc.accept("{\"candidates\":[{\"content\":{\"parts\":[{\"thought\":true,\"text\":\"hmm\"},{\"text\":\"ok\"},"
 				+ "{\"functionCall\":{\"name\":\"fill_box\"}}]}}]}");
+		geminiAcc.accept("{\"candidates\":[{\"finishReason\":\"STOP\"}]}");
 		assertEquals(List.of("think:hmm", "text:ok", "tool"), gemini.seen);
 	}
 
@@ -100,6 +102,8 @@ class StreamingParsingTest {
 		acc.accept("{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"redacted_thinking\",\"data\":\"enc\"}}");
 		acc.accept("{\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t\",\"name\":\"look\"}}");
 		acc.accept("{\"type\":\"content_block_start\",\"index\":3,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"cut off\"}}");
+
+		acc.accept("{\"type\":\"message_stop\"}");
 
 		List<ContentBlock> blocks = acc.build().blocks();
 		assertEquals(3, blocks.size(), "a block without a signature cannot be sent back");

@@ -33,6 +33,8 @@ public final class OpenAiCompatibleProvider implements LlmProvider {
 	private static final Gson GSON = new Gson();
 	private final ProviderConfig config;
 	private final HttpClient http;
+	/** Set once a server refuses {@code stream_options}; context size is then estimated. */
+	private volatile boolean usageRefused;
 
 	public OpenAiCompatibleProvider(ProviderConfig config) {
 		this(config, ProviderHttpHelper.defaultClient());
@@ -75,6 +77,27 @@ public final class OpenAiCompatibleProvider implements LlmProvider {
 		Objects.requireNonNull(request, "request must not be null");
 		JsonObject body = buildRequestBody(request);
 		body.addProperty("stream", true);
+		if (usageRefused) {
+			return stream(body, cancelled, listener);
+		}
+		JsonObject streamOptions = new JsonObject();
+		streamOptions.addProperty("include_usage", true);
+		body.add("stream_options", streamOptions);
+		try {
+			return stream(body, cancelled, listener);
+		} catch (ProviderException e) {
+			String error = e.redactedBody().toLowerCase(Locale.ROOT);
+			if (e.kind() != ProviderException.ErrorKind.BAD_REQUEST
+					|| !(error.contains("stream_options") || error.contains("include_usage"))) {
+				throw e;
+			}
+			usageRefused = true;
+			body.remove("stream_options");
+			return stream(body, cancelled, listener);
+		}
+	}
+
+	private LlmResponse stream(JsonObject body, AtomicBoolean cancelled, StreamListener listener) throws Exception {
 		String endpoint = config.resolvedBaseUrl() + "/chat/completions";
 
 		HttpRequest.Builder reqBuilder = HttpRequest.newBuilder()
@@ -88,7 +111,10 @@ public final class OpenAiCompatibleProvider implements LlmProvider {
 		}
 
 		OpenAiStreamAccumulator acc = new OpenAiStreamAccumulator(listener);
-		ProviderHttpHelper.streamSse(http, reqBuilder.build(), cancelled, "OpenAI-compatible", config.apiKey(), acc::accept);
+		if (ProviderHttpHelper.streamSse(
+				http, reqBuilder.build(), cancelled, "OpenAI-compatible", config.apiKey(), acc::accept)) {
+			acc.done();
+		}
 		return acc.build();
 	}
 
@@ -97,15 +123,26 @@ public final class OpenAiCompatibleProvider implements LlmProvider {
 		private final StringBuilder text = new StringBuilder();
 		private final Map<Integer, ToolFragment> toolFragments = new TreeMap<>();
 		private String stopReason = "stop";
+		/** Servers differ: some send a finish_reason, some only [DONE], most both. */
+		private boolean finished;
+		private LlmResponse.Usage usage = LlmResponse.Usage.EMPTY;
 
 		OpenAiStreamAccumulator(StreamListener listener) {
 			this.listener = listener != null ? listener : StreamListener.NONE;
+		}
+
+		void done() {
+			finished = true;
 		}
 
 		void accept(String jsonLine) {
 			JsonObject chunk = ProviderHttpHelper.parseJsonObject(jsonLine, "OpenAI-compatible stream");
 			if (chunk.has("error") && chunk.get("error").isJsonObject()) {
 				throw ErrorClassifier.fromStreamError(chunk.getAsJsonObject("error"), "OpenAI-compatible", "");
+			}
+			// With include_usage the totals arrive in a last chunk that has no choices.
+			if (chunk.has("usage") && chunk.get("usage").isJsonObject()) {
+				usage = readUsage(chunk.getAsJsonObject("usage"));
 			}
 			if (!chunk.has("choices") || !chunk.get("choices").isJsonArray()) {
 				return;
@@ -118,6 +155,7 @@ public final class OpenAiCompatibleProvider implements LlmProvider {
 			String finish = ProviderHttpHelper.optionalString(choice, "finish_reason", "");
 			if (!finish.isEmpty()) {
 				stopReason = finish;
+				finished = true;
 			}
 			if (!choice.has("delta") || !choice.get("delta").isJsonObject()) {
 				return;
@@ -184,6 +222,9 @@ public final class OpenAiCompatibleProvider implements LlmProvider {
 		}
 
 		LlmResponse build() {
+			if (!finished) {
+				throw ErrorClassifier.truncatedStream("OpenAI-compatible");
+			}
 			List<ContentBlock> blocks = new ArrayList<>();
 			if (!text.isEmpty()) {
 				blocks.add(new ContentBlock.Text(text.toString()));
@@ -192,17 +233,10 @@ public final class OpenAiCompatibleProvider implements LlmProvider {
 				if (frag.name.isBlank()) {
 					continue;
 				}
-				String rawArgs = frag.arguments.toString();
-				JsonObject parsedArgs = rawArgs.isBlank()
-						? new JsonObject()
-						: ProviderHttpHelper.parseJsonObject(
-								rawArgs,
-								"OpenAI-compatible streamed tool arguments (finish_reason=" + stopReason + ")"
-						);
 				String id = frag.id.isBlank() ? UUID.randomUUID().toString() : frag.id;
-				blocks.add(new ContentBlock.ToolCall(id, frag.name, parsedArgs));
+				blocks.add(ProviderHttpHelper.toolCall(id, frag.name, frag.arguments.toString(), ""));
 			}
-			return new LlmResponse(blocks, stopReason, LlmResponse.Usage.EMPTY);
+			return new LlmResponse(blocks, stopReason, usage);
 		}
 
 		private static final class ToolFragment {
@@ -381,31 +415,32 @@ public final class OpenAiCompatibleProvider implements LlmProvider {
 						? callObj.getAsJsonObject("function")
 						: null;
 				if (fn == null) {
-					throw new IllegalStateException("Tool call missing 'function' object: " + callObj);
+					throw new IllegalStateException("Tool call missing 'function' object");
 				}
 				String name = ProviderHttpHelper.optionalString(fn, "name", "");
 				if (name.isBlank()) {
-					throw new IllegalStateException("Tool call missing function name: " + callObj);
+					throw new IllegalStateException("Tool call missing function name");
 				}
-				String argsStr = ProviderHttpHelper.optionalString(fn, "arguments", "{}");
-				JsonObject args = argsStr.isBlank()
-						? new JsonObject()
-						: ProviderHttpHelper.parseJsonObject(
-								argsStr,
-								"OpenAI-compatible tool arguments (finish_reason=" + stopReason + ")"
-						);
-				blocks.add(new ContentBlock.ToolCall(id, name, args));
+				blocks.add(ProviderHttpHelper.toolCall(
+						id, name, ProviderHttpHelper.optionalString(fn, "arguments", ""), ""));
 			}
 		}
 
 		LlmResponse.Usage usage = LlmResponse.Usage.EMPTY;
 		if (root.has("usage") && root.get("usage").isJsonObject()) {
 			JsonObject u = root.getAsJsonObject("usage");
-			int in = ProviderHttpHelper.optionalInt(u, "prompt_tokens", 0);
-			int out = ProviderHttpHelper.optionalInt(u, "completion_tokens", 0);
-			usage = new LlmResponse.Usage(in, out);
+			usage = readUsage(u);
 		}
 
 		return new LlmResponse(blocks, stopReason, usage);
+	}
+
+	/** {@code prompt_tokens} includes the cached ones. */
+	private static LlmResponse.Usage readUsage(JsonObject u) {
+		int prompt = ProviderHttpHelper.optionalInt(u, "prompt_tokens", 0);
+		int cached = ProviderHttpHelper.optionalInt(
+				ProviderHttpHelper.optionalObject(u, "prompt_tokens_details"), "cached_tokens", 0);
+		return new LlmResponse.Usage(
+				Math.max(0, prompt - cached), ProviderHttpHelper.optionalInt(u, "completion_tokens", 0), cached, 0);
 	}
 }

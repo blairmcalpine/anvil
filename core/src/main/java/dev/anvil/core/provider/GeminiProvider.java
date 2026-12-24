@@ -135,6 +135,8 @@ public final class GeminiProvider implements LlmProvider {
 		private final List<ContentBlock.ToolCall> toolCalls = new ArrayList<>();
 		private String stopReason = "STOP";
 		private boolean sawCandidate;
+		private boolean finished;
+		private int cachedTokens;
 		private int inputTokens;
 		private int outputTokens;
 		private int thoughtTokens;
@@ -157,6 +159,7 @@ public final class GeminiProvider implements LlmProvider {
 			if (chunk.has("usageMetadata") && chunk.get("usageMetadata").isJsonObject()) {
 				JsonObject u = chunk.getAsJsonObject("usageMetadata");
 				inputTokens = ProviderHttpHelper.optionalInt(u, "promptTokenCount", inputTokens);
+				cachedTokens = ProviderHttpHelper.optionalInt(u, "cachedContentTokenCount", cachedTokens);
 				outputTokens = ProviderHttpHelper.optionalInt(u, "candidatesTokenCount", outputTokens);
 				thoughtTokens = ProviderHttpHelper.optionalInt(u, "thoughtsTokenCount", thoughtTokens);
 			}
@@ -165,6 +168,7 @@ public final class GeminiProvider implements LlmProvider {
 						chunk.getAsJsonObject("promptFeedback"), "blockReason", "");
 				if (!blockReason.isEmpty()) {
 					stopReason = "BLOCKED:" + blockReason;
+					finished = true;
 				}
 			}
 			if (!chunk.has("candidates") || !chunk.get("candidates").isJsonArray()) {
@@ -179,6 +183,7 @@ public final class GeminiProvider implements LlmProvider {
 			String finish = ProviderHttpHelper.optionalString(candidate, "finishReason", "");
 			if (!finish.isEmpty()) {
 				stopReason = finish;
+				finished = true;
 			}
 			JsonObject content = candidate.has("content") && candidate.get("content").isJsonObject()
 					? candidate.getAsJsonObject("content")
@@ -210,16 +215,15 @@ public final class GeminiProvider implements LlmProvider {
 						continue;
 					}
 					listener.onToolCall();
-					JsonObject args = fc.has("args") && fc.get("args").isJsonObject()
-							? fc.getAsJsonObject("args")
-							: new JsonObject();
-					String thoughtSignature = ProviderHttpHelper.optionalString(part, "thoughtSignature", "");
-					toolCalls.add(new ContentBlock.ToolCall(UUID.randomUUID().toString(), name, args, thoughtSignature));
+					toolCalls.add(toolCall(name, fc, part));
 				}
 			}
 		}
 
 		LlmResponse build() {
+			if (!finished) {
+				throw ErrorClassifier.truncatedStream("Gemini");
+			}
 			List<ContentBlock> blocks = new ArrayList<>();
 			if (!text.isEmpty()) {
 				blocks.add(new ContentBlock.Text(text.toString()));
@@ -232,8 +236,19 @@ public final class GeminiProvider implements LlmProvider {
 			if (blocks.isEmpty() && (thoughtChars > 0 || thoughtTokens > 0)) {
 				finalStopReason += " (thoughtChars=" + thoughtChars + ", thoughtTokens=" + thoughtTokens + ")";
 			}
-			return new LlmResponse(blocks, finalStopReason, new LlmResponse.Usage(inputTokens, outputTokens));
+			// promptTokenCount includes the cached ones.
+			return new LlmResponse(blocks, finalStopReason, new LlmResponse.Usage(
+					Math.max(0, inputTokens - cachedTokens), outputTokens, cachedTokens, 0));
 		}
+	}
+
+	private static ContentBlock.ToolCall toolCall(String name, JsonObject functionCall, JsonObject part) {
+		JsonElement args = functionCall.get("args");
+		return ProviderHttpHelper.toolCall(
+				UUID.randomUUID().toString(),
+				name,
+				args == null || args.isJsonNull() ? "" : args.toString(),
+				ProviderHttpHelper.optionalString(part, "thoughtSignature", ""));
 	}
 
 	URI buildEndpointUri() {
@@ -426,13 +441,9 @@ public final class GeminiProvider implements LlmProvider {
 					JsonObject fc = part.getAsJsonObject("functionCall");
 					String name = ProviderHttpHelper.optionalString(fc, "name", "");
 					if (name.isBlank()) {
-						throw new IllegalStateException("Gemini functionCall missing name: " + fc);
+						throw new IllegalStateException("Gemini functionCall missing name");
 					}
-					JsonObject args = fc.has("args") && fc.get("args").isJsonObject()
-							? fc.getAsJsonObject("args")
-							: new JsonObject();
-					String thoughtSignature = ProviderHttpHelper.optionalString(part, "thoughtSignature", "");
-					blocks.add(new ContentBlock.ToolCall(UUID.randomUUID().toString(), name, args, thoughtSignature));
+					blocks.add(toolCall(name, fc, part));
 				}
 			}
 		}
@@ -445,8 +456,9 @@ public final class GeminiProvider implements LlmProvider {
 		if (root.has("usageMetadata") && root.get("usageMetadata").isJsonObject()) {
 			JsonObject u = root.getAsJsonObject("usageMetadata");
 			int in = ProviderHttpHelper.optionalInt(u, "promptTokenCount", 0);
+			int cached = ProviderHttpHelper.optionalInt(u, "cachedContentTokenCount", 0);
 			int out = ProviderHttpHelper.optionalInt(u, "candidatesTokenCount", 0);
-			return new LlmResponse.Usage(in, out);
+			return new LlmResponse.Usage(Math.max(0, in - cached), out, cached, 0);
 		}
 		return LlmResponse.Usage.EMPTY;
 	}

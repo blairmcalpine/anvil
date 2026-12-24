@@ -6,6 +6,8 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.google.gson.JsonSyntaxException;
 
+import dev.anvil.core.message.ContentBlock;
+
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStream;
@@ -96,11 +98,39 @@ final class ProviderHttpHelper {
 	}
 
 	/**
+	 * Builds a call from the model's raw argument text. Bad JSON is the model's mistake, so it is kept on
+	 * the call for the loop to report back, rather than thrown: an exception would end the turn, and its
+	 * text could be mistaken for a transient error.
+	 */
+	static ContentBlock.ToolCall toolCall(String id, String name, String rawArgs, String thoughtSignature) {
+		if (rawArgs == null || rawArgs.isBlank()) {
+			return new ContentBlock.ToolCall(id, name, new JsonObject(), thoughtSignature);
+		}
+		try {
+			JsonElement parsed = JsonParser.parseString(rawArgs);
+			if (parsed.isJsonObject()) {
+				return new ContentBlock.ToolCall(id, name, parsed.getAsJsonObject(), thoughtSignature);
+			}
+			// Some models encode the object twice.
+			if (parsed.isJsonPrimitive() && parsed.getAsJsonPrimitive().isString()) {
+				JsonElement inner = JsonParser.parseString(parsed.getAsString());
+				if (inner.isJsonObject()) {
+					return new ContentBlock.ToolCall(id, name, inner.getAsJsonObject(), thoughtSignature);
+				}
+			}
+		} catch (JsonSyntaxException e) {
+			// Reported below.
+		}
+		return new ContentBlock.ToolCall(
+				id, name, new JsonObject(), thoughtSignature, "not a valid JSON object: " + truncateBody(rawArgs));
+	}
+
+	/**
 	 * Executes an HTTP request and invokes {@code onDataLine} for every SSE {@code data: ...} payload.
 	 * Non-2xx responses are buffered and routed through {@link ErrorClassifier#fromHttpResponse} so
 	 * retries, {@code Retry-After}, Gemini {@code RetryInfo}, and secret redaction work identically.
 	 */
-	static void streamSse(
+	static boolean streamSse(
 			HttpClient client,
 			HttpRequest request,
 			AtomicBoolean cancelled,
@@ -109,15 +139,16 @@ final class ProviderHttpHelper {
 			Consumer<String> onDataLine
 	) throws IOException, InterruptedException {
 		Duration idle = request.timeout().orElse(Duration.ofSeconds(ProviderConfig.DEFAULT_TIMEOUT_SECONDS));
-		streamSse(client, request, cancelled, providerLabel, apiKey, onDataLine, idle.toMillis());
+		return streamSse(client, request, cancelled, providerLabel, apiKey, onDataLine, idle.toMillis());
 	}
 
 	/**
 	 * @param idleTimeoutMs how long the body may go without a line before the stream counts as stalled.
 	 *     {@link HttpRequest#timeout} only covers the wait for headers, so without this a provider that
 	 *     stops sending mid-stream would hang the run until the player presses Stop.
+	 * @return whether the stream ended with the {@code [DONE]} marker some providers send
 	 */
-	static void streamSse(
+	static boolean streamSse(
 			HttpClient client,
 			HttpRequest request,
 			AtomicBoolean cancelled,
@@ -199,6 +230,7 @@ final class ProviderHttpHelper {
 			}
 		});
 
+		boolean sawDone = false;
 		try (BufferedReader reader = new BufferedReader(new InputStreamReader(stream, StandardCharsets.UTF_8))) {
 			String line;
 			while ((line = reader.readLine()) != null) {
@@ -208,7 +240,9 @@ final class ProviderHttpHelper {
 				}
 				if (line.startsWith("data:")) {
 					String payload = line.substring(5).trim();
-					if (!payload.isEmpty() && !"[DONE]".equals(payload)) {
+					if ("[DONE]".equals(payload)) {
+						sawDone = true;
+					} else if (!payload.isEmpty()) {
 						onDataLine.accept(payload);
 					}
 				}
@@ -228,6 +262,7 @@ final class ProviderHttpHelper {
 			throw new HttpTimeoutException(
 					providerLabel + " stream stalled: no data for " + Math.max(1, idleTimeoutMs / 1000) + "s");
 		}
+		return sawDone;
 	}
 
 	private record StringBodyResponse(HttpResponse<InputStream> delegate, String body)
