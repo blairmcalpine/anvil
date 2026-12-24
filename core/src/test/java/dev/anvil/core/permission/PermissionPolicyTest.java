@@ -64,6 +64,15 @@ class PermissionPolicyTest {
 	}
 
 	@Test
+	void aDenyCoversPluginNamespacesAndAnAskRuleCoversUnreadableCommands() {
+		policy.setRule(PermissionKind.COMMAND, PermissionDecision.ALLOW);
+		policy.addRules(List.of(deny("ban"), new PermissionRule("run_commands", "op", PermissionDecision.ASK)));
+
+		assertDecision(PermissionDecision.DENY, "essentials:ban Steve");
+		assertDecision(PermissionDecision.ASK, "op Steve {text:\"run_command\"}");
+	}
+
+	@Test
 	void amongOtherRulesTheLastMatchWins() {
 		policy.addRules(List.of(allow("*"), new PermissionRule("run_*", "op", PermissionDecision.ASK)));
 

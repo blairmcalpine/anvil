@@ -59,22 +59,18 @@ public final class CommandScanner {
 	}
 
 	/**
-	 * Every {@code run} counts, because a score holder or objective can also be called "run" and
-	 * only a full command parser could tell which one introduces the real command.
+	 * Every {@code run} counts, even one inside a quoted name. Only a full command parser could tell
+	 * which one introduces the real command, but that one is always a word between spaces.
 	 */
 	private static boolean scanNested(String text, List<String> types) {
-		List<String> words = words(text);
-		if (words == null) {
-			return false;
-		}
+		String[] words = text.split("\\s+");
 		boolean certain = true;
-		for (int i = 1; i < words.size(); i++) {
-			String word = words.get(i);
+		for (int i = 1; i < words.length; i++) {
 			// "execute summon" and "execute if function" act without a "run".
-			if (word.equals("summon") || word.equals("function")) {
-				types.add(word);
-			} else if (word.equals("run")) {
-				String inner = i + 1 < words.size() ? type(words.get(i + 1)) : "";
+			if (words[i].equals("summon") || words[i].equals("function")) {
+				types.add(words[i]);
+			} else if (words[i].equals("run")) {
+				String inner = i + 1 < words.length ? type(words[i + 1]) : "";
 				if (WORD.matcher(inner).matches() && !inner.startsWith("/")) {
 					types.add(inner);
 				} else {
@@ -83,42 +79,5 @@ public final class CommandScanner {
 			}
 		}
 		return certain;
-	}
-
-	/** Splits on spaces outside quotes and brackets, or returns {@code null} if those do not balance. */
-	private static List<String> words(String text) {
-		List<String> words = new ArrayList<>();
-		StringBuilder word = new StringBuilder();
-		int depth = 0;
-		char quote = 0;
-		for (int i = 0; i < text.length(); i++) {
-			char c = text.charAt(i);
-			if (quote != 0) {
-				if (c == '\\' && i + 1 < text.length()) {
-					word.append(c).append(text.charAt(++i));
-					continue;
-				}
-				quote = c == quote ? 0 : quote;
-			} else if ((c == '"' || c == '\'') && (depth > 0 || word.isEmpty())) {
-				quote = c;
-			} else if (c == '[' || c == '{') {
-				depth++;
-			} else if (c == ']' || c == '}') {
-				if (--depth < 0) {
-					return null;
-				}
-			} else if (Character.isWhitespace(c) && depth == 0) {
-				if (!word.isEmpty()) {
-					words.add(word.toString());
-					word.setLength(0);
-				}
-				continue;
-			}
-			word.append(c);
-		}
-		if (!word.isEmpty()) {
-			words.add(word.toString());
-		}
-		return depth == 0 && quote == 0 ? words : null;
 	}
 }

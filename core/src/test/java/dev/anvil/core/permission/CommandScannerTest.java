@@ -30,7 +30,10 @@ class CommandScannerTest {
 		assertTypes("execute if function my:pack run say hi", "execute", "function", "say");
 		assertTypes("execute if entity @a run", "execute", null);
 		// "run" inside a quoted name or as a score holder must not hide the real command.
-		assertTypes("execute as @e[name=\"x run say \"] run ban Steve", "execute", "ban");
+		assertTypes("execute as @e[name=\"x run say \"] run ban Steve", "execute", "say", "ban");
+		// A score holder called "{" or a quote must not open a bracket that swallows the rest.
+		assertTypes("execute if score { obj matches 1 run ban Steve }", "execute", "ban");
+		assertTypes("execute if score \" obj matches 1 run ban Steve \"", "execute", "ban");
 		assertTypes("execute if score run say matches 1 run ban Steve", "execute", "say", "ban");
 		assertTypes("say I will run ban", "say");
 	}
@@ -38,7 +41,6 @@ class CommandScannerTest {
 	@Test
 	void unparseableOrIndirectCommandsAreNotCertain() {
 		for (String command : List.of(
-				"execute as @e[name=\"open run say hi",
 				"execute run",
 				"execute run /ban Steve",
 				"setblock 0 0 0 command_block{Command:\"ban Steve\"}",

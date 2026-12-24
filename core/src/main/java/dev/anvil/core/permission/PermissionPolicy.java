@@ -142,7 +142,7 @@ public final class PermissionPolicy {
 			// No remembered ALLOW can vouch for this, and a DENY rule might be hiding in it.
 			boolean denyConfigured = rules.stream()
 					.anyMatch(r -> r.decision() == PermissionDecision.DENY && r.appliesTo(toolName));
-			boolean mustAsk = base != PermissionDecision.ALLOW || denyConfigured;
+			boolean mustAsk = base != PermissionDecision.ALLOW || ask || denyConfigured;
 			return new Evaluation(mustAsk ? PermissionDecision.ASK : PermissionDecision.ALLOW, List.of());
 		}
 		return ask

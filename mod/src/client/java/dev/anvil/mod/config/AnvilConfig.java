@@ -140,7 +140,11 @@ public record AnvilConfig(
 				if (parsed == null || !parsed.isJsonObject()) {
 					return defaults();
 				}
-				return fromJsonObject(parsed.getAsJsonObject());
+				AnvilConfig loaded = fromJsonObject(parsed.getAsJsonObject());
+				if (!parsed.getAsJsonObject().has("rules")) {
+					saveMigrated(path, loaded);
+				}
+				return loaded;
 			}
 			AnvilConfig fresh = defaults();
 			save(path, fresh);
@@ -148,6 +152,15 @@ public record AnvilConfig(
 		} catch (IOException | JsonParseException e) {
 			LOG.log(Level.WARNING, "Failed to load Anvil config from " + path + "; using defaults", e);
 			return defaults();
+		}
+	}
+
+	/** Written back so a later hand edit is not migrated again. A failure must not discard the settings. */
+	private static void saveMigrated(Path path, AnvilConfig config) {
+		try {
+			save(path, config);
+		} catch (IOException e) {
+			LOG.log(Level.WARNING, "Failed to save migrated Anvil config to " + path, e);
 		}
 	}
 
@@ -230,7 +243,7 @@ public record AnvilConfig(
 				rules.add(new PermissionRule(
 						rule.get("tool").getAsString().trim(),
 						rule.get("pattern").getAsString().trim(),
-						PermissionDecision.valueOf(raw)));
+						decision(raw, PermissionDecision.ASK)));
 			} catch (RuntimeException e) {
 				LOG.log(Level.WARNING, "Ignoring unreadable permission rule: " + element, e);
 			}

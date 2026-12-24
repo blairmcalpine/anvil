@@ -11,6 +11,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
@@ -103,6 +104,17 @@ class AnvilConfigTest {
 					c[0] + "/" + c[1]);
 		}
 		assertEquals("ASK", AnvilConfig.fromJsonObject(new JsonObject()).permissions().get("WORLD_ACTION"));
+	}
+
+	@Test
+	void theMigrationIsWrittenBackSoLaterHandEditsStick() throws IOException {
+		Path path = tempDir.resolve("anvil.json");
+		Files.writeString(path, "{\"permissions\":{\"WORLD_ACTION\":\"ALLOW\",\"COMMAND\":\"ASK\"}}");
+
+		AnvilConfig.loadOrCreate(path);
+
+		assertTrue(Files.readString(path).contains("\"rules\""));
+		assertTrue(Files.readString(path).contains("\"WORLD_ACTION\": \"ASK\""));
 	}
 
 	@Test

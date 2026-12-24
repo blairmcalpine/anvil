@@ -29,7 +29,12 @@ public record PermissionRule(String tool, String pattern, PermissionDecision dec
 			String word = wanted.strip();
 			wanted = CommandScanner.type(word.startsWith("/") ? word.substring(1) : word);
 		}
-		return appliesTo(toolName) && wildcard(resource, wanted);
+		if (!appliesTo(toolName)) {
+			return false;
+		}
+		// A DENY also covers plugin copies of a command, such as essentials:ban.
+		return wildcard(resource, wanted) || decision == PermissionDecision.DENY
+				&& wildcard(resource.substring(resource.lastIndexOf(':') + 1), wanted);
 	}
 
 	private static boolean wildcard(String input, String pattern) {
