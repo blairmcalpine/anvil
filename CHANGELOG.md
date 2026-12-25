@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.7.0](https://github.com/blairmcalpine/anvil/compare/v0.6.0...v0.7.0) (2026-12-24)
+
+
+### Features
+
+* bring agent recovery, undo, sessions, and UI up to par with other harnesses ([#45](https://github.com/blairmcalpine/anvil/issues/45)) ([d4bd63f](https://github.com/blairmcalpine/anvil/commit/d4bd63f2cf44a3a8f70d902fd65a9bc0fdd9560e))
+
+
+### Bug Fixes
+
+* add en_us translation for key.anvil.open_ui keybind ([#43](https://github.com/blairmcalpine/anvil/issues/43)) ([eb2d836](https://github.com/blairmcalpine/anvil/commit/eb2d83636d6ea83dbd4ef12d6f0fb4ed69c00806))
+
 ## [0.6.0](https://github.com/blairmcalpine/anvil/compare/v0.5.2...v0.6.0) (2026-12-23)
 
 
