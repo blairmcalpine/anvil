@@ -68,15 +68,10 @@ class SessionTabsTest {
 	}
 
 	@Test
-	void firstPromptTitlesTheTabUntilItIsReset() {
+	void onlyTheFirstPromptTitlesTheTab() {
 		tabs.titleFromPrompt(1, "  build a\n\thut ");
 		tabs.titleFromPrompt(1, "now add a door");
 		assertEquals(List.of("build a hut"), titles());
-
-		tabs.resetTitle(1);
-		assertEquals(List.of("Session 1"), titles());
-		tabs.titleFromPrompt(1, "now add a door");
-		assertEquals(List.of("now add a door"), titles());
 	}
 
 	@Test

@@ -24,6 +24,33 @@ class UndoHistoryTest {
 	private final UndoHistory.Request second = new UndoHistory.Request(2);
 
 	@Test
+	void availabilityFollowsEditsUndoRedoAndDisconnect() {
+		assertFalse(history.canUndo());
+		assertFalse(history.canRedo());
+
+		fill(first, 0, 0, "dirt");
+		assertTrue(history.canUndo());
+		assertFalse(history.canRedo());
+
+		history.undo(CONTEXT);
+		assertFalse(history.canUndo());
+		assertTrue(history.canRedo());
+
+		history.redo(CONTEXT);
+		history.clear();
+		assertFalse(history.canUndo());
+		assertFalse(history.canRedo());
+	}
+
+	@Test
+	void undoStaysAvailableToExplainWhyItCannotGoBack() {
+		world.unloaded = true;
+		fill(first, 0, 0, "dirt");
+
+		assertTrue(history.canUndo());
+	}
+
+	@Test
 	void anEditWithoutAnUndoPointIsNeverSkippedOver() {
 		fill(first, 0, 3, "stone");
 		world.unloaded = true;

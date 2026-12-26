@@ -45,7 +45,9 @@ final class TranscriptRows {
 			Set<Long> expanded,
 			int contentLeft,
 			int maxWidth,
-			RowAction resumeAction
+			RowAction resumeAction,
+			TranscriptStore.Activity activity,
+			long nowMs
 	) {
 		List<RenderRow> result = new ArrayList<>();
 		int width = Math.max(40, maxWidth);
@@ -62,7 +64,11 @@ final class TranscriptRows {
 			block.entries().forEach(entry -> open.add(expanded.contains(entry.id())));
 			State state = new State(List.copyOf(block.entries()), open, contentLeft, width);
 			for (RenderRow row : cache.get(block.key(), state, () -> wrap(font, block, expanded, contentLeft, width))) {
-				result.add(row instanceof ImageSlot slot ? image(font, slot) : row);
+				result.add(switch (row) {
+					case ImageSlot slot -> image(font, slot);
+					case LiveThoughtSlot slot -> liveThought(slot, activity, nowMs);
+					default -> row;
+				});
 			}
 		}
 		cache.endFrame();
@@ -155,7 +161,7 @@ final class TranscriptRows {
 		}
 	}
 
-	/** The last few lines while the model is reasoning, then a "Thought for Ns" row that expands. */
+	/** A "Thinking" row while the model is reasoning, then "Thought for Ns". Both expand to the text. */
 	private static void appendReasoningRows(
 			List<RenderRow> out,
 			Font font,
@@ -167,16 +173,12 @@ final class TranscriptRows {
 		String text = TranscriptLayout.reasoningText(entry.detail());
 		int textWidth = Math.max(40, detailWidth);
 		if (entry.isStillThinking()) {
-			List<FormattedCharSequence> lines = font.split(Component.literal(text), textWidth);
-			int from = Math.max(0, lines.size() - TranscriptLayout.LIVE_REASONING_LINES);
-			for (FormattedCharSequence line : lines.subList(from, lines.size())) {
-				out.add(new TextRow(entry.id(), RowAction.NONE, line, COLOR_TOOL_ARGS, DETAIL_INDENT));
-			}
-			return;
+			out.add(new LiveThoughtSlot(entry, expanded, indent));
+		} else {
+			String header = TranscriptLayout.thoughtHeader(entry, expanded);
+			RowAction action = text.isEmpty() ? RowAction.NONE : RowAction.TOGGLE;
+			out.add(new TextRow(entry.id(), action, visual(header), COLOR_MUTED, indent));
 		}
-		String header = TranscriptLayout.thoughtHeader(entry, expanded);
-		RowAction action = text.isEmpty() ? RowAction.NONE : RowAction.TOGGLE;
-		out.add(new TextRow(entry.id(), action, visual(header), COLOR_MUTED, indent));
 		if (expanded && !text.isEmpty()) {
 			appendDetailRows(out, font, entry.id(), text, COLOR_TOOL_ARGS, textWidth);
 		}
@@ -284,7 +286,13 @@ final class TranscriptRows {
 		return new ImageRow(slot.entryId(), texture, drawW, drawH);
 	}
 
-	sealed interface RenderRow permits TextRow, BubbleRow, ChipRow, ImageSlot, ImageRow, GapRow {
+	private static RenderRow liveThought(LiveThoughtSlot slot, TranscriptStore.Activity activity, long nowMs) {
+		String header = TranscriptLayout.liveThoughtHeader(slot.entry(), slot.expanded(), activity, nowMs);
+		return new TextRow(slot.entryId(), RowAction.TOGGLE, visual(header), COLOR_MUTED, slot.indent());
+	}
+
+	sealed interface RenderRow
+			permits TextRow, BubbleRow, ChipRow, LiveThoughtSlot, ImageSlot, ImageRow, GapRow {
 		long entryId();
 
 		int height();
@@ -337,6 +345,19 @@ final class TranscriptRows {
 		@Override
 		public long entryId() {
 			return NO_ENTRY;
+		}
+	}
+
+	/** The header of live reasoning, whose spinner and timer move every frame. {@link #build} replaces every one. */
+	record LiveThoughtSlot(TranscriptStore.Entry entry, boolean expanded, int indent) implements RenderRow {
+		@Override
+		public long entryId() {
+			return entry.id();
+		}
+
+		@Override
+		public int height() {
+			return 0;
 		}
 	}
 

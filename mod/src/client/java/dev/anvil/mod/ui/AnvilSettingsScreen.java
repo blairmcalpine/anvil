@@ -98,6 +98,9 @@ public final class AnvilSettingsScreen extends Screen {
 		}
 		y += 52;
 
+		addRenderableWidget(Button.builder(Component.literal("← Back"), b -> closeToParent())
+				.bounds(x, 3, 52, 16).build());
+
 		// Only ALLOW rules are what "Always" adds; hand-written DENY and ASK rules are left alone.
 		long remembered = runtime.currentConfig().rules().stream()
 				.filter(rule -> rule.decision() == PermissionDecision.ALLOW)
@@ -110,14 +113,22 @@ public final class AnvilSettingsScreen extends Screen {
 			}).bounds(x + formW - 100, 3, 100, 16).build());
 		}
 
+		int saveW = Math.min(110, (formW - 8) / 2);
 		addRenderableWidget(Button.builder(Component.literal("Save & Reload"), b -> saveAndClose())
-				.bounds(x, y, 110, 20).build());
-		addRenderableWidget(Button.builder(Component.literal("Back"), b -> closeToParent())
-				.bounds(x + 116, y, 64, 20).build());
+				.bounds(x, y, saveW, 20).build());
 		addRenderableWidget(Button.builder(Component.literal(compactionLabel()), b -> {
 			llmCompaction = !llmCompaction;
 			b.setMessage(Component.literal(compactionLabel()));
-		}).bounds(x + 186, y, formW - 186, 20).build());
+		}).bounds(x + saveW + 8, y, formW - saveW - 8, 20).build());
+		y += 24;
+
+		// Applied on click rather than on Save, so it works during a run and Back keeps it.
+		addRenderableWidget(Button.builder(Component.literal(statusHudLabel()), b -> {
+			String error = runtime.setStatusHud(!runtime.currentConfig().showStatusHud());
+			feedback = error == null ? "" : error;
+			feedbackColor = COLOR_ERROR;
+			b.setMessage(Component.literal(statusHudLabel()));
+		}).bounds(x, y, formW, 20).build());
 	}
 
 	@Override
@@ -131,7 +142,7 @@ public final class AnvilSettingsScreen extends Screen {
 		graphics.text(this.font, "Steps / Retry / Img", x, 55, COLOR_MUTED, false);
 
 		if (!feedback.isEmpty()) {
-			graphics.centeredText(this.font, feedback, this.width / 2, 154, feedbackColor);
+			graphics.centeredText(this.font, feedback, this.width / 2, 178, feedbackColor);
 		}
 		super.extractRenderState(graphics);
 	}
@@ -179,6 +190,11 @@ public final class AnvilSettingsScreen extends Screen {
 		}
 	}
 
+	@Override
+	public void onClose() {
+		closeToParent();
+	}
+
 	private void closeToParent() {
 		Minecraft.getInstance().gui.setScreen(parent);
 	}
@@ -194,6 +210,10 @@ public final class AnvilSettingsScreen extends Screen {
 
 	private String compactionLabel() {
 		return "Summaries: " + (llmCompaction ? "ON" : "OFF");
+	}
+
+	private String statusHudLabel() {
+		return "Status HUD: " + (runtime.currentConfig().showStatusHud() ? "ON" : "OFF");
 	}
 
 	private String permissionLabel(PermissionKind kind) {

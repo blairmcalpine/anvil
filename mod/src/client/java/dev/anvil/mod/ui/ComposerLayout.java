@@ -21,6 +21,8 @@ public final class ComposerLayout {
 	/** Distance from the bottom of the window to the top of the button row. */
 	private static final int BUTTONS_FROM_BOTTOM = 34;
 	private static final int GAP = 6;
+	private static final int ARROW_SIZE = 18;
+	private static final int PICKER_PADDING = 10;
 
 	private ComposerLayout() {}
 
@@ -84,19 +86,31 @@ public final class ComposerLayout {
 				transcriptBottom);
 	}
 
-	/** The preferred button widths, shrunk in proportion when the row would not fit. */
-	public static int[] fitWidths(int available, int gap, int... preferred) {
-		int total = 0;
-		for (int width : preferred) {
-			total += width;
+	/** What the arrow button does when pressed. */
+	public enum SendAction { SEND, QUEUE, STOP, DISABLED }
+
+	public static SendAction sendAction(boolean running, boolean blankDraft, boolean awaitingSetup) {
+		if (awaitingSetup) {
+			return SendAction.DISABLED;
 		}
-		int room = available - gap * (preferred.length - 1);
-		int[] widths = preferred.clone();
-		if (total > room) {
-			for (int i = 0; i < widths.length; i++) {
-				widths[i] = Math.max(1, preferred[i] * room / total);
-			}
+		if (running) {
+			return blankDraft ? SendAction.STOP : SendAction.QUEUE;
 		}
-		return widths;
+		return blankDraft ? SendAction.DISABLED : SendAction.SEND;
+	}
+
+	/** Horizontal bounds of the row under the prompt box; its top is {@link Plan#buttonsY}. */
+	public record Toolbar(int pickerX, int pickerWidth, int arrowX, int arrowSize) {}
+
+	/**
+	 * The model picker at the left and the square arrow button at the right. A long picker label is cut
+	 * short rather than allowed under the arrow.
+	 *
+	 * @param pickerLabelWidth width of the picker's text, without the button's padding
+	 */
+	public static Toolbar toolbar(int left, int width, int pickerLabelWidth) {
+		int room = Math.max(0, width - ARROW_SIZE - GAP);
+		return new Toolbar(
+				left, Math.min(pickerLabelWidth + PICKER_PADDING, room), left + width - ARROW_SIZE, ARROW_SIZE);
 	}
 }

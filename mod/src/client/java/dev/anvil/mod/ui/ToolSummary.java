@@ -80,7 +80,7 @@ public final class ToolSummary {
 				case "get_recent_chat" -> count(out.get("count").getAsInt(), "message");
 				case "scan_nearby_blocks" -> count(out.get("totalMatches").getAsInt(), "block") + " found";
 				case "scan_nearby_entities" -> count(out.get("totalNearby").getAsInt(), "entity", "entities");
-				case "read_region" -> blocks(out.getAsJsonArray("voxels").size(), false) + " read";
+				case "read_region" -> readRegionSummary(out);
 				case "find_ground" -> "surface y=" + out.get("medianSurfaceY").getAsInt()
 						+ (out.get("isFlat").getAsBoolean() ? ", flat" : ", uneven");
 				default -> "";
@@ -138,6 +138,22 @@ public final class ToolSummary {
 
 	private static String count(long count, String singular, String plural) {
 		return count + " " + (count == 1 ? singular : plural);
+	}
+
+	private static String readRegionSummary(JsonObject out) {
+		if (out.has("volume")) {
+			long volume = out.get("volume").getAsLong();
+			int runCount = out.has("runs") ? out.getAsJsonArray("runs").size() : 0;
+			return runCount > 0 ? blocks(volume, false) + " read (" + count(runCount, "run") + ")" : blocks(volume, false) + " read";
+		}
+		if (out.has("runs")) {
+			long total = 0;
+			for (JsonElement elem : out.getAsJsonArray("runs")) {
+				total += elem.getAsJsonArray().get(1).getAsLong();
+			}
+			return blocks(total, false) + " read";
+		}
+		return blocks(out.getAsJsonArray("voxels").size(), false) + " read";
 	}
 
 	private static String target(JsonObject out) {

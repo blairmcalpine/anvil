@@ -5,11 +5,12 @@ import org.junit.jupiter.api.Test;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class TranscriptActivityTest {
 
-	private static final long NOW = 1_000_000;
+	private static final long NOW = 1_000_320;
 
 	@Test
 	void idleShowsNothing() {
@@ -32,8 +33,49 @@ class TranscriptActivityTest {
 				TranscriptStore.ActivityKind.RETRYING, "Rate limited by Anthropic.", NOW, NOW + 11_200, 2, 8);
 
 		assertEquals("↻ Rate limited by Anthropic. Retrying in 12s (2/8)", TranscriptLayout.activityLine(retry, NOW));
-		assertEquals("↻ Rate limited by Anthropic. Retrying now (2/8)",
+		assertEquals("↻ Rate limited by Anthropic. Retrying… (2/8)",
 				TranscriptLayout.activityLine(retry, NOW + 11_500));
+	}
+
+	@Test
+	void sentRetryAndToolCallSayWhatIsBeingWaitedFor() {
+		TranscriptStore store = new TranscriptStore();
+		store.setAwaitingRetry(2, 8);
+		TranscriptStore.Activity awaiting = store.activity();
+		assertEquals("↻ Retry 2/8 sent. Waiting for the model · 4s",
+				TranscriptLayout.activityLine(awaiting, awaiting.sinceMs() + 4_200));
+
+		assertEquals("Preparing a tool call · 3s",
+				withoutSpinner(activity(TranscriptStore.ActivityKind.PREPARING_TOOL, "", NOW - 3_000)));
+	}
+
+	@Test
+	void liveThoughtHeaderCountsOnlyWhileThinking() {
+		TranscriptStore store = new TranscriptStore();
+		store.appendReasoningDelta("Use spruce.");
+		TranscriptStore.Entry entry = store.snapshotEntries().getFirst();
+
+		assertEquals("▸ ⣾ Thinking", TranscriptLayout.liveThoughtHeader(
+				entry, false, activity(TranscriptStore.ActivityKind.THINKING, "", NOW - 1_500), NOW));
+		assertEquals("▾ ⣾ Thinking for 4s", TranscriptLayout.liveThoughtHeader(
+				entry, true, activity(TranscriptStore.ActivityKind.THINKING, "", NOW - 4_200), NOW));
+		assertEquals("▸ Thinking", TranscriptLayout.liveThoughtHeader(
+				entry, false, activity(TranscriptStore.ActivityKind.STOPPING, "", NOW - 4_200), NOW));
+	}
+
+	@Test
+	void activityRowGivesWayToTheLiveThoughtRow() {
+		TranscriptStore store = new TranscriptStore();
+		TranscriptStore.Activity thinking = activity(TranscriptStore.ActivityKind.THINKING, "", NOW);
+		assertTrue(TranscriptLayout.showsActivityRow(thinking, store.snapshotEntries()));
+
+		store.appendReasoningDelta("Use spruce.");
+		assertFalse(TranscriptLayout.showsActivityRow(thinking, store.snapshotEntries()));
+		assertTrue(TranscriptLayout.showsActivityRow(
+				activity(TranscriptStore.ActivityKind.STOPPING, "", NOW), store.snapshotEntries()));
+
+		store.finishReasoning(1_000);
+		assertTrue(TranscriptLayout.showsActivityRow(thinking, store.snapshotEntries()));
 	}
 
 	@Test

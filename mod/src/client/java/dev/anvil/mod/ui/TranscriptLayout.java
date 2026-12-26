@@ -24,8 +24,6 @@ public final class TranscriptLayout {
 	public static final int BUBBLE_PADDING_Y = 5;
 	/** Space above the "Try again" / "Continue" link under the last entry. */
 	public static final int LINK_GAP = 3;
-	/** How much live reasoning stays on screen before older lines scroll away. */
-	public static final int LIVE_REASONING_LINES = 5;
 
 	private static final int BUBBLE_MAX_WIDTH_PERCENT = 72;
 	/** The part of {@link #LINE_HEIGHT} below the glyphs, trimmed so bubble padding looks even. */
@@ -34,7 +32,7 @@ public final class TranscriptLayout {
 	private static final int BLOCK_GAP = 4;
 	private static final int MAX_SUMMARY_ARGS = 3;
 	private static final int MAX_SUMMARY_VALUE_CHARS = 24;
-	private static final String SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏";
+	private static final String SPINNER = "⣾⣽⣻⢿⡿⣟⣯⣷";
 	private static final long SPINNER_FRAME_MS = 80;
 	private static final long MIN_TIMED_SECS = 2;
 
@@ -113,12 +111,38 @@ public final class TranscriptLayout {
 
 	/** The collapsed row for finished reasoning. Only offers to expand when there is text to show. */
 	public static String thoughtHeader(TranscriptStore.Entry entry, boolean expanded) {
-		String arrow = entry.detail().isEmpty() ? "" : expanded ? "▾ " : "▸ ";
+		String arrow = thoughtArrow(entry, expanded);
 		long ms = entry.thoughtMs();
 		if (ms == TranscriptStore.UNTIMED) {
 			return arrow + "Thought";
 		}
 		return arrow + (ms < 1_000 ? "Thought briefly" : "Thought for " + formatThought(ms));
+	}
+
+	/**
+	 * The row for reasoning that is still streaming. It animates and counts only while the activity is
+	 * thinking, so it holds still once the player presses Stop.
+	 */
+	public static String liveThoughtHeader(
+			TranscriptStore.Entry entry, boolean expanded, TranscriptStore.Activity activity, long nowMs) {
+		String arrow = thoughtArrow(entry, expanded);
+		if (activity.kind() != TranscriptStore.ActivityKind.THINKING) {
+			return arrow + "Thinking";
+		}
+		long elapsedSecs = elapsedSecs(activity, nowMs);
+		String time = elapsedSecs >= MIN_TIMED_SECS ? " for " + formatThought(elapsedSecs * 1_000) : "";
+		return arrow + spinner(nowMs) + " Thinking" + time;
+	}
+
+	/** Whether to draw the activity row, which would only repeat a live reasoning row above it. */
+	public static boolean showsActivityRow(TranscriptStore.Activity activity, List<TranscriptStore.Entry> entries) {
+		return activity.kind() != TranscriptStore.ActivityKind.THINKING
+				|| entries.isEmpty()
+				|| !entries.getLast().isStillThinking();
+	}
+
+	private static String thoughtArrow(TranscriptStore.Entry entry, boolean expanded) {
+		return entry.detail().isEmpty() ? "" : expanded ? "▾ " : "▸ ";
 	}
 
 	private static String formatThought(long ms) {
@@ -246,8 +270,7 @@ public final class TranscriptLayout {
 		if (activity.isIdle()) {
 			return "";
 		}
-		long elapsedSecs = Math.max(0, nowMs - activity.sinceMs()) / 1_000;
-		String spinner = String.valueOf(SPINNER.charAt((int) ((nowMs / SPINNER_FRAME_MS) % SPINNER.length())));
+		long elapsedSecs = elapsedSecs(activity, nowMs);
 		String label = activity.label();
 		String text = switch (activity.kind()) {
 			case IDLE -> "";
@@ -259,17 +282,29 @@ public final class TranscriptLayout {
 			case STOPPING -> "Stopping";
 			case RETRYING -> {
 				long secs = Math.max(0, (activity.retryAtMs() - nowMs + 999) / 1_000);
-				String when = secs > 0 ? "retrying in " + secs + "s" : "retrying now";
+				String when = secs > 0 ? "retrying in " + secs + "s" : "retrying…";
 				String reason = label.isEmpty() ? "Request failed." : label;
 				yield reason + " " + capitalize(when) + " (" + activity.attempt() + "/" + activity.maxAttempts() + ")";
 			}
+			case AWAITING_RETRY ->
+					"Retry " + activity.attempt() + "/" + activity.maxAttempts() + " sent. Waiting for the model";
+			case PREPARING_TOOL -> "Preparing a tool call";
 		};
 		if (activity.kind() == TranscriptStore.ActivityKind.RETRYING) {
 			return "↻ " + text;
 		}
 		boolean timed = activity.kind() != TranscriptStore.ActivityKind.WAITING_APPROVAL
 				&& activity.kind() != TranscriptStore.ActivityKind.GENERATING;
-		return spinner + " " + text + (timed && elapsedSecs >= MIN_TIMED_SECS ? " · " + elapsedSecs + "s" : "");
+		String icon = activity.kind() == TranscriptStore.ActivityKind.AWAITING_RETRY ? "↻" : spinner(nowMs);
+		return icon + " " + text + (timed && elapsedSecs >= MIN_TIMED_SECS ? " · " + elapsedSecs + "s" : "");
+	}
+
+	private static String spinner(long nowMs) {
+		return String.valueOf(SPINNER.charAt((int) ((nowMs / SPINNER_FRAME_MS) % SPINNER.length())));
+	}
+
+	private static long elapsedSecs(TranscriptStore.Activity activity, long nowMs) {
+		return Math.max(0, nowMs - activity.sinceMs()) / 1_000;
 	}
 
 	private static String capitalize(String text) {

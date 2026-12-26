@@ -59,7 +59,7 @@ class WorldEditToolsTest {
 	void compilePaletteRegionRejectsExcessiveCommandCount() {
 		JsonObject args = new JsonObject();
 		args.add("min", vec3(0, 64, 0));
-		args.add("max", vec3(15, 64, 31)); // 512 alternating blocks -> 512 setblock commands > 256 cap
+		args.add("max", vec3(127, 64, 199)); // 25400 alternating blocks -> > 16384 command cap
 
 		JsonArray palette = new JsonArray();
 		palette.add("stone");
@@ -67,8 +67,8 @@ class WorldEditToolsTest {
 		args.add("palette", palette);
 
 		JsonArray voxels = new JsonArray();
-		for (int z = 0; z < 32; z++) {
-			for (int x = 0; x < 16; x++) {
+		for (int z = 0; z < 200; z++) {
+			for (int x = 0; x < 128; x++) {
 				voxels.add((x + z) & 1);
 			}
 		}

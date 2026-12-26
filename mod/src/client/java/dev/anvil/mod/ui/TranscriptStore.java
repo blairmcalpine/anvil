@@ -44,6 +44,10 @@ public final class TranscriptStore {
 		RUNNING_TOOL,
 		WAITING_APPROVAL,
 		RETRYING,
+		/** A retry was sent and the model has not answered yet. */
+		AWAITING_RETRY,
+		/** The model is writing a tool call, which streams nothing visible. */
+		PREPARING_TOOL,
 		COMPACTING,
 		STOPPING
 	}
@@ -472,6 +476,11 @@ public final class TranscriptStore {
 	public void setRetrying(String reason, long delayMs, int attempt, int maxAttempts) {
 		long now = System.currentTimeMillis();
 		activity = new Activity(ActivityKind.RETRYING, reason, now, now + Math.max(0, delayMs), attempt, maxAttempts);
+	}
+
+	public void setAwaitingRetry(int attempt, int maxAttempts) {
+		activity = new Activity(
+				ActivityKind.AWAITING_RETRY, "", System.currentTimeMillis(), 0, attempt, maxAttempts);
 	}
 
 	public int estimatedTokens() {

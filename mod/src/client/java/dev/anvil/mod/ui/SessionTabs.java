@@ -82,12 +82,6 @@ public final class SessionTabs<T> {
 		return Optional.of(removed);
 	}
 
-	/** Replaces every tab with one fresh one, for a change of world. Ids keep counting up. */
-	public synchronized void reset() {
-		tabs.clear();
-		create();
-	}
-
 	/** Titles a still-untitled tab after the first prompt sent in it. Later prompts leave it alone. */
 	public synchronized void titleFromPrompt(int id, String prompt) {
 		int index = indexOf(id);
@@ -96,13 +90,6 @@ public final class SessionTabs<T> {
 			return;
 		}
 		tabs.set(index, new Tab<>(id, title, true, tabs.get(index).content()));
-	}
-
-	public synchronized void resetTitle(int id) {
-		int index = indexOf(id);
-		if (index >= 0) {
-			tabs.set(index, new Tab<>(id, defaultTitle(id), false, tabs.get(index).content()));
-		}
 	}
 
 	/** Collapses whitespace and truncates to {@link #MAX_TITLE_CHARS} code points, preferring a word break. */

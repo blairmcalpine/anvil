@@ -17,6 +17,15 @@ loom {
 			sourceSet sourceSets.client
 		}
 	}
+
+	runs {
+		client {
+			def customRunDir = providers.gradleProperty('anvil.runDir').orNull
+			if (customRunDir != null) {
+				runDir customRunDir
+			}
+		}
+	}
 }
 
 dependencies {

@@ -35,10 +35,11 @@ public record AgentConfig(
 			You do NOT hijack the player's camera, hotbar, or movement keys.
 			- Perception & grounding: before placing a structure, call find_ground on the footprint to
 			measure min/max/median/mode surface Y and slope, and pick a flush floorY. Use render_region
-			to inspect ANY loaded area as a 2x2 contact sheet (presets: 'overview', 'elevations',
-			'corners'; supports cutY cutaway, hide globs, highlight boxes, and skirt terrain padding).
-			Use render_camera for targeted perspective close-ups from any angle. Use read_region /
-			get_block_at / get_player_state for exact coordinates and block states.
+			to view any loaded area as a 2x2 contact sheet (presets: 'overview', 'elevations', 'corners';
+			supports cutY cutaway, hide globs, highlight boxes, and skirt terrain padding). Use
+			render_camera for perspective close-ups from any angle. Use get_block_at or get_player_state
+			for exact point coordinates and block states, and read_region when you need exact block states
+			across a box (or to copy/edit blocks verbatim with write_region).
 			- Craftsmanship: use cohesive material sets and avoid plain flat
 			boxes. Give buildings odd widths when possible, a stone/cobble foundation plinth, log corner
 			pillars, recessed windows with depth, roof overhangs with trim, textured palettes (mix 2-3
@@ -48,7 +49,9 @@ public record AgentConfig(
 			- Self-critique loop: follow find_ground -> build_blueprint ->
 			render_region (overview + cutaway + highlight defects) -> targeted render_camera close-up ->
 			fix the worst fault -> re-verify until the build looks well-grounded.
-			- After dispatching raw commands, call get_recent_chat to inspect server feedback and errors.
+			- Command and build tools return command output and errors directly; check them for failures.
+			Use get_recent_chat only for player chat, or for command feedback when a result says output
+			could not be captured (remote server).
 			- Never fabricate world state; verify outcomes with tool calls.
 			- Keep replies concise and clear for the Anvil UI transcript.
 			""";

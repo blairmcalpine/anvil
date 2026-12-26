@@ -28,9 +28,9 @@ import java.util.regex.Pattern;
 public final class WebFetchTool implements Tool {
 
 	public static final String TOOL_NAME = "web_fetch";
-	public static final int MAX_BODY_BYTES = 200_000;
+	public static final int MAX_BODY_BYTES = 2_000_000;
 	private static final int MAX_CHARS_LIMIT = 20_000;
-	private static final int MAX_REDIRECTS = 3;
+	private static final int MAX_REDIRECTS = 5;
 	private static final Duration CONNECT_TIMEOUT = Duration.ofSeconds(10);
 	private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(15);
 

@@ -11,9 +11,9 @@ import java.util.Objects;
  */
 public final class StructureCompiler {
 
-	public static final int MAX_COMPILED_COMMANDS = 1_024;
-	private static final int MAX_SPAN = 48;
-	private static final int MAX_HEIGHT = 24;
+	public static final int MAX_COMPILED_COMMANDS = 32_768;
+	private static final int MAX_SPAN = 512;
+	private static final int MAX_HEIGHT = 384;
 
 	private StructureCompiler() {}
 
