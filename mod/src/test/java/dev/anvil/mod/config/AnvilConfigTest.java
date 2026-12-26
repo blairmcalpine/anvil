@@ -41,6 +41,27 @@ class AnvilConfigTest {
 	}
 
 	@Test
+	void statusHudIsOnByDefaultAndOffPersists() throws IOException {
+		assertTrue(AnvilConfig.defaults().showStatusHud());
+		assertTrue(AnvilConfig.fromJsonObject(new JsonObject()).showStatusHud());
+		Path path = tempDir.resolve("anvil.json");
+
+		AnvilConfig.save(path, AnvilConfig.defaults().withStatusHud(false));
+
+		assertFalse(AnvilConfig.loadOrCreate(path).showStatusHud());
+	}
+
+	@Test
+	void otherChangesKeepTheStatusHudChoice() {
+		AnvilConfig hidden = AnvilConfig.defaults().withStatusHud(false);
+
+		assertFalse(hidden.withModel("openai", "", "k", "m", 0, "high", Map.of(), List.of()).showStatusHud());
+		assertFalse(hidden.withGeneral(9, 1, 0, false, hidden.permissions(), List.of()).showStatusHud());
+		assertFalse(hidden.withRules(List.of(
+				new PermissionRule("run_commands", "fill", PermissionDecision.ALLOW))).showStatusHud());
+	}
+
+	@Test
 	void anUnreadableFileIsKeptWhenDefaultsAreSavedOverIt() throws IOException {
 		Path path = tempDir.resolve("anvil.json");
 		String broken = "{\"apiKey\":\"my-key\", \"maxSteps\": }";

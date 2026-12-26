@@ -10,7 +10,7 @@ Anvil is intentionally small and explicit. It borrows core harness patterns from
    - History mutations are guarded by a dedicated lock; events are always emitted outside the lock to prevent re-entrant deadlocks.
    - **Recovery** (opencode and pi): a reply cut off by the output limit is continued at most twice, and its tool calls are answered with an error instead of run, since their arguments may be half written. A blank reply is nudged twice; a safety block is not. On the last step (`maxSteps`, 50 by default) the model is told to summarize and tools are refused. Messages Anvil adds for this are labelled as not from the player. `AgentSession` drops follow-ups that never reached the model (on stop, or when a run ends) and reports them as `SteersDropped`.
 2. **Canonical internal message & event model (`pi` / `opencode` style)**
-   - `ContentBlock` (`Text`, `ToolCall`, `ToolResult`) and `AgentEvent` (`TurnStart`, `AssistantText`, `ToolCallStart`, `ToolProgress`, `ToolCallEnd`, `PermissionChecked`, `CompactionPerformed`, `RetryScheduled`, `SteerDelivered`, `TurnEnd`, `Error`).
+   - `ContentBlock` (`Text`, `ToolCall`, `ToolResult`) and `AgentEvent` (`TurnStart`, `AssistantText`, `ToolCallStart`, `ToolProgress`, `ToolCallEnd`, `PermissionChecked`, `CompactionPerformed`, `RetryScheduled`, `RetryStarted`, `ModelActivity`, `SteerDelivered`, `TurnEnd`, `Error`).
    - `Error` carries a plain-language `message` for the transcript and a technical `detail` (status, redacted body) the player can expand. `ErrorClassifier` builds the message from the provider's own error text.
    - Provider adapters (`OpenAiCompatibleProvider`, `AnthropicProvider`, `GeminiProvider`) translate at the boundary so vendor JSON never leaks into the rest of the codebase.
    - Adjacent `user` / `tool` messages are merged for Anthropic and Gemini so parallel tool calls stay protocol-compliant.
@@ -54,7 +54,7 @@ Anvil is intentionally small and explicit. It borrows core harness patterns from
 Anvil collaborates alongside the player rather than hijacking the player's camera, hotbar, or movement (similar to how a coding agent works beside you in a repo rather than taking over your IDE cursor):
 
 - **Direct perception:** `render_region` / `render_camera` (off-screen renders of loaded regions via multimodal `ContentBlock.Image`, independent of the player's view), `read_region` (lossless palette-encoded 3D volume read), and structured state tools (`get_player_state`, `get_target_info`, `get_block_at`, `scan_nearby_blocks`, `scan_nearby_entities`, `get_inventory`).
-- **Feedback loop:** `get_recent_chat` captures incoming chat and server command results so the agent can verify outcomes and self-correct.
+- **Feedback loop:** in singleplayer, `CommandDispatcher` runs commands on the integrated server as the player and returns their output in the tool result, without writing to chat. On a remote server they are sent over the connection, and system messages that arrive while the batch runs, plus a short window after it, are hidden from chat and returned in the tool result. This is best effort, since replies cannot be matched to commands. `get_recent_chat` reads anything that arrives later.
 - **Bulk world editing & commands:** `write_region` (run-length encoded to `/fill` and `/setblock`), `fill_box`, `clone_region`, and `run_commands`—gated by `PermissionKind.WORLD_ACTION`, except `run_commands`, which is `COMMAND`.
 
 ## Undo and redo
@@ -72,10 +72,12 @@ Anvil collaborates alongside the player rather than hijacking the player's camer
 
 `AnvilScreen` draws and routes input. Layout and text rules live in classes that are tested without starting the game.
 
-- **Prompt box:** the vanilla `MultiLineEditBox`, so wrapping, selection, paste and IME input are not reimplemented. Enter sends and Shift+Enter adds a line. `anvil.classtweaker` widens its private text field, which is the only way to read the cursor line for history recall. `ComposerLayout` shares the space under the transcript between the approval prompt, queued messages, the box and the buttons, so small windows keep some transcript.
+- **Prompt box:** the vanilla `MultiLineEditBox`, so wrapping, selection, paste and IME input are not reimplemented. Enter sends and Shift+Enter adds a line. `anvil.classtweaker` widens its private text field, which is the only way to read the cursor line for history recall. `ComposerLayout` shares the space under the transcript between the approval prompt, queued messages, the box and the toolbar, so small windows keep some transcript.
+- **Controls:** the toolbar under the box holds the model picker and one arrow button that sends, queues or stops (`ComposerLayout.sendAction`). Undo, Redo and the Settings gear are in the top bar, and Undo and Redo are disabled while any tab runs. The key that opens the screen also closes it, with Ctrl/Cmd while typing (`ToggleKey`); Esc always closes it.
+- **Status HUD (`StatusHud`, `HudStatus`):** a corner line for what Anvil is doing while the screen is closed. On by default, toggled in Settings.
 - **Per-tab UI state (`TabUiState`):** draft, input history (as in pi's editor), scroll position and queued messages live on the tab, because the screen is recreated on every open.
 - **Queued follow-ups (`MessageQueue`):** a follow-up stays above the box until `SteerDelivered` says the model has it, then joins the transcript. Until then it can be edited (`AgentSession.unsteer`) or removed. Messages a run never took, after Stop or an error, go back into the box.
-- **Notifications (`Notice`):** finishing, failing and waiting for approval raise a toast and chime unless the player is looking at that tab. Stopped runs do not. An approval waits until it is answered or the run is stopped.
+- **Notifications (`Notice`):** finishing, failing and waiting for approval show in the corner `StatusHud` (replacing vanilla toasts) and chime unless the player is looking at that tab. Stopped runs do not. Completion/failure/pause notices linger for 8 seconds (or until that tab is viewed or restarted); an approval waits until it is answered or the run is stopped.
 - **Transcript:** `TranscriptRows` turns entries into rows, cached per block until its content, width or expansion changes. Runs of finished read-only calls fold into one row (`TranscriptGrouping`, after opencode's activity summaries); running and failed calls never do. `ToolSummary` says what a call did in a few words and `ReadableJson` replaces raw JSON when a row is open. `LegacyText` resolves Markdown styles before wrapping so they end where they should.
 
 ## Thread safety & lifecycle
@@ -87,25 +89,20 @@ Anvil collaborates alongside the player rather than hijacking the player's camer
 
 ## Sessions
 
-As in pi, every conversation is its own file, grouped by where it happened:
+As in pi, every conversation is its own file. Sessions are global, one per tab:
 
 ```
 config/anvil/sessions/
-  worlds/<key>-<hash>/     one folder per world (WorldId)
-    <id>.json              title, created, updated, interrupted, history
-    <id>.jsonl             event log
-    open-tabs.json         which sessions were open, and the active one
-  older/<id>.json          the single snapshot from before sessions were per world
+  <id>.json          title, created, updated, interrupted, history
+  <id>.jsonl         event log
+  open-tabs.json     tab order, and the active one
 ```
 
-- **World identity:** the save folder name in singleplayer, the server address in multiplayer. Display names can repeat, so they are never used. A new save that reuses a deleted world's folder name sees that world's sessions.
-- **Lifecycle:** joining a world reopens its tabs; leaving stops every run, saves, and clears the tabs. At the title screen nothing can be started. A tab's file is fixed when the tab gets it, so a run still winding down after a world change writes to its own world. When a session is reopened or deleted, the earlier tab can no longer write it.
+- **Lifecycle:** saved tabs are restored at startup and stay open across worlds. Leaving a world stops every run, saves, and tells the model it may be in a different world next. At the title screen nothing can be started. Closing a tab deletes its conversation.
 - **Saving:** at each point where history changes (model step, tool start and end, compaction, turn end), atomically, on one I/O thread. Unanswered tool calls get an "interrupted" error result first, so every file can be resumed.
 - **Provider state:** history is written as is, including thinking blocks, text phases, thought signatures and `null` tool arguments. Image bytes are not.
 - **Restore:** `TranscriptRestore` rebuilds the transcript from history. Durations and images are not saved, so neither is shown. "Continue" is offered only if the file says the last run was interrupted.
-- **Session list:** closing a tab or pressing Clear keeps the conversation; `History` opens or deletes it. A world keeps its 50 most recently updated sessions and never prunes an open one.
 - **Damaged files:** skipped, reported to the player, and left untouched.
-- **Older snapshot:** moved to `older/` and listed in every world, because its world is unknown. Sending a message in it moves it into that world.
 
 ## Quality gates
 

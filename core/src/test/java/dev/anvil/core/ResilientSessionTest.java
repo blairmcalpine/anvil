@@ -83,7 +83,52 @@ class ResilientSessionTest {
 		assertEquals("Recovered!", result.finalText());
 		assertEquals(3, calls.get());
 		assertEquals(2, events.stream().filter(AgentEvent.RetryScheduled.class::isInstance).count());
+		assertEquals(List.of(1, 2), events.stream()
+				.filter(AgentEvent.RetryStarted.class::isInstance)
+				.map(e -> ((AgentEvent.RetryStarted) e).attempt())
+				.toList());
+		assertEquals(AgentSession.State.RUNNING, ((AgentEvent.StateChanged) events.get(
+				events.indexOf(new AgentEvent.RetryStarted(1, 3)) - 1)).state());
 		assertEquals(AgentSession.State.IDLE, session.state());
+	}
+
+	@Test
+	void announcesEachStretchOfReasoningAndToolCallingOnce() {
+		LlmProvider streaming = new LlmProvider() {
+			@Override
+			public String name() {
+				return "streaming";
+			}
+
+			@Override
+			public LlmResponse complete(LlmRequest request, AtomicBoolean cancelled) {
+				throw new AssertionError("should stream");
+			}
+
+			@Override
+			public LlmResponse complete(LlmRequest request, AtomicBoolean cancelled, StreamListener listener) {
+				listener.onReasoning("");
+				listener.onReasoning("");
+				listener.onToolCall();
+				listener.onToolCall();
+				listener.onText("Also");
+				listener.onToolCall();
+				return new LlmResponse(List.of(new ContentBlock.Text("Also")), "stop", LlmResponse.Usage.EMPTY);
+			}
+		};
+		List<AgentEvent> events = new ArrayList<>();
+		AgentConfig cfg = new AgentConfig("sys", 5, 8_000, 32_000, 12, 1024, RetryPolicy.none(), 2, 3);
+		new AgentSession(streaming, new ToolRegistry(), PermissionPolicy.allowAll(), cfg, events::add).send("Hey");
+
+		assertEquals(
+				List.of(
+						AgentEvent.ModelActivity.Phase.REASONING,
+						AgentEvent.ModelActivity.Phase.TOOL_CALL,
+						AgentEvent.ModelActivity.Phase.TOOL_CALL),
+				events.stream()
+						.filter(AgentEvent.ModelActivity.class::isInstance)
+						.map(e -> ((AgentEvent.ModelActivity) e).phase())
+						.toList());
 	}
 
 	@Test

@@ -138,17 +138,19 @@ final class BuilderTools {
 				() -> CommandDispatcher.dispatchGroupsAndAwait(build.commandGroups(), context)
 		);
 		CommandDispatcher.DispatchResult result = applied.result();
-		if (result.cancelled()) {
-			return ToolResult.error(
-					"Cancelled " + label + " after " + result.dispatched() + "/" + result.total() + " commands."
-			);
-		}
 		JsonObject out = new JsonObject();
 		out.addProperty("dispatched", result.dispatched());
 		out.addProperty("min", build.minX() + "," + build.minY() + "," + build.minZ());
 		out.addProperty("max", build.maxX() + "," + build.maxY() + "," + build.maxZ());
 		if (!applied.note().isEmpty()) {
 			out.addProperty("undoNote", applied.note());
+		}
+		result.output().addTo(out);
+		if (result.cancelled()) {
+			return ToolResult.error(
+					"Cancelled " + label + " after " + result.dispatched() + "/" + result.total() + " commands: "
+							+ result.message() + "\n" + out
+			);
 		}
 		return ToolResult.ok(out.toString());
 	}

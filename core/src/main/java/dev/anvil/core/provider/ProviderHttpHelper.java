@@ -194,15 +194,6 @@ final class ProviderHttpHelper {
 			}
 		}
 
-		int status = response.statusCode();
-		if (status < 200 || status >= 300) {
-			String body;
-			try (InputStream in = response.body()) {
-				body = new String(in.readNBytes(MAX_ERROR_BODY_CHARS * 4), StandardCharsets.UTF_8);
-			}
-			throw ErrorClassifier.fromHttpResponse(new StringBodyResponse(response, body), providerLabel, apiKey);
-		}
-
 		InputStream stream = response.body();
 		AtomicBoolean done = new AtomicBoolean(false);
 		AtomicBoolean watcherCancelled = new AtomicBoolean(false);
@@ -230,20 +221,27 @@ final class ProviderHttpHelper {
 			}
 		});
 
+		int status = response.statusCode();
+		boolean failed = status < 200 || status >= 300;
+		String errorBody = "";
 		boolean sawDone = false;
 		try (BufferedReader reader = new BufferedReader(new InputStreamReader(stream, StandardCharsets.UTF_8))) {
-			String line;
-			while ((line = reader.readLine()) != null) {
-				lastLineNs.set(System.nanoTime());
-				if (cancelled != null && cancelled.get()) {
-					throw new CancellationException(providerLabel + " stream cancelled");
-				}
-				if (line.startsWith("data:")) {
-					String payload = line.substring(5).trim();
-					if ("[DONE]".equals(payload)) {
-						sawDone = true;
-					} else if (!payload.isEmpty()) {
-						onDataLine.accept(payload);
+			if (failed) {
+				errorBody = new String(stream.readNBytes(MAX_ERROR_BODY_CHARS * 4), StandardCharsets.UTF_8);
+			} else {
+				String line;
+				while ((line = reader.readLine()) != null) {
+					lastLineNs.set(System.nanoTime());
+					if (cancelled != null && cancelled.get()) {
+						throw new CancellationException(providerLabel + " stream cancelled");
+					}
+					if (line.startsWith("data:")) {
+						String payload = line.substring(5).trim();
+						if ("[DONE]".equals(payload)) {
+							sawDone = true;
+						} else if (!payload.isEmpty()) {
+							onDataLine.accept(payload);
+						}
 					}
 				}
 			}
@@ -261,6 +259,9 @@ final class ProviderHttpHelper {
 		if (stalled.get()) {
 			throw new HttpTimeoutException(
 					providerLabel + " stream stalled: no data for " + Math.max(1, idleTimeoutMs / 1000) + "s");
+		}
+		if (failed) {
+			throw ErrorClassifier.fromHttpResponse(new StringBodyResponse(response, errorBody), providerLabel, apiKey);
 		}
 		return sawDone;
 	}

@@ -437,6 +437,7 @@ public final class AgentLoop {
 					if (!waited) {
 						return ProviderCallResult.stopped(AgentEvent.StopReason.CANCELLED, overflowCompacted);
 					}
+					emit(new AgentEvent.RetryStarted(attempt, policy.maxAttempts()));
 					continue;
 				}
 
@@ -692,12 +693,15 @@ public final class AgentLoop {
 		private long reasoningStartNs = System.nanoTime();
 		private long lastReasoningNs;
 		private boolean reasoning;
+		/** Keeps the chunks of one stretch of tool calls from each announcing it. */
+		private boolean callingTool;
 		private boolean streamedText;
 
 		@Override
 		public void onText(String delta) {
 			if (delta != null && !delta.isEmpty()) {
 				endReasoning();
+				callingTool = false;
 				streamedText = true;
 				emit(new AgentEvent.TextDelta(delta));
 			}
@@ -706,11 +710,13 @@ public final class AgentLoop {
 		@Override
 		public void onReasoning(String delta) {
 			lastReasoningNs = System.nanoTime();
+			callingTool = false;
 			if (!reasoning) {
 				reasoning = true;
 				if (reasoningStartNs == 0) {
 					reasoningStartNs = lastReasoningNs;
 				}
+				emit(new AgentEvent.ModelActivity(AgentEvent.ModelActivity.Phase.REASONING));
 			}
 			if (delta != null && !delta.isEmpty()) {
 				emit(new AgentEvent.ReasoningDelta(delta));
@@ -720,6 +726,10 @@ public final class AgentLoop {
 		@Override
 		public void onToolCall() {
 			endReasoning();
+			if (!callingTool) {
+				callingTool = true;
+				emit(new AgentEvent.ModelActivity(AgentEvent.ModelActivity.Phase.TOOL_CALL));
+			}
 		}
 
 		private void endReasoning() {

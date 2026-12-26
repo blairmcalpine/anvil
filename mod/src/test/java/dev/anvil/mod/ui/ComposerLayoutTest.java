@@ -2,7 +2,6 @@ package dev.anvil.mod.ui;
 
 import org.junit.jupiter.api.Test;
 
-import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -71,15 +70,36 @@ class ComposerLayoutTest {
 	}
 
 	@Test
-	void buttonsShrinkOnlyWhenTheyDoNotFit() {
-		assertArrayEquals(new int[]{50, 60}, ComposerLayout.fitWidths(200, 4, 50, 60));
-
-		int[] shrunk = ComposerLayout.fitWidths(288, 4, 54, 48, 60, 48, 48, 58);
-		int total = 0;
-		for (int width : shrunk) {
-			total += width;
+	void theArrowSendsQueuesStopsOrWaits() {
+		assertEquals(ComposerLayout.SendAction.SEND, ComposerLayout.sendAction(false, false, false));
+		assertEquals(ComposerLayout.SendAction.DISABLED, ComposerLayout.sendAction(false, true, false));
+		assertEquals(ComposerLayout.SendAction.QUEUE, ComposerLayout.sendAction(true, false, false));
+		assertEquals(ComposerLayout.SendAction.STOP, ComposerLayout.sendAction(true, true, false));
+		for (boolean running : new boolean[]{false, true}) {
+			for (boolean blank : new boolean[]{false, true}) {
+				assertEquals(ComposerLayout.SendAction.DISABLED, ComposerLayout.sendAction(running, blank, true));
+			}
 		}
-		assertTrue(total + 5 * 4 <= 288);
-		assertTrue(shrunk[2] >= 48, "Resume must stay readable");
+	}
+
+	@Test
+	void theArrowStaysSquareAtTheRightEdge() {
+		ComposerLayout.Toolbar toolbar = ComposerLayout.toolbar(10, 400, 80);
+
+		assertEquals(10, toolbar.pickerX());
+		assertEquals(90, toolbar.pickerWidth());
+		assertEquals(18, toolbar.arrowSize());
+		assertEquals(410, toolbar.arrowX() + toolbar.arrowSize());
+	}
+
+	@Test
+	void aLongPickerLabelNeverOverlapsTheArrow() {
+		for (int width = 18; width <= 200; width++) {
+			ComposerLayout.Toolbar toolbar = ComposerLayout.toolbar(10, width, 500);
+
+			assertTrue(toolbar.pickerWidth() >= 0, "width " + width);
+			assertTrue(toolbar.pickerX() + toolbar.pickerWidth() <= toolbar.arrowX(), "width " + width);
+			assertEquals(10 + width, toolbar.arrowX() + toolbar.arrowSize(), "width " + width);
+		}
 	}
 }

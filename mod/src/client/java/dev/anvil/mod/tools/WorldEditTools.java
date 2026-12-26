@@ -35,7 +35,7 @@ import static dev.anvil.mod.tools.ToolSupport.stripLeadingSlash;
  * Non-intrusive collaboration tools that operate alongside the player
  * without hijacking the player's camera, hotbar, or movement:
  * <ul>
- *   <li>{@code get_recent_chat} — inspect recent chat and command output feedback</li>
+ *   <li>{@code get_recent_chat} — inspect recent chat, including command feedback from remote servers</li>
  *   <li>{@code run_commands} — execute a batch of slash commands in one turn</li>
  *   <li>{@code write_region} — lossless bulk world-edit mirror of {@code read_region}</li>
  *   <li>{@code fill_box} — ergonomic {@code /fill} wrapper (replace/hollow/outline/destroy/keep)</li>
@@ -46,11 +46,11 @@ final class WorldEditTools {
 
 	private static final int DEFAULT_CHAT_LIMIT = 30;
 	private static final int MAX_CHAT_LIMIT = 100;
-	private static final int MAX_BATCH_COMMANDS = 100;
-	private static final int MAX_COMPILED_COMMANDS = 256;
-	private static final int MAX_REGION_VOLUME = 4_096;
+	private static final int MAX_BATCH_COMMANDS = 4_096;
+	private static final int MAX_COMPILED_COMMANDS = 16_384;
+	private static final int MAX_REGION_VOLUME = 32_768;
 	private static final int MAX_FILL_VOLUME = 32_768;
-	private static final int MAX_SPARSE_BLOCKS = 256;
+	private static final int MAX_SPARSE_BLOCKS = 8_192;
 
 	private static final Set<String> FILL_MODES = Set.of("replace", "hollow", "outline", "destroy", "keep");
 	private static final Set<String> CLONE_MODES = Set.of("replace", "masked", "filtered");
@@ -85,8 +85,8 @@ final class WorldEditTools {
 
 			@Override
 			public String description() {
-				return "Read recent in-game chat and server/command feedback messages. "
-						+ "Use this after running commands to inspect results or errors.";
+				return "Read recent in-game chat and server messages. Command and build tools already return their "
+						+ "output and errors, so only use this for command feedback a remote server's result is missing.";
 			}
 
 			@Override
@@ -134,8 +134,10 @@ final class WorldEditTools {
 
 			@Override
 			public String description() {
-				return "Execute a batch of Minecraft slash commands sequentially (without leading slashes, max 100). "
-						+ "Ideal for building structures with /fill, /setblock, and /clone in a single turn.";
+				return "Execute a batch of Minecraft slash commands sequentially (without leading slashes, max "
+						+ MAX_BATCH_COMMANDS + "). "
+						+ "Ideal for building structures with /fill, /setblock, and /clone in a single turn. "
+						+ "Returns each command's output and errors.";
 			}
 
 			@Override
@@ -201,8 +203,9 @@ final class WorldEditTools {
 			@Override
 			public String description() {
 				return "Bulk-place blocks in the world without moving the player, compiling runs into /fill and /setblock. "
-						+ "Accepts either palette mode ({min:[x,y,z], max:[x,y,z], palette:[...], voxels:[...]} matching read_region) "
-						+ "or sparse mode ({blocks:[{x,y,z,block}]}). Emits at most 256 commands per call.";
+						+ "Accepts palette mode ({min:[x,y,z], max:[x,y,z], palette:[...], runs:[[paletteIdx,count],...]} "
+						+ "matching read_region, or flat voxels:[...]) or sparse mode ({blocks:[{x,y,z,block}]}). "
+						+ "Emits at most " + MAX_COMPILED_COMMANDS + " commands per call.";
 			}
 
 			@Override
@@ -236,12 +239,24 @@ final class WorldEditTools {
 
 				JsonObject blocksArr = new JsonObject();
 				blocksArr.addProperty("type", "array");
-				blocksArr.addProperty("description", "Sparse list of individual blocks to place (max 256).");
+				blocksArr.addProperty("description", "Sparse list of individual blocks to place (max " + MAX_SPARSE_BLOCKS + ").");
 				blocksArr.add("items", blockEntry);
+
+				JsonObject runPair = new JsonObject();
+				runPair.addProperty("type", "array");
+				runPair.add("items", intItem.deepCopy());
+				runPair.addProperty("minItems", 2);
+				runPair.addProperty("maxItems", 2);
+
+				JsonObject runsArray = new JsonObject();
+				runsArray.addProperty("type", "array");
+				runsArray.addProperty("description", "Run-length encoded [paletteIndex, count] pairs in (y,z,x) order (matches read_region).");
+				runsArray.add("items", runPair);
 
 				props.add("min", intArray);
 				props.add("max", intArray.deepCopy());
 				props.add("palette", strArray);
+				props.add("runs", runsArray);
 				props.add("voxels", voxelsArray);
 				props.add("blocks", blocksArr);
 				return objectSchema(props);
@@ -259,10 +274,10 @@ final class WorldEditTools {
 				}
 				boolean hasSparse = arguments.has("blocks");
 				boolean hasPalette = arguments.has("min") || arguments.has("max")
-						|| arguments.has("palette") || arguments.has("voxels");
+						|| arguments.has("palette") || arguments.has("runs") || arguments.has("voxels");
 				if (hasSparse && hasPalette) {
 					return ToolResult.error(
-							"Provide either sparse 'blocks' OR palette fields ('min', 'max', 'palette', 'voxels'), not both."
+							"Provide either sparse 'blocks' OR palette fields ('min', 'max', 'palette', 'runs'/'voxels'), not both."
 					);
 				}
 
@@ -477,14 +492,13 @@ final class WorldEditTools {
 		long volume = checkedBoxVolume(minX, minY, minZ, maxX, maxY, maxZ, MAX_REGION_VOLUME);
 
 		JsonArray paletteArr = requireArray(arguments, "palette");
-		JsonArray voxelsArr = requireArray(arguments, "voxels");
 		if (paletteArr.isEmpty()) {
 			throw new IllegalArgumentException("'palette' must not be empty");
 		}
-		if (voxelsArr.size() != volume) {
-			throw new IllegalArgumentException(
-					"Expected " + volume + " voxels in (y,z,x) order, got " + voxelsArr.size()
-			);
+		boolean hasRuns = arguments.has("runs");
+		boolean hasVoxels = arguments.has("voxels");
+		if (hasRuns == hasVoxels) {
+			throw new IllegalArgumentException("Provide exactly one of 'runs' (RLE) or 'voxels' (flat) in palette mode");
 		}
 
 		List<String> palette = new ArrayList<>(paletteArr.size());
@@ -495,11 +509,48 @@ final class WorldEditTools {
 			palette.add(validateBlockSpec(elem.getAsString().trim(), "palette"));
 		}
 
-		int[] voxels = new int[voxelsArr.size()];
-		for (int i = 0; i < voxelsArr.size(); i++) {
-			voxels[i] = readIntElement(voxelsArr.get(i), "voxels[" + i + "]");
-			if (voxels[i] < 0 || voxels[i] >= palette.size()) {
-				throw new IllegalArgumentException("Palette index out of range at voxels[" + i + "]: " + voxels[i]);
+		int[] voxels = new int[(int) volume];
+		if (hasRuns) {
+			JsonArray runsArr = requireArray(arguments, "runs");
+			int outPos = 0;
+			for (int i = 0; i < runsArr.size(); i++) {
+				JsonElement elem = runsArr.get(i);
+				if (!elem.isJsonArray() || elem.getAsJsonArray().size() != 2) {
+					throw new IllegalArgumentException("runs[" + i + "] must be a [paletteIndex, count] pair");
+				}
+				JsonArray pair = elem.getAsJsonArray();
+				int idx = readIntElement(pair.get(0), "runs[" + i + "][0]");
+				int count = readIntElement(pair.get(1), "runs[" + i + "][1]");
+				if (idx < 0 || idx >= palette.size()) {
+					throw new IllegalArgumentException("Palette index out of range at runs[" + i + "]: " + idx);
+				}
+				if (count <= 0) {
+					throw new IllegalArgumentException("Run count must be positive at runs[" + i + "]: " + count);
+				}
+				if (outPos + (long) count > volume) {
+					throw new IllegalArgumentException("RLE runs exceed box volume " + volume + " at runs[" + i + "]");
+				}
+				for (int j = 0; j < count; j++) {
+					voxels[outPos++] = idx;
+				}
+			}
+			if (outPos != volume) {
+				throw new IllegalArgumentException(
+						"Expected " + volume + " voxels from 'runs' in (y,z,x) order, got " + outPos
+				);
+			}
+		} else {
+			JsonArray voxelsArr = requireArray(arguments, "voxels");
+			if (voxelsArr.size() != volume) {
+				throw new IllegalArgumentException(
+						"Expected " + volume + " voxels in (y,z,x) order, got " + voxelsArr.size()
+				);
+			}
+			for (int i = 0; i < voxelsArr.size(); i++) {
+				voxels[i] = readIntElement(voxelsArr.get(i), "voxels[" + i + "]");
+				if (voxels[i] < 0 || voxels[i] >= palette.size()) {
+					throw new IllegalArgumentException("Palette index out of range at voxels[" + i + "]: " + voxels[i]);
+				}
 			}
 		}
 
@@ -546,18 +597,18 @@ final class WorldEditTools {
 		UndoHistory.Applied applied = UndoHistory.shared().apply(
 				label, regions, cannotUndo, context, () -> CommandDispatcher.dispatchAndAwait(commands, context));
 		CommandDispatcher.DispatchResult result = applied.result();
-		if (result.cancelled()) {
-			return ToolResult.error(
-					"Cancelled after dispatching " + result.dispatched() + "/" + result.total()
-							+ " commands: " + result.message()
-			);
-		}
 		JsonObject out = new JsonObject();
 		out.addProperty("dispatched", result.dispatched());
 		if (!applied.note().isEmpty()) {
 			out.addProperty("undoNote", applied.note());
 		}
-		out.addProperty("note", "Call get_recent_chat to inspect server command feedback/errors.");
+		result.output().addTo(out);
+		if (result.cancelled()) {
+			return ToolResult.error(
+					"Cancelled after dispatching " + result.dispatched() + "/" + result.total()
+							+ " commands: " + result.message() + "\n" + out
+			);
+		}
 		return ToolResult.ok(out.toString());
 	}
 

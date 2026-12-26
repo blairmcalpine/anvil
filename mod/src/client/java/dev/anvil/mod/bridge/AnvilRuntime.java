@@ -15,16 +15,12 @@ import dev.anvil.mod.ui.Notice;
 import dev.anvil.mod.ui.SessionTabs;
 import dev.anvil.mod.ui.TranscriptStore;
 
-import net.minecraft.client.Minecraft;
-
 import java.io.IOException;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.Set;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import java.util.logging.Level;
@@ -49,8 +45,7 @@ public final class AnvilRuntime implements AutoCloseable {
 
 	public AnvilRuntime(Path configDir) {
 		this.configDir = Objects.requireNonNull(configDir, "configDir must not be null");
-		this.workspace = new SessionWorkspace(
-				configDir.resolve("sessions"), task -> Minecraft.getInstance().execute(task));
+		this.workspace = new SessionWorkspace(configDir.resolve("sessions"));
 		reload();
 	}
 
@@ -178,6 +173,19 @@ public final class AnvilRuntime implements AutoCloseable {
 		return null;
 	}
 
+	/** Saves the status HUD choice without rebuilding any agent. Returns why it failed, or {@code null}. */
+	public synchronized String setStatusHud(boolean enabled) {
+		AnvilConfig updated = currentConfig().withStatusHud(enabled);
+		try {
+			AnvilConfig.save(configDir.resolve("anvil.json"), updated);
+		} catch (IOException e) {
+			LOG.log(Level.WARNING, "Failed to save Anvil config", e);
+			return "Failed to save settings: " + e.getMessage();
+		}
+		this.config = updated;
+		return null;
+	}
+
 	/** Answers a prompt with "Always": remembers the rules it offered and lets the call run. */
 	public synchronized void allowAlways(TranscriptStore.PendingApproval pending) {
 		Objects.requireNonNull(pending, "pending must not be null");
@@ -208,9 +216,17 @@ public final class AnvilRuntime implements AutoCloseable {
 		return workspace.revert(() -> UndoHistory.shared().redo(ToolContext.noop()));
 	}
 
-	public void onJoin(WorldId world) {
+	public boolean canUndo() {
+		return UndoHistory.shared().canUndo();
+	}
+
+	public boolean canRedo() {
+		return UndoHistory.shared().canRedo();
+	}
+
+	public void onJoin() {
 		if (!closed.get()) {
-			workspace.joinWorld(world);
+			workspace.joinWorld();
 		}
 	}
 
@@ -218,22 +234,6 @@ public final class AnvilRuntime implements AutoCloseable {
 		if (!closed.get()) {
 			workspace.leaveWorld();
 		}
-	}
-
-	public CompletableFuture<SessionWorkspace.Listing> listSessions() {
-		return workspace.list();
-	}
-
-	public Set<String> openSessionIds() {
-		return workspace.openSessionIds();
-	}
-
-	public void openSession(String id, boolean older) {
-		workspace.open(id, older);
-	}
-
-	public CompletableFuture<Void> deleteSession(String id, boolean older) {
-		return workspace.delete(id, older);
 	}
 
 	public synchronized void reload() {
@@ -317,10 +317,6 @@ public final class AnvilRuntime implements AutoCloseable {
 		workspace.stop();
 	}
 
-	public void clearHistory() {
-		workspace.clearActive();
-	}
-
 	@Override
 	public void close() {
 		if (closed.compareAndSet(false, true)) {
@@ -338,7 +334,7 @@ public final class AnvilRuntime implements AutoCloseable {
 			return false;
 		}
 		if (needsApiKey()) {
-			transcript().add(TranscriptStore.EntryKind.ERROR, "Missing API key. Click the model name at the top to add one.");
+			transcript().add(TranscriptStore.EntryKind.ERROR, "Missing API key. Click the model name at the bottom to add one.");
 			return false;
 		}
 		return true;

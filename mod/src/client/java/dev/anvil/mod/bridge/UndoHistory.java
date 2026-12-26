@@ -198,6 +198,15 @@ public final class UndoHistory {
 		epoch++;
 	}
 
+	/** Whether Undo has something to act on, if only to say why it cannot go further back. */
+	public synchronized boolean canUndo() {
+		return !stack.isEmpty() || floor != null;
+	}
+
+	public synchronized boolean canRedo() {
+		return redo != null;
+	}
+
 	synchronized int size() {
 		return stack.size();
 	}

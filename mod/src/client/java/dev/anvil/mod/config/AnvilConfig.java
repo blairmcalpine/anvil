@@ -52,7 +52,8 @@ public record AnvilConfig(
 		List<PermissionRule> rules,
 		String effort,
 		Map<String, String> apiKeys,
-		List<ChosenModel> recentModels
+		List<ChosenModel> recentModels,
+		boolean showStatusHud
 ) {
 	private static final Logger LOG = Logger.getLogger(AnvilConfig.class.getName());
 	private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
@@ -122,7 +123,7 @@ public record AnvilConfig(
 				: List.copyOf(recentModels.subList(0, Math.min(MAX_RECENT_MODELS, recentModels.size())));
 	}
 
-	/** Without a chosen effort, remembered keys, or recent models. */
+	/** Without a chosen effort, remembered keys, or recent models, and with the status HUD shown. */
 	public AnvilConfig(
 			String provider,
 			String baseUrl,
@@ -137,7 +138,7 @@ public record AnvilConfig(
 			List<PermissionRule> rules
 	) {
 		this(provider, baseUrl, apiKey, model, maxSteps, contextTokenBudget, maxRetries, maxRetainedImages,
-				llmCompaction, permissions, rules, null, null, null);
+				llmCompaction, permissions, rules, null, null, null, true);
 	}
 
 	public static AnvilConfig defaults() {
@@ -168,7 +169,7 @@ public record AnvilConfig(
 			List<ChosenModel> recentModels
 	) {
 		return new AnvilConfig(provider, baseUrl, apiKey, model, maxSteps, contextTokenBudget, maxRetries,
-				maxRetainedImages, llmCompaction, permissions, rules, effort, apiKeys, recentModels);
+				maxRetainedImages, llmCompaction, permissions, rules, effort, apiKeys, recentModels, showStatusHud);
 	}
 
 	/** What the Settings screen owns; the model and how to reach it are kept. */
@@ -181,7 +182,12 @@ public record AnvilConfig(
 			List<PermissionRule> rules
 	) {
 		return new AnvilConfig(provider, baseUrl, apiKey, model, maxSteps, contextTokenBudget, maxRetries,
-				maxRetainedImages, llmCompaction, permissions, rules, effort, apiKeys, recentModels);
+				maxRetainedImages, llmCompaction, permissions, rules, effort, apiKeys, recentModels, showStatusHud);
+	}
+
+	public AnvilConfig withStatusHud(boolean showStatusHud) {
+		return new AnvilConfig(provider, baseUrl, apiKey, model, maxSteps, contextTokenBudget, maxRetries,
+				maxRetainedImages, llmCompaction, permissions, rules, effort, apiKeys, recentModels, showStatusHud);
 	}
 
 	/** Appends rules, moving repeats to the end so they take effect as the newest. */
@@ -347,7 +353,8 @@ public record AnvilConfig(
 				parseRules(obj),
 				optionalString(obj, "effort", null),
 				parseKeys(obj),
-				parseRecentModels(obj)
+				parseRecentModels(obj),
+				optionalBoolean(obj, "showStatusHud", true)
 		);
 	}
 

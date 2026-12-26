@@ -14,6 +14,7 @@ import dev.anvil.core.provider.LlmRequest;
 import dev.anvil.core.provider.LlmResponse;
 import dev.anvil.core.session.SavedSession;
 import dev.anvil.core.session.SessionDirectory;
+import dev.anvil.core.session.SessionLog;
 import dev.anvil.core.session.SessionSnapshotStore;
 import dev.anvil.core.tool.Tool;
 import dev.anvil.core.tool.ToolContext;
@@ -31,8 +32,6 @@ import org.junit.jupiter.api.io.TempDir;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.time.Instant;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -43,6 +42,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
+import java.util.function.Function;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -51,8 +51,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class SessionWorkspaceTest {
 
-	private static final WorldId HOME = WorldId.singleplayer("New World");
-	private static final WorldId OTHER = WorldId.multiplayer("play.example.net");
+	private static final String LEFT_WORLD = "[Anvil note: The player left that world";
 
 	@TempDir
 	Path tempDir;
@@ -66,7 +65,6 @@ class SessionWorkspaceTest {
 	@BeforeEach
 	void setUp() {
 		workspace = workspace();
-		join(workspace, HOME);
 	}
 
 	@AfterEach
@@ -171,55 +169,47 @@ class SessionWorkspaceTest {
 	}
 
 	@Test
-	void theNextWorldDoesNotInheritTheConversation() {
+	void theTabsFollowThePlayerAndTheModelHearsAboutTheMoveOnce() {
 		run("alpha");
 
-		join(workspace, OTHER);
+		workspace.leaveWorld();
+		workspace.joinWorld();
 
-		assertTrue(chat(workspace.active().content()).isEmpty());
-		assertEquals(1, workspace.tabs().size());
-		run("beta");
-		assertEquals(List.of("beta"), lastRequest);
-		assertEquals(List.of("beta"), titles(workspace));
-
-		join(workspace, HOME);
 		assertEquals(List.of("alpha", "reply to alpha"), chat(workspace.active().content()));
-		assertEquals(List.of("alpha"), titles(workspace));
-	}
-
-	@Test
-	void aRunStillWindingDownCannotReachTheNextWorld() throws IOException {
-		SessionTab old = workspace.active().content();
-		CountDownLatch release = hold("alpha");
-		workspace.ask("alpha");
-		await(() -> lastRequest.equals(List.of("alpha")));
-
-		join(workspace, OTHER);
 		run("beta");
-		release.countDown();
-		await(() -> !old.isRunning());
-		workspace.flush();
-
-		assertEquals(List.of("beta"), prompts(OTHER));
-		assertEquals(List.of("alpha"), prompts(HOME));
-		assertEquals(List.of("beta", "reply to beta"), chat(workspace.active().content()));
+		assertTrue(lastRequest.getLast().startsWith(LEFT_WORLD), lastRequest.getLast());
+		assertTrue(lastRequest.getLast().endsWith("beta"), lastRequest.getLast());
+		run("gamma");
+		assertEquals("gamma", lastRequest.getLast());
 	}
 
 	@Test
-	void rejoiningWhileTheOldRunWindsDownKeepsTheNewConversation() throws IOException {
-		SessionTab old = workspace.active().content();
+	void aTabThatNeverRanIsNotToldAboutLeavingAWorld() {
+		workspace.leaveWorld();
+		workspace.joinWorld();
+
+		run("alpha");
+
+		assertEquals(List.of("alpha"), lastRequest);
+	}
+
+	@Test
+	void leavingTheWorldStopsARunAndSavesItWithTheNote() throws IOException {
+		SessionTab tab = workspace.active().content();
 		CountDownLatch release = hold("alpha");
 		workspace.ask("alpha");
 		await(() -> lastRequest.equals(List.of("alpha")));
 
-		join(workspace, OTHER);
-		join(workspace, HOME);
-		run("gamma");
+		workspace.leaveWorld();
 		release.countDown();
-		await(() -> !old.isRunning());
+		await(() -> !tab.isRunning());
 		workspace.flush();
 
-		assertEquals(List.of("alpha", "gamma", "reply to gamma"), texts(saved(HOME).getFirst()));
+		List<String> saved = texts(saved().getFirst());
+		assertEquals(2, saved.size());
+		assertEquals("alpha", saved.getFirst());
+		assertTrue(saved.getLast().startsWith(LEFT_WORLD), saved.getLast());
+		assertTrue(saved().getFirst().interrupted());
 	}
 
 	@Test
@@ -242,6 +232,17 @@ class SessionWorkspaceTest {
 
 		assertEquals(List.of("alpha", "beta"), titles(workspace));
 		assertEquals("alpha", workspace.active().title());
+		assertEquals(List.of("alpha", "reply to alpha"), chat(workspace.active().content()));
+	}
+
+	@Test
+	void savedTabsAreBackBeforeAnyAgentExists() {
+		run("alpha");
+		workspace.close();
+
+		workspace = new SessionWorkspace(tempDir);
+
+		assertEquals(List.of("alpha"), titles(workspace));
 		assertEquals(List.of("alpha", "reply to alpha"), chat(workspace.active().content()));
 	}
 
@@ -270,7 +271,8 @@ class SessionWorkspaceTest {
 		assertTrue(restored.canResume());
 		workspace.resume();
 		await(() -> !restored.isRunning());
-		assertEquals(List.of("alpha", "reply to alpha"), chat(restored));
+		assertEquals("alpha", lastRequest.getFirst());
+		assertEquals(2, chat(restored).size());
 		restart();
 		assertFalse(workspace.active().content().canResume());
 	}
@@ -281,7 +283,7 @@ class SessionWorkspaceTest {
 		await(() -> workspace.active().content().transcript().pendingApproval() != null);
 		workspace.flush();
 
-		SavedSession onDisk = saved(HOME).getFirst();
+		SavedSession onDisk = saved().getFirst();
 		assertTrue(onDisk.interrupted());
 		ContentBlock.ToolResult result = (ContentBlock.ToolResult) onDisk.messages().getLast().blocks().getFirst();
 		assertEquals("c1", result.toolCallId());
@@ -290,79 +292,47 @@ class SessionWorkspaceTest {
 	}
 
 	@Test
-	void closingATabKeepsTheConversationAndItCanBeReopened() {
+	void closingATabDeletesItsConversationAndLog() throws IOException {
+		configure(workspace, SessionLog::new);
 		run("alpha");
+		workspace.flush();
+		SessionDirectory directory = new SessionDirectory(tempDir);
+		String id = saved().getFirst().id();
+		assertTrue(Files.exists(directory.logPath(id)));
+
 		workspace.closeTab(workspace.active().id());
+		workspace.flush();
 
-		SessionWorkspace.SavedEntry entry = workspace.list().join().sessions().getFirst();
-		assertEquals("alpha", entry.title());
-		assertEquals(2, entry.messageCount());
-
-		workspace.open(entry.id(), entry.older()).join();
-		assertEquals(List.of("alpha", "reply to alpha"), chat(workspace.active().content()));
-		assertEquals(1, workspace.tabs().size());
-		workspace.open(entry.id(), entry.older()).join();
-		assertEquals(1, workspace.tabs().size());
-	}
-
-	@Test
-	void clearingStartsFreshAndKeepsTheOldConversation() {
-		run("alpha");
-		workspace.clearActive();
-
-		assertTrue(chat(workspace.active().content()).isEmpty());
-		assertEquals("Session 1", workspace.active().title());
-		run("beta");
-		assertEquals(List.of("beta"), lastRequest);
-		assertEquals(List.of("beta", "alpha"),
-				workspace.list().join().sessions().stream().map(SessionWorkspace.SavedEntry::title).toList());
+		assertTrue(saved().isEmpty());
+		assertFalse(Files.exists(directory.logPath(id)));
 		restart();
-		assertEquals(List.of("beta"), titles(workspace));
+		assertTrue(chat(workspace.active().content()).isEmpty());
 	}
 
 	@Test
-	void deletingARunningSessionDoesNotLetItBeWrittenBack() {
+	void closingARunningTabDoesNotLetItBeWrittenBack() throws IOException {
 		SessionTab tab = workspace.active().content();
 		workspace.ask("use tool");
 		await(() -> tab.transcript().pendingApproval() != null);
-		workspace.flush();
-		String id = workspace.list().join().sessions().getFirst().id();
 
-		workspace.delete(id, false).join();
+		workspace.closeTab(workspace.active().id());
 		await(() -> !tab.isRunning());
 		workspace.flush();
 
-		assertTrue(workspace.list().join().sessions().isEmpty());
+		assertTrue(saved().isEmpty());
 	}
 
 	@Test
-	void theOldSingleSnapshotIsOfferedButNotAttachedToAWorld() throws IOException {
+	void dataFromEarlierLayoutsIsNeitherLoadedNorTouched() throws IOException {
 		workspace.close();
 		Path legacy = tempDir.resolve("latest-session.json");
 		SessionSnapshotStore.save(legacy, List.of(Message.user("old prompt"), Message.assistantText("old reply")));
+
 		workspace = workspace();
-		join(workspace, HOME);
 
-		assertFalse(Files.exists(legacy));
 		assertTrue(chat(workspace.active().content()).isEmpty());
-		SessionWorkspace.SavedEntry entry = workspace.list().join().sessions().getFirst();
-		assertTrue(entry.older());
-		assertEquals("old prompt", entry.title());
-
-		// Looking at it leaves it unattached; another world still sees it.
-		workspace.open(entry.id(), true).join();
-		assertEquals(List.of("old prompt", "old reply"), chat(workspace.active().content()));
-		join(workspace, OTHER);
-		assertTrue(workspace.list().join().sessions().getFirst().older());
-
-		// Continuing it moves it into this world.
-		workspace.open(entry.id(), true).join();
-		run("more");
-		workspace.flush();
-		assertFalse(workspace.list().join().sessions().getFirst().older());
-		assertEquals(1, saved(OTHER).size());
-		join(workspace, HOME);
-		assertTrue(workspace.list().join().sessions().isEmpty());
+		assertEquals(1, workspace.tabs().size());
+		assertTrue(Files.exists(legacy));
 	}
 
 	@Test
@@ -370,36 +340,17 @@ class SessionWorkspaceTest {
 		run("alpha");
 		workspace.newTab();
 		run("beta");
-		workspace.flush();
-		Path damaged = directory(HOME).path().resolve(saved(HOME).getFirst().id() + ".json");
+		workspace.close();
+		Path damaged = tempDir.resolve(saved().getFirst().id() + ".json");
 		Files.writeString(damaged, "{not json");
-		restart();
 
-		assertEquals(1, workspace.tabs().size());
-		SessionWorkspace.Listing listing = workspace.list().join();
-		assertEquals(1, listing.sessions().size());
-		assertEquals(1, listing.unreadable());
-		assertEquals("{not json", Files.readString(damaged));
+		workspace = workspace();
+
+		assertEquals(List.of("beta"), titles(workspace));
 		assertTrue(workspace.active().content().transcript().snapshotEntries().stream()
 				.anyMatch(e -> e.kind() == TranscriptStore.EntryKind.ERROR));
-	}
-
-	@Test
-	void pruningDropsTheOldestClosedSessionAndNeverAnOpenOne() throws IOException {
-		SessionDirectory directory = directory(HOME);
-		run("open and oldest");
-		workspace.flush();
-		for (int i = 0; i < SessionWorkspace.MAX_SESSIONS_PER_WORLD; i++) {
-			Instant when = Instant.now().plusSeconds(60 + i);
-			directory.save(new SavedSession("closed" + i, "c" + i, when, when, false, List.of(Message.user("x"))));
-		}
-
-		workspace.newTab();
-		workspace.flush();
-
-		assertEquals(SessionWorkspace.MAX_SESSIONS_PER_WORLD, directory.list().sessions().size());
-		assertTrue(prompts(HOME).contains("open and oldest"));
-		assertFalse(directory.contains("closed0"));
+		workspace.close();
+		assertEquals("{not json", Files.readString(damaged));
 	}
 
 	@Test
@@ -507,13 +458,19 @@ class SessionWorkspaceTest {
 		assertEquals(List.of(), notices);
 	}
 
+	/** A configured workspace with the player in a world. */
 	private SessionWorkspace workspace() {
-		SessionWorkspace created = new SessionWorkspace(tempDir, Runnable::run);
+		SessionWorkspace created = new SessionWorkspace(tempDir);
 		configure(created);
+		created.joinWorld();
 		return created;
 	}
 
 	private void configure(SessionWorkspace target) {
+		configure(target, path -> null);
+	}
+
+	private void configure(SessionWorkspace target, Function<Path, SessionLog> logs) {
 		LlmProvider provider = new FakeProvider();
 		ToolRegistry tools = new ToolRegistry().register(new CommandTool());
 		target.configure(
@@ -522,7 +479,7 @@ class SessionWorkspaceTest {
 					return new SessionWorkspace.Agent(
 							new AgentSession(provider, tools, permissions, AgentConfig.defaults(), listener), permissions);
 				},
-				path -> null
+				logs
 		);
 	}
 
@@ -541,28 +498,10 @@ class SessionWorkspaceTest {
 	private void restart() {
 		workspace.close();
 		workspace = workspace();
-		join(workspace, HOME);
 	}
 
-	private static void join(SessionWorkspace target, WorldId world) {
-		target.joinWorld(world).join();
-	}
-
-	private SessionDirectory directory(WorldId world) {
-		return new SessionDirectory(tempDir.resolve("worlds").resolve(world.directoryName()));
-	}
-
-	private List<SavedSession> saved(WorldId world) throws IOException {
-		SessionDirectory directory = directory(world);
-		List<SavedSession> sessions = new ArrayList<>();
-		for (SessionDirectory.Summary summary : directory.list().sessions()) {
-			sessions.add(directory.load(summary.id()));
-		}
-		return sessions;
-	}
-
-	private List<String> prompts(WorldId world) throws IOException {
-		return saved(world).stream().map(s -> s.messages().getFirst().plainText()).toList();
+	private List<SavedSession> saved() throws IOException {
+		return new SessionDirectory(tempDir).loadAll().sessions();
 	}
 
 	private static List<String> texts(SavedSession session) {

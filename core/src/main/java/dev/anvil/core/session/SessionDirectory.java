@@ -7,16 +7,13 @@ import com.google.gson.JsonParser;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
-import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
-import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
-import java.util.Set;
-import java.util.UUID;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import java.util.stream.Stream;
@@ -29,11 +26,11 @@ public final class SessionDirectory {
 
 	private static final Logger LOG = Logger.getLogger(SessionDirectory.class.getName());
 	private static final String OPEN_TABS = "open-tabs.json";
-
-	public record Summary(String id, String title, Instant updated, int messageCount) {}
+	/** The single snapshot of earlier versions. It is not one of these sessions, so it is left alone. */
+	private static final String LEGACY_SNAPSHOT = "latest-session.json";
 
 	/** @param unreadable files that could not be parsed. They are left untouched. */
-	public record Listing(List<Summary> sessions, int unreadable) {}
+	public record Loaded(List<SavedSession> sessions, String active, int unreadable) {}
 
 	public record OpenTabs(List<String> ids, String active) {}
 
@@ -63,59 +60,48 @@ public final class SessionDirectory {
 		return SessionSnapshotStore.loadSession(file(id));
 	}
 
-	public boolean contains(String id) {
-		return Files.exists(file(id));
-	}
-
 	public void delete(String id) throws IOException {
 		Files.deleteIfExists(file(id));
 		Files.deleteIfExists(logPath(id));
 	}
 
-	/** Newest first. */
-	public Listing list() throws IOException {
-		List<Path> files = sessionFiles();
-		List<Summary> sessions = new ArrayList<>(files.size());
+	/** Every session: those in the open-tabs list in its order, then any others, oldest first. */
+	public Loaded loadAll() throws IOException {
+		Map<String, Path> files = new LinkedHashMap<>();
+		for (Path file : sessionFiles()) {
+			String name = file.getFileName().toString();
+			files.put(name.substring(0, name.length() - ".json".length()), file);
+		}
+		OpenTabs open = openTabs();
+		List<SavedSession> sessions = new ArrayList<>(files.size());
 		int unreadable = 0;
-		for (Path file : files) {
-			try {
-				SavedSession s = SessionSnapshotStore.loadSession(file);
-				sessions.add(new Summary(s.id(), s.title(), s.updated(), s.messages().size()));
-			} catch (IOException e) {
-				LOG.log(Level.WARNING, "Skipping unreadable session file " + file, e);
+		for (String id : open.ids()) {
+			Path file = files.remove(id);
+			if (file == null) {
+				continue;
+			}
+			if (!read(file, sessions)) {
 				unreadable++;
 			}
 		}
-		sessions.sort(Comparator.comparing(Summary::updated).reversed());
-		return new Listing(List.copyOf(sessions), unreadable);
-	}
-
-	/** Deletes the oldest sessions beyond {@code max}, never one named in {@code keep}. */
-	public void prune(int max, Set<String> keep) throws IOException {
-		// Counting names is cheap; reading every file is only worth it once there are too many.
-		if (sessionFiles().size() <= max) {
-			return;
-		}
-		List<Summary> sessions = list().sessions();
-		int excess = sessions.size() - max;
-		for (int i = sessions.size() - 1; i >= 0 && excess > 0; i--) {
-			if (!keep.contains(sessions.get(i).id())) {
-				delete(sessions.get(i).id());
-				excess--;
+		List<SavedSession> unlisted = new ArrayList<>();
+		for (Path file : files.values()) {
+			if (!read(file, unlisted)) {
+				unreadable++;
 			}
 		}
+		unlisted.sort(Comparator.comparing(SavedSession::created));
+		sessions.addAll(unlisted);
+		return new Loaded(List.copyOf(sessions), open.active(), unreadable);
 	}
 
-	/** Moves a snapshot from outside this folder in, byte for byte, under a new id. Does nothing if absent. */
-	public void adopt(Path snapshot) throws IOException {
-		if (!Files.exists(snapshot)) {
-			return;
-		}
-		Files.createDirectories(path);
+	private static boolean read(Path file, List<SavedSession> into) {
 		try {
-			Files.move(snapshot, file(UUID.randomUUID().toString()), StandardCopyOption.ATOMIC_MOVE);
-		} catch (NoSuchFileException e) {
-			LOG.log(Level.FINE, "Snapshot already moved: " + snapshot, e);
+			into.add(SessionSnapshotStore.loadSession(file));
+			return true;
+		} catch (IOException e) {
+			LOG.log(Level.WARNING, "Skipping unreadable session file " + file, e);
+			return false;
 		}
 	}
 
@@ -159,6 +145,7 @@ public final class SessionDirectory {
 
 	private static boolean isSessionFile(Path file) {
 		String name = file.getFileName().toString();
-		return name.endsWith(".json") && !name.equals(OPEN_TABS);
+		return name.endsWith(".json") && !name.equals(OPEN_TABS) && !name.equals(LEGACY_SNAPSHOT)
+				&& Files.isRegularFile(file);
 	}
 }

@@ -89,13 +89,13 @@ class WorkspaceUndoTest {
 	}
 
 	@Test
-	void anUndoTheModelHasNotHeardAboutSurvivesLeavingTheWorld() {
+	void anUndoTheModelHasNotHeardAboutSurvivesARestart() {
 		start();
 		run("build 1");
 		assertTrue(workspace.revert(() -> history.undo(ToolContext.noop())).success());
 
-		workspace.leaveWorld();
-		workspace.joinWorld(WorldId.singleplayer("test")).join();
+		workspace.close();
+		start();
 
 		List<Message> restored = workspace.active().content().history();
 		assertTrue(restored.getLast().plainText().startsWith("[Anvil note: The player pressed Undo"));
@@ -103,8 +103,22 @@ class WorkspaceUndoTest {
 				.noneMatch(entry -> entry.text().contains("Anvil note")));
 	}
 
+	@Test
+	void aTabThatHasNotRunInThisWorldHearsNothingAboutItsUndo() {
+		start();
+		run("build 1");
+		workspace.leaveWorld();
+		workspace.joinWorld();
+
+		workspace.revert(() -> new UndoHistory.Outcome(true, "Undone.", "Something was reverted."));
+		run("next");
+
+		assertTrue(prompts.getLast().contains("left that world"), prompts.getLast());
+		assertFalse(prompts.getLast().contains("Something was reverted."), prompts.getLast());
+	}
+
 	private void start() {
-		workspace = new SessionWorkspace(tempDir, Runnable::run);
+		workspace = new SessionWorkspace(tempDir);
 		ToolRegistry tools = new ToolRegistry().register(new FillTool());
 		workspace.configure(
 				(approvals, listener) -> {
@@ -115,7 +129,7 @@ class WorkspaceUndoTest {
 				},
 				tabId -> null
 		);
-		workspace.joinWorld(WorldId.singleplayer("test")).join();
+		workspace.joinWorld();
 	}
 
 	private void run(String prompt) {

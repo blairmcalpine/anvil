@@ -229,6 +229,7 @@ public final class AgentSession {
 	private void handleEvent(AgentEvent event) {
 		switch (event) {
 			case AgentEvent.RetryScheduled r -> transition(State.RETRYING);
+			case AgentEvent.RetryStarted r -> transition(State.RUNNING);
 			case AgentEvent.TurnStart t -> {
 				transition(State.RUNNING);
 				// Every step, so the player can watch a long run fill up.

@@ -18,6 +18,7 @@ import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class SessionDirectoryTest {
 
@@ -53,7 +54,36 @@ class SessionDirectoryTest {
 		SessionDirectory directory = new SessionDirectory(tempDir);
 
 		assertThrows(IOException.class, () -> directory.load("bad"));
-		assertEquals(1, directory.list().unreadable());
+		assertEquals(1, directory.loadAll().unreadable());
+		assertTrue(Files.exists(tempDir.resolve("bad.json")));
+	}
+
+	@Test
+	void loadsListedSessionsInTabOrderThenTheRestByCreation() throws IOException {
+		SessionDirectory directory = new SessionDirectory(tempDir);
+		Instant start = Instant.parse("2026-01-01T00:00:00Z");
+		directory.save(session("late", start.plusSeconds(30)));
+		directory.save(session("second", start));
+		directory.save(session("early", start.plusSeconds(10)));
+		directory.save(session("first", start.plusSeconds(20)));
+		directory.saveOpenTabs(new SessionDirectory.OpenTabs(List.of("first", "gone", "second"), "second"));
+
+		SessionDirectory.Loaded loaded = directory.loadAll();
+
+		assertEquals(List.of("first", "second", "early", "late"),
+				loaded.sessions().stream().map(SavedSession::id).toList());
+		assertEquals("second", loaded.active());
+		assertEquals(0, loaded.unreadable());
+	}
+
+	@Test
+	void dataFromEarlierLayoutsIsIgnored() throws IOException {
+		SessionSnapshotStore.save(tempDir.resolve("latest-session.json"), List.of(Message.user("old")));
+		new SessionDirectory(tempDir.resolve("older")).save(session("older", Instant.now()));
+		new SessionDirectory(tempDir.resolve("worlds").resolve("home")).save(session("world", Instant.now()));
+
+		assertEquals(List.of(), new SessionDirectory(tempDir).loadAll().sessions());
+		assertTrue(Files.exists(tempDir.resolve("latest-session.json")));
 	}
 
 	@Test
@@ -70,5 +100,9 @@ class SessionDirectoryTest {
 				closed.stream().map(Message::role).toList());
 		assertEquals(closed, SessionHistory.closeOpenToolCalls(history));
 		assertEquals(closed, SessionHistory.closeOpenToolCalls(closed));
+	}
+
+	private static SavedSession session(String id, Instant created) {
+		return new SavedSession(id, id, created, created, false, List.of(Message.user(id)));
 	}
 }

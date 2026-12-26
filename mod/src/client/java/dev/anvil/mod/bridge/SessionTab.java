@@ -3,7 +3,6 @@ package dev.anvil.mod.bridge;
 import dev.anvil.core.agent.AgentSession;
 import dev.anvil.core.message.Message;
 import dev.anvil.core.permission.PermissionPolicy;
-import dev.anvil.core.session.SessionDirectory;
 import dev.anvil.core.session.SessionLog;
 import dev.anvil.mod.ui.TabUiState;
 import dev.anvil.mod.ui.TranscriptStore;
@@ -39,12 +38,6 @@ public final class SessionTab {
 	volatile String sessionId;
 	volatile String title;
 	volatile Instant created;
-	/** Where this conversation is saved: fixed once it has one, so it cannot follow the player elsewhere. */
-	volatile SessionDirectory home;
-	/** Opened from the pre-world folder and not yet continued, so not yet part of any world. */
-	volatile boolean older;
-	/** The folder to remove the file from once it has been saved under {@link #home}. */
-	volatile SessionDirectory adoptedFrom;
 	/** History loaded from disk, until an agent exists to hold it. */
 	volatile List<Message> restored;
 	/** What was last queued for writing. Guarded by this tab. */
@@ -52,22 +45,10 @@ public final class SessionTab {
 	boolean savedInterrupted;
 
 	SessionTab() {
-		startFresh();
-	}
-
-	/** Makes this tab a new, empty conversation. Whatever was saved before stays on disk. */
-	synchronized void startFresh() {
 		sessionId = UUID.randomUUID().toString();
 		title = "";
 		created = Instant.now();
-		home = null;
-		older = false;
-		adoptedFrom = null;
 		restored = List.of();
-		savedHistory = null;
-		savedInterrupted = false;
-		finished = false;
-		worldNote = "";
 	}
 
 	public TranscriptStore transcript() {

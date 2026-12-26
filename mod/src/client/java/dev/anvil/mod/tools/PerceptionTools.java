@@ -68,16 +68,17 @@ import static dev.anvil.mod.tools.ToolSupport.shortId;
 final class PerceptionTools {
 
 	private static final int MIN_SCAN_RADIUS = 1;
-	private static final int MAX_SCAN_RADIUS = 6;
+	private static final int MAX_SCAN_RADIUS = 32;
 	private static final int DEFAULT_SCAN_RADIUS = 3;
-	private static final int MAX_SCAN_RESULTS = 120;
+	private static final int MAX_SCAN_RESULTS = 2_000;
 
-	private static final int MAX_REGION_VOLUME = 4_096;
-	private static final int MAX_RENDER_VOLUME = 24_576;
-	private static final int MAX_GROUND_FOOTPRINT = 4_096;
-	private static final int MAX_GROUND_HEIGHTMAP_AREA = 256;
+	private static final int MAX_REGION_VOLUME = 32_768;
+	private static final int MAX_READ_RUNS = 2_048;
+	private static final int MAX_RENDER_VOLUME = 4_194_304;
+	private static final int MAX_GROUND_FOOTPRINT = 65_536;
+	private static final int MAX_GROUND_HEIGHTMAP_AREA = 4_096;
 	private static final int DEFAULT_GROUND_Y_RANGE = 24;
-	private static final int MAX_SKIRT = 6;
+	private static final int MAX_SKIRT = 32;
 
 	private static final int MIN_CAMERA_DIM = 320;
 	private static final int MAX_CAMERA_DIM = 1_280;
@@ -88,9 +89,9 @@ final class PerceptionTools {
 	private static final double DEFAULT_CAMERA_FOV = 55.0;
 
 	private static final int MIN_ENTITY_RADIUS = 1;
-	private static final int MAX_ENTITY_RADIUS = 32;
+	private static final int MAX_ENTITY_RADIUS = 128;
 	private static final int DEFAULT_ENTITY_RADIUS = 16;
-	private static final int MAX_ENTITY_RESULTS = 25;
+	private static final int MAX_ENTITY_RESULTS = 500;
 
 	private PerceptionTools() {}
 
@@ -117,10 +118,10 @@ final class PerceptionTools {
 
 			@Override
 			public String description() {
-				return "Scan the surface across an inclusive XZ footprint [x1..x2, z1..z2] (max area 4096) "
+				return "Scan the surface across an inclusive XZ footprint [x1..x2, z1..z2] (max area " + MAX_GROUND_FOOTPRINT + ") "
 						+ "to find the real solid ground (skipping air, fluids, leaves, grass, flowers, and snow layers). "
 						+ "Returns min/max/median/mode surface Y, slope, isFlat, sampleCount, and a compact "
-						+ "heightmap grid when area <= 256. Use modeSurfaceY as floorY for flush grounding.";
+						+ "heightmap grid when area <= " + MAX_GROUND_HEIGHTMAP_AREA + ". Use modeSurfaceY as floorY for flush grounding.";
 			}
 
 			@Override
@@ -253,8 +254,8 @@ final class PerceptionTools {
 
 			@Override
 			public String description() {
-				return "Render a perspective free-camera JPEG view of ANY loaded region [x1..x2, y1..y2, z1..z2] "
-						+ "(max 24576 blocks) from an arbitrary camera position (camX, camY, camZ) looking at "
+				return "Render a perspective free-camera JPEG view of any loaded region [x1..x2, y1..y2, z1..z2] "
+						+ "(max " + MAX_RENDER_VOLUME + " blocks) from a given camera position (camX, camY, camZ) looking at "
 						+ "(lookX, lookY, lookZ). Supports optional 'fov' (25..100, default 55), 'width'/'height' "
 						+ "(320..1280, default 800x600), 'cutY', 'hide' globs, and 'highlight' boxes.";
 			}
@@ -386,11 +387,11 @@ final class PerceptionTools {
 
 			@Override
 			public String description() {
-				return "Render a labeled 2x2 contact sheet of ANY loaded region [x1..x2, y1..y2, z1..z2] "
-						+ "(max 24576 blocks), independent of where the player is looking. "
+				return "Render a labeled 2x2 contact sheet of any loaded region [x1..x2, y1..y2, z1..z2] "
+						+ "(max " + MAX_RENDER_VOLUME + " blocks), independent of where the player is looking. "
 						+ "Presets: 'overview' (default: SE iso, NW iso, Top Plan, South Elevation), "
 						+ "'elevations' (N/E/S/W straight-on ortho with Y-rulers), 'corners' (4 iso angles). "
-						+ "Supports optional 'cutY', 'skirt' (0..6 surrounding terrain pad), 'hide' glob array "
+						+ "Supports optional 'cutY', 'skirt' (0.." + MAX_SKIRT + " surrounding terrain pad), 'hide' glob array "
 						+ "(e.g. ['*_leaves','water']), and 'highlight' boxes ([{x1,y1,z1,x2,y2,z2}]).";
 			}
 
@@ -404,7 +405,7 @@ final class PerceptionTools {
 				props.add("y2", property("integer", "Opposite corner Y."));
 				props.add("z2", property("integer", "Opposite corner Z."));
 				props.add("cutY", property("integer", "Optional max Y cutaway height to inspect interiors."));
-				props.add("skirt", property("integer", "Optional terrain skirt padding around X/Z (0..6, default 0) and down by min(2, skirt)."));
+				props.add("skirt", property("integer", "Optional terrain skirt padding around X/Z (0.." + MAX_SKIRT + ", default 0) and down by min(2, skirt)."));
 				props.add("preset", property("string", "View preset: 'overview' (default), 'elevations', or 'corners'."));
 				props.add("lighting", property("string", "Lighting mode: 'inspection' (default, bright neutral) or 'world' (captured block/sky light)."));
 				JsonObject hideArr = new JsonObject();
@@ -551,17 +552,18 @@ final class PerceptionTools {
 				return "read_region";
 			}
 
-			/** The largest box is about 20,000 characters of JSON, which the default would cut mid-array. */
+			/** Capped run-length encoded output keeps typical boxes compact and avoids blowing up context. */
 			@Override
 			public OutputLimit outputLimit() {
-				return new OutputLimit(32_000, OutputLimit.Keep.HEAD_TAIL, "Read a smaller box to see every voxel.");
+				return new OutputLimit(32_000, OutputLimit.Keep.HEAD_TAIL, "Read a smaller box or use render_region.");
 			}
 
 			@Override
 			public String description() {
-				return "Losslessly read every block in the inclusive box [x1..x2, y1..y2, z1..z2] "
-						+ "(max 4096 blocks). Returns a palette of exact block IDs/states and a flat "
-						+ "'voxels' array of palette indices in (y, z, x) order.";
+				return "Read exact block IDs and state properties for every block in [x1..x2, y1..y2, z1..z2] "
+						+ "(max " + MAX_REGION_VOLUME + " blocks, max " + MAX_READ_RUNS + " RLE runs). "
+						+ "Returns a 'palette' of block states and run-length encoded 'runs' as [paletteIndex, count] pairs "
+						+ "in (y, z, x) order, matching write_region's palette mode.";
 			}
 
 			@Override
@@ -597,7 +599,7 @@ final class PerceptionTools {
 				int minZ = Math.min(az, bz);
 				int maxZ = Math.max(az, bz);
 
-				checkedBoxVolume(minX, minY, minZ, maxX, maxY, maxZ, MAX_REGION_VOLUME);
+				long volume = checkedBoxVolume(minX, minY, minZ, maxX, maxY, maxZ, MAX_REGION_VOLUME);
 
 				return GameThreadBridge.call(client -> {
 					Level level = client.level;
@@ -607,8 +609,10 @@ final class PerceptionTools {
 
 					Map<String, Integer> paletteIndex = new LinkedHashMap<>();
 					JsonArray palette = new JsonArray();
-					JsonArray voxels = new JsonArray();
+					JsonArray runs = new JsonArray();
 					BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
+					int currentIdx = -1;
+					int currentCount = 0;
 
 					for (int y = minY; y <= maxY; y++) {
 						if (context.isCancelled()) {
@@ -625,9 +629,31 @@ final class PerceptionTools {
 									paletteIndex.put(signature, idx);
 									palette.add(signature);
 								}
-								voxels.add(idx);
+								if (idx == currentIdx) {
+									currentCount++;
+								} else {
+									if (currentCount > 0) {
+										JsonArray run = new JsonArray();
+										run.add(currentIdx);
+										run.add(currentCount);
+										runs.add(run);
+										if (runs.size() >= MAX_READ_RUNS) {
+											return ToolResult.error(
+													"Region is too varied to return compactly (exceeds " + MAX_READ_RUNS
+															+ " RLE runs). Read a smaller box or use render_region / render_camera instead.");
+										}
+									}
+									currentIdx = idx;
+									currentCount = 1;
+								}
 							}
 						}
+					}
+					if (currentCount > 0) {
+						JsonArray run = new JsonArray();
+						run.add(currentIdx);
+						run.add(currentCount);
+						runs.add(run);
 					}
 
 					JsonObject out = new JsonObject();
@@ -641,9 +667,10 @@ final class PerceptionTools {
 					max.add(maxZ);
 					out.add("min", min);
 					out.add("max", max);
+					out.addProperty("volume", volume);
 					out.addProperty("order", "y,z,x");
 					out.add("palette", palette);
-					out.add("voxels", voxels);
+					out.add("runs", runs);
 					return ToolResult.ok(out.toString());
 				});
 			}

@@ -15,6 +15,7 @@ import java.net.http.HttpTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.List;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -68,6 +69,47 @@ class ProviderCancellationTest {
 			ProviderException classified = ErrorClassifier.fromThrowable(thrown.get(), "OpenAI-compatible", "");
 			assertTrue(classified.isRetryable());
 			assertEquals("The provider stopped responding.", classified.userMessage());
+		}
+	}
+
+	@Test
+	void stalledErrorBodyTimesOut() throws Exception {
+		assertInstanceOf(HttpTimeoutException.class, failureWithStalledErrorBody(1, false));
+	}
+
+	@Test
+	void stalledErrorBodyCanBeCancelled() throws Exception {
+		assertInstanceOf(CancellationException.class, failureWithStalledErrorBody(60, true));
+	}
+
+	private static Exception failureWithStalledErrorBody(int timeoutSeconds, boolean cancel) throws Exception {
+		try (ServerSocket server = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+			LlmProvider provider = new OpenAiCompatibleProvider(new ProviderConfig(
+					"openai-compatible", "http://127.0.0.1:" + server.getLocalPort(), "", "m", timeoutSeconds));
+			LlmRequest request = new LlmRequest("", List.of(Message.user("hi")), List.of(), 16);
+			AtomicBoolean cancelled = new AtomicBoolean();
+			AtomicReference<Exception> thrown = new AtomicReference<>();
+			Thread caller = Thread.ofVirtual().start(() -> {
+				try {
+					provider.complete(request, cancelled, delta -> {});
+				} catch (Exception e) {
+					thrown.set(e);
+				}
+			});
+
+			try (Socket socket = server.accept()) {
+				socket.getOutputStream().write(
+						"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 100\r\n\r\n{"
+								.getBytes(StandardCharsets.US_ASCII));
+				socket.getOutputStream().flush();
+				if (cancel) {
+					// Long enough for the client to be reading the body, not still awaiting headers.
+					Thread.sleep(500);
+					cancelled.set(true);
+				}
+				assertTrue(caller.join(Duration.ofSeconds(6)), "stalled error body should not hang");
+			}
+			return thrown.get();
 		}
 	}
 

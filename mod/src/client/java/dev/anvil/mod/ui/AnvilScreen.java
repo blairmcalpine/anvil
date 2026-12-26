@@ -12,10 +12,14 @@ import dev.anvil.mod.ui.TranscriptRows.RenderRow;
 import dev.anvil.mod.ui.TranscriptRows.RowAction;
 import dev.anvil.mod.ui.TranscriptRows.TextRow;
 
+import com.mojang.blaze3d.platform.InputConstants;
+
+import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.gui.GuiPipeline;
 import net.minecraft.client.gui.components.Button;
+import net.minecraft.client.gui.components.Tooltip;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.input.KeyEvent;
 import net.minecraft.client.input.MouseButtonEvent;
@@ -23,7 +27,9 @@ import net.minecraft.network.chat.Component;
 import net.minecraft.util.FormattedCharSequence;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.function.Supplier;
 
@@ -37,7 +43,8 @@ public final class AnvilScreen extends Screen {
 	private static final int HEADER_HEIGHT = 24;
 	private static final int TAB_BAR_HEIGHT = 16;
 	private static final int TRANSCRIPT_TOP = PADDING + HEADER_HEIGHT + TAB_BAR_HEIGHT + 4;
-	private static final int BUTTON_GAP = 4;
+	private static final int HEADER_BUTTON_SIZE = 18;
+	private static final int HEADER_BUTTON_GAP = 2;
 	private static final int IMAGE_INDENT = 18;
 	private static final int NO_ENTRY = -1;
 	private static final int NO_TAB = 0;
@@ -64,6 +71,8 @@ public final class AnvilScreen extends Screen {
 	private static final int COLOR_TAB_ACCENT = 0xFF60A5FA;
 
 	private final AnvilRuntime runtime;
+	/** The key that opens Anvil, which also closes it. */
+	private final KeyMapping toggleKey;
 	private int shownTabId = NO_TAB;
 	private int firstVisibleTab = 0;
 	private TranscriptStore.PendingApproval shownApproval;
@@ -75,9 +84,11 @@ public final class AnvilScreen extends Screen {
 	private final QueuedMessagesPanel queuedPanel = new QueuedMessagesPanel();
 	private final CopyChip copyChip = new CopyChip();
 	private TranscriptRows transcriptRows;
-	private Button sendButton;
-	private Button stopButton;
-	private Button resumeButton;
+	private Button actionButton;
+	private Button undoButton;
+	private Button redoButton;
+	/** Left edge of the header buttons, which the context size is drawn up against. */
+	private int headerButtonsLeft;
 	private Button allowButton;
 	private Button alwaysAllowButton;
 	private Button denyButton;
@@ -89,10 +100,12 @@ public final class AnvilScreen extends Screen {
 	private int lastTranscriptLeft = 0;
 	private int lastTranscriptRight = 0;
 	private final List<ToolHitBox> toolHitBoxes = new ArrayList<>();
+	private final Map<Button, String> tooltips = new HashMap<>();
 
-	public AnvilScreen(AnvilRuntime runtime) {
+	public AnvilScreen(AnvilRuntime runtime, KeyMapping toggleKey) {
 		super(Minecraft.getInstance(), Minecraft.getInstance().font, Component.literal("Anvil"));
 		this.runtime = runtime;
+		this.toggleKey = toggleKey;
 	}
 
 	@Override
@@ -107,9 +120,10 @@ public final class AnvilScreen extends Screen {
 		ComposerLayout.Plan plan = ComposerLayout.plan(this.height, TRANSCRIPT_TOP, 1, -1, 0);
 		// The window or font may have changed, so wrap from scratch.
 		this.transcriptRows = new TranscriptRows();
+		this.tooltips.clear();
 
 		this.prompt = new PromptBox(this.font, panelX + 6, plan.inputY(), panelW - 12, plan.inputHeight(),
-				Component.literal("Ask Anvil (Shift+Enter for a new line)"));
+				Component.literal("Ask Anvil (Shift+Enter: new line, Esc: close)"));
 		this.prompt.onChange(text -> {
 			ui().setDraft(text);
 			ui().history().edited(text);
@@ -118,40 +132,8 @@ public final class AnvilScreen extends Screen {
 		this.shownTabId = NO_TAB;
 		syncActiveTab();
 		setInitialFocus(this.prompt.widget());
-		addRenderableWidget(ModelScreen.headerButton(this.font, panelX + 16 + this.font.width("Anvil"), PADDING + 3,
-				panelW / 2, runtime, this));
-
-		int x = panelX + 6;
-		int btnY = plan.buttonsY();
-		int[] widths = ComposerLayout.fitWidths(panelW - 12, BUTTON_GAP, 54, 48, 60, 38, 38, 48, 58, 52);
-		this.sendButton = addRenderableWidget(Button.builder(Component.literal("Send"), b -> submitInput())
-				.bounds(x, btnY, widths[0], 18).build());
-		x += widths[0] + BUTTON_GAP;
-		this.stopButton = addRenderableWidget(Button.builder(Component.literal("Stop"), b -> runtime.stop())
-				.bounds(x, btnY, widths[1], 18).build());
-		x += widths[1] + BUTTON_GAP;
-		this.resumeButton = addRenderableWidget(Button.builder(Component.literal("Resume"), b -> runtime.resume())
-				.bounds(x, btnY, widths[2], 18).build());
-		x += widths[2] + BUTTON_GAP;
-		addRenderableWidget(Button.builder(Component.literal("Undo"), b -> revertWorld(runtime::undo))
-				.bounds(x, btnY, widths[3], 18).build());
-		x += widths[3] + BUTTON_GAP;
-		addRenderableWidget(Button.builder(Component.literal("Redo"), b -> revertWorld(runtime::redo))
-				.bounds(x, btnY, widths[4], 18).build());
-		x += widths[4] + BUTTON_GAP;
-		addRenderableWidget(Button.builder(Component.literal("Clear"), b -> {
-			TranscriptImageCache.clear();
-			runtime.clearHistory();
-			followTail();
-		}).bounds(x, btnY, widths[5], 18).build());
-		x += widths[5] + BUTTON_GAP;
-		addRenderableWidget(Button.builder(Component.literal("Settings"),
-				b -> openSettings())
-				.bounds(x, btnY, widths[6], 18).build());
-		x += widths[6] + BUTTON_GAP;
-		addRenderableWidget(Button.builder(Component.literal("History"),
-				b -> Minecraft.getInstance().gui.setScreen(new AnvilSessionsScreen(runtime, this)))
-				.bounds(x, btnY, widths[7], 18).build());
+		addHeaderButtons(panelX + panelW);
+		addToolbar(panelX + 6, panelW - 12, plan.buttonsY());
 
 		int bannerButtonY = plan.bannerTop() + 4;
 		this.allowButton = addRenderableWidget(Button.builder(Component.literal("Allow"),
@@ -173,6 +155,81 @@ public final class AnvilScreen extends Screen {
 		this.alwaysAllowButton.active = false;
 		this.denyButton.setVisible(false);
 		this.denyButton.active = false;
+		updateButtons();
+	}
+
+	/** Undo, redo and settings, in from the right edge of the header. */
+	private void addHeaderButtons(int panelRight) {
+		int step = HEADER_BUTTON_SIZE + HEADER_BUTTON_GAP;
+		int y = PADDING + 3;
+		int settingsX = panelRight - 4 - HEADER_BUTTON_SIZE;
+		this.headerButtonsLeft = settingsX - step * 2;
+		this.undoButton = addRenderableWidget(Button.builder(Component.literal("↶"), b -> revertWorld(runtime::undo))
+				.bounds(this.headerButtonsLeft, y, HEADER_BUTTON_SIZE, HEADER_BUTTON_SIZE).build());
+		this.redoButton = addRenderableWidget(Button.builder(Component.literal("↷"), b -> revertWorld(runtime::redo))
+				.bounds(settingsX - step, y, HEADER_BUTTON_SIZE, HEADER_BUTTON_SIZE).build());
+		Button settings = addRenderableWidget(Button.builder(Component.literal("⚙"), b -> openSettings())
+				.bounds(settingsX, y, HEADER_BUTTON_SIZE, HEADER_BUTTON_SIZE).build());
+		settings.setTooltip(Tooltip.create(Component.literal("Settings")));
+	}
+
+	/** The model picker and the send or stop button, under the prompt box. */
+	private void addToolbar(int left, int width, int y) {
+		Button picker = ModelScreen.headerButton(this.font, left, y, width - 24, runtime, this);
+		ComposerLayout.Toolbar toolbar = ComposerLayout.toolbar(left, width, this.font.width(picker.getMessage()));
+		picker.setX(toolbar.pickerX());
+		picker.setWidth(toolbar.pickerWidth());
+		addRenderableWidget(picker);
+		this.actionButton = addRenderableWidget(Button.builder(Component.literal("↑"), b -> pressAction())
+				.bounds(toolbar.arrowX(), y, toolbar.arrowSize(), toolbar.arrowSize()).build());
+	}
+
+	/** Keeps the action, undo and redo buttons in step with what the tabs are doing. */
+	private void updateButtons() {
+		ComposerLayout.SendAction action = sendAction();
+		this.actionButton.active = action != ComposerLayout.SendAction.DISABLED;
+		this.actionButton.setMessage(Component.literal(action == ComposerLayout.SendAction.STOP ? "■" : "↑"));
+		setTooltip(this.actionButton, switch (action) {
+			case SEND -> "Send";
+			case QUEUE -> "Queue message";
+			case STOP -> "Stop";
+			case DISABLED -> awaitingSetup() ? "Add an API key first" : "Type a message to send";
+		});
+
+		boolean anyRunning = runtime.isAnyRunning();
+		this.undoButton.active = !anyRunning && runtime.canUndo();
+		this.redoButton.active = !anyRunning && runtime.canRedo();
+		setTooltip(this.undoButton, anyRunning ? "Stop all runs to undo" : "Undo last world change");
+		setTooltip(this.redoButton, anyRunning ? "Stop all runs to redo" : "Redo");
+	}
+
+	/** Replaces a tooltip only when its text changes, because a new one restarts the hover delay. */
+	private void setTooltip(Button button, String text) {
+		if (!text.equals(this.tooltips.get(button))) {
+			this.tooltips.put(button, text);
+			button.setTooltip(Tooltip.create(Component.literal(text)));
+		}
+	}
+
+	private ComposerLayout.SendAction sendAction() {
+		return ComposerLayout.sendAction(runtime.isRunning(), this.prompt.value().isBlank(), awaitingSetup());
+	}
+
+	/** The setup prompt is on screen, so there is no key to send anything with yet. */
+	private boolean awaitingSetup() {
+		return runtime.needsApiKey() && Welcome.isShown(
+				runtime.activeTab().content().transcript().snapshotEntries(),
+				runtime.isRunning(),
+				runtime.canResume());
+	}
+
+	private void pressAction() {
+		switch (sendAction()) {
+			case STOP -> runtime.stop();
+			case SEND, QUEUE -> submitInput();
+			case DISABLED -> {
+			}
+		}
 	}
 
 	@Override
@@ -193,7 +250,8 @@ public final class AnvilScreen extends Screen {
 		int tokens = store.estimatedTokens();
 		if (tokens > 0) {
 			String meta = TranscriptLayout.contextLabel(tokens, runtime.contextTokenBudget());
-			graphics.text(this.font, meta, panelX + panelW - 8 - this.font.width(meta), panelY + 8, COLOR_MUTED, false);
+			graphics.text(this.font, meta, this.headerButtonsLeft - 6 - this.font.width(meta), panelY + 8,
+					COLOR_MUTED, false);
 		}
 
 		drawTabBar(graphics);
@@ -236,21 +294,26 @@ public final class AnvilScreen extends Screen {
 		int transcriptWidth = panelW - 16;
 
 		// Build wrapped rows (text + inline images) from transcript entries.
+		// Read once, so the live reasoning row and the activity row agree.
+		TranscriptStore.Activity activity = store.activity();
+		long nowMs = System.currentTimeMillis();
 		List<TranscriptStore.Entry> entries = store.snapshotEntries();
 		Set<Long> expanded = store.snapshotExpanded();
 		boolean running = runtime.isRunning();
 		RowAction resumeAction = !running && runtime.canResume() ? RowAction.RESUME : RowAction.NONE;
 
 		List<RenderRow> rows = this.transcriptRows.build(
-				this.font, entries, expanded, contentLeft, transcriptWidth, resumeAction);
+				this.font, entries, expanded, contentLeft, transcriptWidth, resumeAction, activity, nowMs);
 		if (Welcome.isShown(entries, running, runtime.canResume())) {
 			rows.addAll(TranscriptRows.welcome(this.font, transcriptWidth, runtime.needsApiKey()));
 		}
-		String activity = TranscriptLayout.activityLine(store.activity(), System.currentTimeMillis());
-		if (!activity.isEmpty()) {
-			int color = store.activity().kind() == TranscriptStore.ActivityKind.RETRYING ? COLOR_RETRY : COLOR_MUTED;
+		String activityLine = TranscriptLayout.activityLine(activity, nowMs);
+		if (!activityLine.isEmpty() && TranscriptLayout.showsActivityRow(activity, entries)) {
+			boolean retry = activity.kind() == TranscriptStore.ActivityKind.RETRYING
+					|| activity.kind() == TranscriptStore.ActivityKind.AWAITING_RETRY;
+			int color = retry ? COLOR_RETRY : COLOR_MUTED;
 			rows.add(new GapRow(TranscriptLayout.activityGap(entries.isEmpty() ? null : entries.getLast().kind())));
-			String clipped = ScreenText.clip(this.font, activity, transcriptWidth);
+			String clipped = ScreenText.clip(this.font, activityLine, transcriptWidth);
 			rows.add(new TextRow(NO_ENTRY, RowAction.NONE, Component.literal(clipped).getVisualOrderText(), color, 0));
 		}
 		int totalHeight = 0;
@@ -331,6 +394,8 @@ public final class AnvilScreen extends Screen {
 					}
 					case GapRow gap -> {
 					}
+					case TranscriptRows.LiveThoughtSlot slot -> {
+					}
 					case ImageSlot slot -> {
 					}
 					case ImageRow imgRow -> {
@@ -363,10 +428,7 @@ public final class AnvilScreen extends Screen {
 		drawCopyChip(graphics, entries, hoveredId, hoveredTop);
 		graphics.disableScissor();
 
-		// Update button enabled states dynamically.
-		this.stopButton.active = running;
-		this.resumeButton.active = runtime.canResume();
-		this.sendButton.setMessage(Component.literal(running ? "Queue" : "Send"));
+		updateButtons();
 
 		super.extractRenderState(graphics);
 	}
@@ -616,6 +678,10 @@ public final class AnvilScreen extends Screen {
 				}
 			}
 		}
+		// Sending turns the button into Stop, so the second half of a double click must not reach it.
+		if (doubleClick && this.actionButton.isMouseOver(event.x(), event.y())) {
+			return true;
+		}
 		boolean handled = super.mouseClicked(event, doubleClick);
 		// A clicked button must not keep the keyboard, or the next thing typed goes nowhere.
 		if (handled && getFocused() instanceof Button && Minecraft.getInstance().gui.screen() == this) {
@@ -681,6 +747,10 @@ public final class AnvilScreen extends Screen {
 
 	@Override
 	public boolean keyPressed(KeyEvent event) {
+		if (closesScreen(event)) {
+			onClose();
+			return true;
+		}
 		// Before the widget sees it, which would insert a new line.
 		if (getFocused() == this.prompt.widget() && PromptBox.isSend(event)) {
 			submitInput();
@@ -697,6 +767,13 @@ public final class AnvilScreen extends Screen {
 			return true;
 		}
 		return false;
+	}
+
+	private boolean closesScreen(KeyEvent event) {
+		boolean matches = !this.toggleKey.isUnbound() && this.toggleKey.matches(event);
+		boolean typing = getFocused() == this.prompt.widget();
+		boolean functionKey = event.key() >= InputConstants.KEY_F1 && event.key() <= InputConstants.KEY_F12;
+		return ToggleKey.closes(matches, event.hasControlDownWithQuirk(), typing, functionKey);
 	}
 
 	@Override
@@ -720,11 +797,8 @@ public final class AnvilScreen extends Screen {
 
 	private void submitInput() {
 		String value = this.prompt.value().strip();
-		List<TranscriptStore.Entry> entries = runtime.activeTab().content().transcript().snapshotEntries();
-		// The setup prompt is already on screen, so keep the message until there is a key to send it with.
-		boolean awaitingSetup = runtime.needsApiKey()
-				&& Welcome.isShown(entries, runtime.isRunning(), runtime.canResume());
-		if (value.isEmpty() || awaitingSetup) {
+		// While the setup prompt is on screen, keep the message until there is a key to send it with.
+		if (value.isEmpty() || awaitingSetup()) {
 			return;
 		}
 		ui().history().add(value);

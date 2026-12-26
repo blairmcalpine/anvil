@@ -78,7 +78,10 @@ public final class ModelScreen extends Screen {
 	public static Button headerButton(
 			Font font, int x, int y, int maxWidth, AnvilRuntime runtime, Screen parent) {
 		AnvilConfig config = runtime.currentConfig();
-		String label = clip(font, config.model() + " · " + config.effectiveEffort().label(), maxWidth - 10);
+		String arrow = " ▾";
+		// The arrow is added after clipping, so a long model name cannot cut it off.
+		String label = clip(font, config.model() + " · " + config.effectiveEffort().label(),
+				maxWidth - 10 - font.width(arrow)) + arrow;
 		return Button.builder(Component.literal(label),
 						b -> Minecraft.getInstance().gui.setScreen(new ModelScreen(runtime, parent)))
 				.bounds(x, y, Math.min(maxWidth, font.width(label) + 10), 18)

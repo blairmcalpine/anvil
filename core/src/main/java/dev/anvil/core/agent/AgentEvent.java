@@ -25,6 +25,8 @@ public sealed interface AgentEvent permits
 		AgentEvent.CompactionStarted,
 		AgentEvent.CompactionPerformed,
 		AgentEvent.RetryScheduled,
+		AgentEvent.RetryStarted,
+		AgentEvent.ModelActivity,
 		AgentEvent.DoomLoopDetected,
 		AgentEvent.SteersDropped,
 		AgentEvent.StateChanged,
@@ -172,6 +174,31 @@ public sealed interface AgentEvent permits
 		@Override
 		public String type() {
 			return "retry_scheduled";
+		}
+	}
+
+	/** The backoff is over and the request is being sent again. */
+	record RetryStarted(int attempt, int maxAttempts) implements AgentEvent {
+		@Override
+		public String type() {
+			return "retry_started";
+		}
+	}
+
+	/** The model started on something that may show no output for a while. */
+	record ModelActivity(Phase phase) implements AgentEvent {
+		public enum Phase {
+			REASONING,
+			TOOL_CALL
+		}
+
+		public ModelActivity {
+			Objects.requireNonNull(phase, "phase must not be null");
+		}
+
+		@Override
+		public String type() {
+			return "model_activity";
 		}
 	}
 
