@@ -137,6 +137,8 @@ class SessionWorkspaceTest {
 		SessionTab first = workspace.active().content();
 		CountDownLatch release = hold("alpha");
 		workspace.ask("alpha");
+		// Both tabs write lastRequest, so alpha's request must land before beta's.
+		await(() -> lastRequest.equals(List.of("alpha")));
 		workspace.newTab();
 		SessionTab second = workspace.active().content();
 		hold("beta");
