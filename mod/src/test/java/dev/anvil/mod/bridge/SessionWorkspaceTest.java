@@ -141,6 +141,7 @@ class SessionWorkspaceTest {
 		SessionTab second = workspace.active().content();
 		hold("beta");
 		workspace.ask("beta");
+		await(() -> lastRequest.equals(List.of("beta")));
 
 		workspace.stop();
 		held.get("beta").countDown();

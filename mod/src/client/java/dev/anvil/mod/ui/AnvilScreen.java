@@ -1,5 +1,7 @@
 package dev.anvil.mod.ui;
 
+import com.mojang.blaze3d.platform.InputConstants;
+
 import dev.anvil.mod.bridge.AnvilRuntime;
 import dev.anvil.mod.bridge.SessionTab;
 import dev.anvil.mod.bridge.UndoHistory;
@@ -11,8 +13,6 @@ import dev.anvil.mod.ui.TranscriptRows.ImageSlot;
 import dev.anvil.mod.ui.TranscriptRows.RenderRow;
 import dev.anvil.mod.ui.TranscriptRows.RowAction;
 import dev.anvil.mod.ui.TranscriptRows.TextRow;
-
-import com.mojang.blaze3d.platform.InputConstants;
 
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
